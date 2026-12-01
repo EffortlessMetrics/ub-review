@@ -14014,6 +14014,51 @@ def self_test_gate_result_separation_contract() -> None:
     # A genuinely clean, complete run.
     require_gate_outcome(write_root(outcome(), terminal()))
 
+    # Legacy packets can lack terminal counters. Compare every counter that exists.
+    for counts in ({}, {"model_lanes": 2}, {"usable_model_lanes": 2}):
+        require_gate_outcome(write_root(outcome(), terminal(**counts)))
+    for field, bad in (("model_lanes", 3), ("usable_model_lanes", 1),
+                       ("model_lanes", True), ("usable_model_lanes", 2.0)):
+        expect_self_test_failure(
+            f"contradictory legacy terminal {field}", "terminal lane counts",
+            lambda: require_gate_outcome(write_root(outcome(), terminal(**{field: bad}))),
+        )
+
+    disabled = "model-coverage: model review was disabled and was not performed"
+    unavailable = "model-coverage: 0 of 2 model lanes produced usable output"
+    for mode, total, usable, disposition, expected_reasons in [
+        ("off", 2, 0, "disabled", [disabled]),
+        ("off", 0, 0, "disabled", []),
+        ("auto", 0, 0, "unscheduled", []),
+        ("auto", 2, 0, "unavailable", [unavailable]),
+        ("auto", 2, 1, "partial", []),
+        ("auto", 2, 2, "available", []),
+    ]:
+        fixture = outcome(
+            analysis_result="not_proven", gate_result="not_proven",
+            required_proof={"matched": 1, "passed": 0, "failed": 0, "skipped": 1},
+        )
+        fixture["model_coverage"].update(
+            disposition=disposition, lanes_total=total, lanes_usable=usable
+        )
+        state = terminal(model_mode=mode, model_lanes=total, usable_model_lanes=usable)
+        required = ["required-proof: 1 of 1 required proof requests produced no passing receipt"]
+        fixture["not_proven_reasons"] = required + expected_reasons
+        require_gate_outcome(write_root(fixture, state))
+        wrong = unavailable if disposition == "disabled" else disabled
+        fixture["not_proven_reasons"] = required + [wrong]
+        expect_self_test_failure(
+            f"wrong explanation for {disposition}", "model-coverage: reason",
+            lambda: require_gate_outcome(write_root(fixture, state)),
+        )
+        if expected_reasons:
+            for incorrect in ([], expected_reasons * 2):
+                fixture["not_proven_reasons"] = required + incorrect
+                expect_self_test_failure(
+                    f"missing or duplicate explanation for {disposition}", "model-coverage: reason",
+                    lambda: require_gate_outcome(write_root(fixture, state)),
+                )
+
     # The #5797-shaped incident: substantive summary findings, failed and
     # timed-out instruments, a suppressed PR body, exhausted model budget.
     incident_coverage = {

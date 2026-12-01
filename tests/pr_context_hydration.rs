@@ -364,7 +364,7 @@ fn summary_hydration_preserves_recorded_degraded_evidence_and_legacy_fallback() 
         "duplicate issue after hydration: {missing}"
     );
 
-    // The producer records preflight issues with this reserved lane identity.
+    // Preflight issues can also appear in the explicit issue list.
     let preflight = json!({"provider":"fixture", "model":"fixture-model", "endpoint_kind":"openai-chat", "status":"failed", "reason":"preflight-failure"});
     let mut preflight_issue = preflight.clone();
     preflight_issue["lane"] = json!("provider-preflight");
@@ -381,12 +381,12 @@ fn summary_hydration_preserves_recorded_degraded_evidence_and_legacy_fallback() 
     ensure!(missing.contains("Provider preflight `fixture`"));
 
     // Earlier writers recorded deliberately disabled lanes as explicit gaps.
-    let disabled = json!({"lane":"disabled-lane", "provider":"fixture", "model":"fixture-model", "endpoint_kind":"openai-chat", "status":"skipped", "reason":"model-mode off"});
+    let disabled = json!({"lane":"provider-preflight", "provider":"fixture", "model":"fixture-model", "endpoint_kind":"openai-chat", "status":"skipped", "reason":"model-mode off"});
     let mut budget = disabled.clone();
     budget["lane"] = json!("starved-lane");
     budget["reason"] = json!("model call budget reached before lane execution");
     receipt["model_lanes"] = json!([disabled.clone(), budget]);
-    receipt["missing_or_failed_model_evidence"] = json!([disabled]);
+    receipt["missing_or_failed_model_evidence"] = json!([preflight_issue, disabled]);
     for mode in ["off", "auto", ""] {
         receipt["model_mode"] = json!(mode);
         let rendered = regenerate_summary(&out, &receipt)?;
@@ -394,8 +394,8 @@ fn summary_hydration_preserves_recorded_degraded_evidence_and_legacy_fallback() 
             .split_once("## Missing or failed model evidence")
             .context("missing model evidence section")?
             .1;
-        ensure!(rendered.contains("| `disabled-lane` |"));
-        assert_eq!(missing.contains("Lane `disabled-lane`"), mode != "off");
+        ensure!(rendered.contains("| `provider-preflight` |"));
+        assert_eq!(missing.contains("Lane `provider-preflight`"), mode != "off");
         ensure!(missing.contains("Lane `starved-lane`") && missing.contains("preflight-failure"));
     }
     Ok(())

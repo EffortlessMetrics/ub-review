@@ -39,7 +39,7 @@ id = "configured-first"
 role = "First configured review lane"
 focus = "Check source changes"
 [[lanes]]
-id = "configured-second"
+id = "provider-preflight"
 role = "Second configured review lane"
 focus = "Check test evidence"
 "#,
@@ -183,7 +183,7 @@ max_load_1m = 1000000.0
             "--model-mode",
             model_mode,
             "--lanes",
-            "configured-first,configured-second",
+            "configured-first,provider-preflight",
             "--posting",
             "artifact-only",
             "--fail-on-gate",
@@ -255,7 +255,7 @@ impl Packet {
             .split("\n## ")
             .next()
             .context("section content")?;
-        for id in ["configured-first", "configured-second"] {
+        for id in ["configured-first", "provider-preflight"] {
             ensure!(lanes.iter().any(|lane| lane["lane"] == id));
             ensure!(summary.contains(&format!("| `{id}` |")));
         }
@@ -274,7 +274,7 @@ impl Packet {
                 "{missing}"
             );
             ensure!(
-                !missing.contains("configured-first") && !missing.contains("configured-second")
+                !missing.contains("configured-first") && !missing.contains("provider-preflight")
             );
             ensure!(summary.contains("Model review: disabled (not performed)"));
             let body = fs::read_to_string(out.join("review/review.md"))?;
@@ -300,6 +300,14 @@ impl Packet {
         } else {
             assert_eq!(gate["model_coverage"]["disposition"], "unavailable");
             ensure!(!issues.is_empty());
+            ensure!(
+                missing.matches("Provider preflight `minimax`").count() == 1,
+                "{missing}"
+            );
+            ensure!(
+                missing.matches("Lane `provider-preflight`").count() == 1,
+                "{missing}"
+            );
             ensure!(
                 missing.contains("missing_key") && missing.contains("preflight_failed"),
                 "{missing}"
@@ -360,26 +368,59 @@ fn off_with_configured_lanes() -> Result<()> {
     // The full verifier must reject a contradictory disposition on these same bytes.
     let mut changed = packet.gate;
     changed["model_coverage"]["disposition"] = json!("unavailable");
+    reject_gate(&packet.out, &changed, "model_coverage.disposition")
+}
+
+fn reject_gate(out: &Path, changed: &Value, expected: &str) -> Result<()> {
     fs::write(
-        packet.out.join("review/gate_outcome.json"),
-        serde_json::to_vec(&changed)?,
+        out.join("review/gate_outcome.json"),
+        serde_json::to_vec(changed)?,
     )?;
     let verifier =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/verify-bun-review-artifacts.py");
     let error = common::run_expect_failure(
-        &packet.out,
+        out,
         "python3",
         &[
             common::path_str(&verifier)?,
-            common::path_str(&packet.out)?,
+            common::path_str(out)?,
             "--expected-repo-kind",
             "rust",
             "--expected-review-profile",
             "bun-ub-v0",
         ],
     )?;
-    ensure!(error.contains("model_coverage.disposition"), "{error}");
+    ensure!(error.contains(expected), "{error}");
     Ok(())
+}
+
+#[test]
+fn verifier_checks_legacy_coverage_against_terminal_counts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let out = run_model_packet(temp.path(), Obligation::None, "off")?;
+    let mut gate = read_json(&out.join("review/gate_outcome.json"))?;
+    gate["model_coverage"]
+        .as_object_mut()
+        .context("model coverage")?
+        .remove("disposition");
+    gate["model_coverage"]["lanes_total"] = json!(3);
+    reject_gate(&out, &gate, "terminal lane counts")
+}
+
+#[test]
+fn verifier_checks_off_explanation_even_with_a_required_gap() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let out = run_model_packet(temp.path(), Obligation::Sensor, "off")?;
+    let mut gate = read_json(&out.join("review/gate_outcome.json"))?;
+    let reasons = gate["not_proven_reasons"]
+        .as_array_mut()
+        .context("not-proven reasons")?;
+    let reason = reasons
+        .iter_mut()
+        .find(|r| r.as_str().is_some_and(|s| s.starts_with("model-coverage:")))
+        .context("model coverage explanation")?;
+    *reason = json!("model-coverage: 0 of 2 model lanes produced usable output");
+    reject_gate(&out, &gate, "model-coverage: reason")
 }
 
 #[test]
