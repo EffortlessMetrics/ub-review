@@ -7875,7 +7875,26 @@ def require_gate_result_separation(outcome: dict, terminal: dict) -> None:
                 f"gate outcome not_proven_reason {index + 1} does not lead with a "
                 f"machine-readable token: {reason!r}"
             )
-    sensor_coverage, _model_coverage = require_gate_coverage_counts(outcome)
+    sensor_coverage, model = require_gate_coverage_counts(outcome)
+    # Historical v1 packets predate the additive disposition.
+    if "disposition" in model:
+        total, usable = model["lanes_total"], model["lanes_usable"]
+        if total != terminal.get("model_lanes") or usable != terminal.get("usable_model_lanes"):
+            fail("gate outcome model_coverage disagrees with terminal lane counts")
+        if terminal.get("model_mode") == "off":
+            expected = "disabled"
+            if usable or model["budget_exhausted"]:
+                fail("gate outcome disabled model coverage claims usable or exhausted lanes")
+        elif total == 0:
+            expected = "unscheduled"
+        elif usable == 0:
+            expected = "unavailable"
+        elif usable < total:
+            expected = "partial"
+        else:
+            expected = "available"
+        if model["disposition"] != expected:
+            fail(f"gate outcome model_coverage.disposition disagrees with terminal state: expected {expected!r}")
 
     unproven = (
         analysis == "not_proven"

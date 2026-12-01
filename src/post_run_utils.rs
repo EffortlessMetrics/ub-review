@@ -72,12 +72,14 @@ pub(crate) fn render_model_status_sections(text: &mut String, out: &Path) {
 
     let missing_or_failed = model_status_evidence_issues(&review);
     text.push_str("\n## Missing or failed model evidence\n\n");
-    if missing_or_failed.is_empty() {
+    if review.model_mode == "off" {
+        text.push_str("- Model review was disabled and was not performed.\n");
+    }
+    if missing_or_failed.is_empty() && review.model_mode != "off" {
         text.push_str("- No planned model evidence is currently missing or failed.\n");
-    } else {
-        for item in missing_or_failed {
-            text.push_str(&format!("- {}\n", escape_md(&item)));
-        }
+    }
+    for item in missing_or_failed {
+        text.push_str(&format!("- {}\n", escape_md(&item)));
     }
 }
 
@@ -96,7 +98,9 @@ pub(crate) fn model_status_evidence_issues(review: &ReviewSummaryReceipt) -> Vec
         }
     }
     for receipt in &review.model_lanes {
-        if is_model_receipt_evidence_issue(receipt) {
+        if is_model_receipt_evidence_issue(receipt)
+            && !legacy_disabled_lane(review, &receipt.lane, &receipt.status, &receipt.reason)
+        {
             issues.push(format!(
                 "Lane `{}` via `{}` model `{}` endpoint `{}`: `{}` - {}",
                 receipt.lane,
@@ -109,6 +113,9 @@ pub(crate) fn model_status_evidence_issues(review: &ReviewSummaryReceipt) -> Vec
         }
     }
     for receipt in &review.missing_or_failed_model_evidence {
+        if legacy_disabled_lane(review, &receipt.lane, &receipt.status, &receipt.reason) {
+            continue;
+        }
         let issue = if receipt.lane == "provider-preflight" {
             format!(
                 "Provider preflight `{}` model `{}` endpoint `{}`: `{}` - {}",
@@ -134,6 +141,21 @@ pub(crate) fn model_status_evidence_issues(review: &ReviewSummaryReceipt) -> Vec
         }
     }
     issues
+}
+
+// Old packets duplicated disabled diagnostics in the explicit evidence-issue list.
+// Only omit that exact legacy row when the run explicitly selected Off.
+fn legacy_disabled_lane(
+    review: &ReviewSummaryReceipt,
+    lane: &str,
+    status: &str,
+    reason: &str,
+) -> bool {
+    review.model_mode == "off"
+        && !lane.trim().is_empty()
+        && lane != "provider-preflight"
+        && status == "skipped"
+        && reason == "model-mode off"
 }
 
 pub(crate) fn read_review_summary_receipt(out: &Path) -> Result<ReviewSummaryReceipt> {

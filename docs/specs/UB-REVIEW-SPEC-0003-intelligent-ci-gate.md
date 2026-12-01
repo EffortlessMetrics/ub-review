@@ -182,7 +182,7 @@ evidence_gaps_blocking    count
 evidence_gaps_advisory    count
 sensor_coverage           {required_total, required_completed, optional_total,
                           optional_completed, failed, timed_out, skipped}
-model_coverage            {lanes_total, lanes_usable, budget_exhausted_lanes,
+model_coverage            {disposition, lanes_total, lanes_usable, budget_exhausted_lanes,
                           budget_exhausted}
 not_proven_reasons[]      strings, each led by a stable token
 ```
@@ -226,7 +226,15 @@ divergence is the point: it removes the masking without changing enforcement
 posture. `sensor_coverage` totals count only instruments that owed evidence, so
 `(required_total - required_completed) + (optional_total - optional_completed)`
 always equals `failed + timed_out + skipped`. `model_coverage.budget_exhausted`
-is explicit but never blocking on its own. `not_proven_reasons` is non-empty
+is explicit but never blocking on its own. Lane counts retain the terminal
+receipt denominator. The additive `model_coverage.disposition` is `disabled`
+when the run explicitly turned model review off. Those receipts are diagnostic
+and model review was not performed. Otherwise the disposition is `unscheduled`
+for zero lanes, `unavailable` for zero usable lanes, `partial` for some usable
+lanes, and `available` when all lanes were usable. Older v1 packets can omit
+the field. Configured lanes with no usable output retain the existing result
+planes. Their `model-coverage:` reason identifies deliberate disablement or
+unavailable evidence. `not_proven_reasons` is non-empty
 whenever any result is `not_proven`, and each entry leads with one of
 `terminal-state:`, `required-sensor-coverage:`, `required-proof:`,
 `required-planner-proof:`, `model-coverage:`, `instrument-coverage:`,

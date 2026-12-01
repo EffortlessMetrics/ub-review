@@ -3999,15 +3999,15 @@ struct ModelLaneTaskResult {
     result: Result<ModelCallOutcome<LaneModelOutput>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 enum ReviewBodyAudience {
     PullRequest,
-    Artifact,
+    Artifact(ModelMode),
 }
 
 impl ReviewBodyAudience {
     fn include_successful_lane_table(self) -> bool {
-        matches!(self, Self::Artifact)
+        matches!(self, Self::Artifact(_))
     }
 }
 
@@ -5352,9 +5352,12 @@ fn write_review_artifacts(
     // Sensor evidence issues are collected after the late-phase join below
     // (#325): collecting here would misread still-running late sensors as
     // missing evidence.
+    // Off still has configured lane receipts. None of those initial skips owes output.
     let mut missing_or_failed_model_evidence = model_lanes
         .iter()
-        .filter(|receipt| is_model_receipt_evidence_issue(receipt))
+        .filter(|receipt| {
+            !matches!(args.model_mode, ModelMode::Off) && is_model_receipt_evidence_issue(receipt)
+        })
         .map(model_issue_from_receipt)
         .collect::<Vec<_>>();
     let mut summary_only_findings = Vec::new();
@@ -17660,7 +17663,7 @@ index 1111111..2222222 100644
             &[] as &[Observation],
             &[] as &[ProofReceipt],
             60_000,
-            ReviewBodyAudience::Artifact,
+            ReviewBodyAudience::Artifact(ModelMode::Auto),
         );
 
         assert!(body.contains("## Model lanes"));
@@ -24861,7 +24864,7 @@ index 1111111..2222222 100644
             &[] as &[Observation],
             &[] as &[ProofReceipt],
             1_000,
-            ReviewBodyAudience::Artifact,
+            ReviewBodyAudience::Artifact(ModelMode::Auto),
         );
 
         assert!(body.len() <= 1_000);

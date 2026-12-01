@@ -65,11 +65,23 @@ impl GateSensorCoverage {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ModelCoverageDisposition {
+    Disabled,
+    #[default]
+    Unscheduled,
+    Unavailable,
+    Partial,
+    Available,
+}
+
 /// Model-lane coverage. `budget_exhausted` is recorded explicitly (#839) but is
 /// deliberately not blocking on its own: it reduces coverage, and only matters
 /// for the verdict where it starved a required investigation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct GateModelCoverage {
+    pub(crate) disposition: ModelCoverageDisposition,
     pub(crate) lanes_total: usize,
     pub(crate) lanes_usable: usize,
     pub(crate) budget_exhausted_lanes: usize,
@@ -219,7 +231,18 @@ pub(crate) fn build_model_coverage(
         .iter()
         .filter(|issue| model_issue_is_budget_exhaustion(issue))
         .count();
+    let disposition = match (
+        terminal_state.model_lanes,
+        terminal_state.usable_model_lanes,
+    ) {
+        _ if terminal_state.model_mode == "off" => ModelCoverageDisposition::Disabled,
+        (0, _) => ModelCoverageDisposition::Unscheduled,
+        (_, 0) => ModelCoverageDisposition::Unavailable,
+        (total, usable) if usable < total => ModelCoverageDisposition::Partial,
+        _ => ModelCoverageDisposition::Available,
+    };
     GateModelCoverage {
+        disposition,
         lanes_total: terminal_state.model_lanes,
         lanes_usable: terminal_state.usable_model_lanes,
         budget_exhausted_lanes,
@@ -286,15 +309,18 @@ pub(crate) fn build_gate_truth(input: GateTruthInput<'_>) -> GateTruth {
             accounting.unproven, accounting.total
         ));
     }
-    // A model fleet that was launched and produced nothing usable proves
-    // nothing, even when the terminal state stayed `artifact-only` (a dry run
-    // or a provider outage under a smoke diff). `model_mode = off` plans no
-    // lanes at all, so opting out of model review never trips this.
+    // Keep the existing result planes for configured lanes without usable output.
+    // The disposition explains whether any model investigation was applicable.
     if model_coverage.lanes_total > 0 && model_coverage.lanes_usable == 0 {
-        not_proven_reasons.push(format!(
-            "model-coverage: 0 of {} model lanes produced usable output",
-            model_coverage.lanes_total
-        ));
+        let reason = if model_coverage.disposition == ModelCoverageDisposition::Disabled {
+            "model-coverage: model review was disabled and was not performed".to_owned()
+        } else {
+            format!(
+                "model-coverage: 0 of {} model lanes produced usable output",
+                model_coverage.lanes_total
+            )
+        };
+        not_proven_reasons.push(reason);
     }
     // One successful instrument must not erase several failed ones: when every
     // sensor that owed evidence lost it, nothing was checked at all.
@@ -587,6 +613,26 @@ mod tests {
     /// A provider outage under a dry run leaves the terminal state
     /// `artifact-only`, so the `failed-to-review` rule never fires. A model
     /// fleet that produced nothing usable still proves nothing.
+    #[test]
+    fn disposition_preserves_enabled_lane_counts() {
+        let mut terminal = test_terminal_state("artifact-only");
+        for (total, usable, expected) in [
+            (0, 0, ModelCoverageDisposition::Unscheduled),
+            (2, 0, ModelCoverageDisposition::Unavailable),
+            (2, 1, ModelCoverageDisposition::Partial),
+            (2, 2, ModelCoverageDisposition::Available),
+        ] {
+            terminal.model_lanes = total;
+            terminal.usable_model_lanes = usable;
+            let coverage = build_model_coverage(&terminal, &[]);
+            assert_eq!(coverage.disposition, expected);
+            assert_eq!(
+                (coverage.lanes_total, coverage.lanes_usable),
+                (total, usable)
+            );
+        }
+    }
+
     #[test]
     fn artifact_only_run_with_no_usable_lane_is_not_proven() {
         let plan = test_plan(vec![planned_sensor("cargo-allow", false)]);

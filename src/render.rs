@@ -51,17 +51,22 @@ pub(crate) fn render_review_body(
     ));
     text.push_str(&format!("- Inline comments: `{}`\n", inline_comments.len()));
     text.push_str("\n## Decision\n\n");
-    text.push_str(&format!(
-        "- {}\n",
-        review_decision(
-            missing_or_failed_sensor_evidence,
-            missing_or_failed_model_evidence,
-            inline_comments,
-            summary_only_findings
-        )
-    ));
+    let disabled = matches!(audience, ReviewBodyAudience::Artifact(ModelMode::Off));
+    if disabled {
+        text.push_str("- Model review was disabled and was not performed. See the gate outcome for deterministic findings and Required evidence.\n");
+    } else {
+        text.push_str(&format!(
+            "- {}\n",
+            review_decision(
+                missing_or_failed_sensor_evidence,
+                missing_or_failed_model_evidence,
+                inline_comments,
+                summary_only_findings
+            )
+        ));
+    }
 
-    if !has_actionable_review_finding(inline_comments, summary_only_findings) {
+    if !disabled && !has_actionable_review_finding(inline_comments, summary_only_findings) {
         text.push_str("\n## No blocking finding after checking\n\n");
         text.push_str("- Shared diff packet, changed-file list, diff flags, sensor receipts, model lane receipts, and Bun lane packet prompts.\n");
         text.push_str(
@@ -104,7 +109,9 @@ pub(crate) fn render_review_body(
     }
 
     text.push_str("\n## Failed objections\n\n");
-    if has_actionable_review_finding(inline_comments, summary_only_findings) {
+    if disabled {
+        text.push_str("- Model objections were not evaluated.\n");
+    } else if has_actionable_review_finding(inline_comments, summary_only_findings) {
         text.push_str("- Refuter and diff-line guardrails kept uncertain, duplicate, low-confidence, and off-diff objections out of inline comments.\n");
     } else {
         text.push_str("- Strongest failed objection: a model or sensor may have found a real issue, but no blocker/high/medium candidate survived the bounded lane run, diff-line validation, and refuter path.\n");
