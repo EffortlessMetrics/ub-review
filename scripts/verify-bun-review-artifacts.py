@@ -7847,6 +7847,47 @@ def require_gate_coverage_counts(outcome: dict) -> tuple[dict, dict]:
     return sensor_coverage, model_coverage
 
 
+def require_model_coverage_explanation(model: dict, terminal: dict, reasons: list) -> None:
+    # Compare each available terminal counter even for older v1 records.
+    for terminal_key, coverage_key in (
+        ("model_lanes", "lanes_total"), ("usable_model_lanes", "lanes_usable")
+    ):
+        if terminal_key not in terminal and "disposition" not in model:
+            continue
+        count = terminal.get(terminal_key)
+        if type(count) is not int or count != model[coverage_key]:
+            fail(f"gate outcome model_coverage disagrees with terminal lane counts: {terminal_key}")
+
+    if "disposition" not in model:
+        return
+
+    total, usable = model["lanes_total"], model["lanes_usable"]
+    expected_reasons = []
+    if terminal.get("model_mode") == "off":
+        expected = "disabled"
+        if usable or model["budget_exhausted"]:
+            fail("gate outcome disabled model coverage claims usable or exhausted lanes")
+        if total:
+            expected_reasons.append("model-coverage: model review was disabled and was not performed")
+    elif terminal.get("model_mode") != "auto":
+        fail("gate outcome model_coverage.disposition needs an explicit terminal model_mode")
+    elif total == 0:
+        expected = "unscheduled"
+    elif usable == 0:
+        expected = "unavailable"
+        expected_reasons.append(f"model-coverage: 0 of {total} model lanes produced usable output")
+    elif usable < total:
+        expected = "partial"
+    else:
+        expected = "available"
+    if model["disposition"] != expected:
+        fail(f"gate outcome model_coverage.disposition disagrees with terminal state: expected {expected!r}")
+
+    actual_reasons = [reason for reason in reasons if reason.startswith("model-coverage:")]
+    if actual_reasons != expected_reasons:
+        fail(f"gate outcome model-coverage: reason disagrees with {expected} disposition: {actual_reasons!r}")
+
+
 def require_gate_result_separation(outcome: dict, terminal: dict) -> None:
     """#839: analysis, publication, and gate results are separate facts, and the
     packet may not let one launder another. Insufficient evidence can never read
@@ -7876,25 +7917,7 @@ def require_gate_result_separation(outcome: dict, terminal: dict) -> None:
                 f"machine-readable token: {reason!r}"
             )
     sensor_coverage, model = require_gate_coverage_counts(outcome)
-    # Historical v1 packets predate the additive disposition.
-    if "disposition" in model:
-        total, usable = model["lanes_total"], model["lanes_usable"]
-        if total != terminal.get("model_lanes") or usable != terminal.get("usable_model_lanes"):
-            fail("gate outcome model_coverage disagrees with terminal lane counts")
-        if terminal.get("model_mode") == "off":
-            expected = "disabled"
-            if usable or model["budget_exhausted"]:
-                fail("gate outcome disabled model coverage claims usable or exhausted lanes")
-        elif total == 0:
-            expected = "unscheduled"
-        elif usable == 0:
-            expected = "unavailable"
-        elif usable < total:
-            expected = "partial"
-        else:
-            expected = "available"
-        if model["disposition"] != expected:
-            fail(f"gate outcome model_coverage.disposition disagrees with terminal state: expected {expected!r}")
+    require_model_coverage_explanation(model, terminal, reasons)
 
     unproven = (
         analysis == "not_proven"

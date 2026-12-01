@@ -85,62 +85,53 @@ pub(crate) fn render_model_status_sections(text: &mut String, out: &Path) {
 
 pub(crate) fn model_status_evidence_issues(review: &ReviewSummaryReceipt) -> Vec<String> {
     let mut issues = Vec::new();
-    for receipt in &review.provider_preflights {
-        if is_model_evidence_issue(&receipt.status) {
-            issues.push(format!(
-                "Provider preflight `{}` model `{}` endpoint `{}`: `{}` - {}",
-                receipt.provider,
-                receipt.model,
-                receipt.endpoint_kind,
-                receipt.status,
-                receipt.reason
-            ));
-        }
+    // These are the same typed preflight rows the producer adds to its combined issue list.
+    let mut represented = Vec::new();
+    append_preflight_evidence_issues(&review.provider_preflights, &mut represented);
+    for receipt in &represented {
+        issues.push(format!(
+            "Provider preflight `{}` model `{}` endpoint `{}`: `{}` - {}",
+            receipt.provider, receipt.model, receipt.endpoint_kind, receipt.status, receipt.reason
+        ));
     }
     for receipt in &review.model_lanes {
-        if is_model_receipt_evidence_issue(receipt)
-            && !legacy_disabled_lane(review, &receipt.lane, &receipt.status, &receipt.reason)
-        {
-            issues.push(format!(
-                "Lane `{}` via `{}` model `{}` endpoint `{}`: `{}` - {}",
-                receipt.lane,
-                receipt.provider,
-                receipt.model,
-                receipt.endpoint_kind,
-                receipt.status,
-                receipt.reason
-            ));
+        if legacy_disabled_lane(review, &receipt.lane, &receipt.status, &receipt.reason) {
+            represented.push(model_issue_from_receipt(receipt));
+        } else if is_model_receipt_evidence_issue(receipt) {
+            let issue = model_issue_from_receipt(receipt);
+            issues.push(lane_evidence_description(&issue));
+            represented.push(issue);
         }
     }
     for receipt in &review.missing_or_failed_model_evidence {
-        if legacy_disabled_lane(review, &receipt.lane, &receipt.status, &receipt.reason) {
+        if represented.contains(receipt) {
             continue;
         }
-        let issue = if receipt.lane == "provider-preflight" {
-            format!(
-                "Provider preflight `{}` model `{}` endpoint `{}`: `{}` - {}",
-                receipt.provider,
-                receipt.model,
-                receipt.endpoint_kind,
-                receipt.status,
-                receipt.reason
-            )
-        } else {
-            format!(
-                "Lane `{}` via `{}` model `{}` endpoint `{}`: `{}` - {}",
-                receipt.lane,
-                receipt.provider,
-                receipt.model,
-                receipt.endpoint_kind,
-                receipt.status,
-                receipt.reason
-            )
-        };
+        // Preserve the old fallback for standalone disabled lane issues. An orphan
+        // bearing the historical preflight marker has ambiguous provenance; retain it.
+        if receipt.lane != "provider-preflight"
+            && legacy_disabled_lane(review, &receipt.lane, &receipt.status, &receipt.reason)
+        {
+            continue;
+        }
+        let issue = lane_evidence_description(receipt);
         if !issues.contains(&issue) {
             issues.push(issue);
         }
     }
     issues
+}
+
+fn lane_evidence_description(receipt: &ModelEvidenceIssue) -> String {
+    format!(
+        "Lane `{}` via `{}` model `{}` endpoint `{}`: `{}` - {}",
+        receipt.lane,
+        receipt.provider,
+        receipt.model,
+        receipt.endpoint_kind,
+        receipt.status,
+        receipt.reason
+    )
 }
 
 // Old packets duplicated disabled diagnostics in the explicit evidence-issue list.
@@ -153,7 +144,6 @@ fn legacy_disabled_lane(
 ) -> bool {
     review.model_mode == "off"
         && !lane.trim().is_empty()
-        && lane != "provider-preflight"
         && status == "skipped"
         && reason == "model-mode off"
 }

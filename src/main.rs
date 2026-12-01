@@ -2831,7 +2831,7 @@ struct ProviderPreflightReceipt {
     cache_usage: ModelCacheUsage,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct ModelEvidenceIssue {
     lane: String,
     provider: String,
