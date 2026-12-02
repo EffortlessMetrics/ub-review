@@ -70,11 +70,34 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
     let runtime = current_portfolio_runtime(profile, box_state, run_started)?;
     let tasks = focused_test_candidates_from_diff(diff, &[], Some(impact));
     let catalog = prior_proof_test_catalog(diff, seeded_requests, impact);
+    let mut pending = Vec::new();
+    let mut covered = Vec::new();
+    for task in &tasks {
+        if let Some(receipt) =
+            required_receipt_covering_impact_head(task, &catalog, prior, diff, budget)
+        {
+            covered.push(ProofPortfolioDecision {
+                task_id: task.id.clone(),
+                kind: "focused-head".to_owned(),
+                status: "satisfied_by_existing_evidence".to_owned(),
+                reason: format!(
+                    "the HEAD command already passed in Required red/green receipt {}",
+                    receipt.id
+                ),
+                required: false,
+                estimated_cost_sec: focused_test_task_command_timeout(task, budget),
+                request_ids: Vec::new(),
+                receipt_ids: vec![receipt.id.clone()],
+            });
+        } else {
+            pending.push(task.clone());
+        }
+    }
     let (budget, prior_files) =
         prior_file_capacity(total_budget, budget, &prior.resource_leases, &catalog);
     let selection = select_proof_portfolio_with_prior_files(
         ProofPortfolioInput {
-            test_tasks: &tasks,
+            test_tasks: &pending,
             build_tasks: &[],
             proof_requests: &[],
             proof_receipts: &prior.proof_receipts,
@@ -118,10 +141,10 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         .collect::<Vec<_>>();
     let (final_budget, final_files) =
         prior_file_capacity(total_budget, final_budget, &all_leases, &catalog);
-    let final_selection =
+    let mut final_selection =
         defer_unexecuted_final_selection(select_proof_portfolio_with_prior_files(
             ProofPortfolioInput {
-                test_tasks: &tasks,
+                test_tasks: &pending,
                 build_tasks: &[],
                 proof_requests: &[],
                 proof_receipts: &receipts,
@@ -131,6 +154,7 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
             },
             &final_files,
         ));
+    final_selection.decisions.extend(covered);
     write_proof_portfolio_selection_artifact(
         out,
         diff,
@@ -141,6 +165,84 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         final_selection,
     )?;
     Ok(result)
+}
+
+/// Only the optional impact consumer can reuse this observation. Its decision
+/// links to the original receipt; the Required task keeps both sides and its
+/// own interpretation. Inputs are the live seeded phase, before revision
+/// stamping at packet write time, never receipts imported from another run.
+fn required_receipt_covering_impact_head<'a>(
+    impact: &FocusedTestTask,
+    catalog: &[FocusedTestTask],
+    prior: &'a ProofBrokerResult,
+    diff: &DiffContext,
+    budget: ProofBudget,
+) -> Option<&'a ProofReceipt> {
+    if impact.mode != FocusedProofMode::HeadOnly
+        || impact.required
+        || !impact.request_ids.is_empty()
+    {
+        return None;
+    }
+    let specs = impact.command_specs.as_ref()?;
+    let producer = catalog.iter().find(|task| {
+        task.required
+            && task.mode == FocusedProofMode::RedGreen
+            && task.file == impact.file
+            && task.test_name == impact.test_name
+            && task.command_specs.as_ref().is_some_and(|pair| {
+                pair.head.argv == specs.head.argv && pair.head.env == specs.head.env
+            })
+    })?;
+    let mut matching = prior.proof_receipts.iter().filter(|r| r.id == producer.id);
+    let receipt = matching.next()?;
+    let mut leases = prior
+        .resource_leases
+        .iter()
+        .filter(|l| l.consumer == producer.id);
+    let lease = leases.next()?;
+    if matching.next().is_some()
+        || leases.next().is_some()
+        || lease.status != "granted"
+        || lease.kind != "focused-test"
+        || lease.revision.is_some()
+        || receipt.revision.is_some()
+        || receipt.base != diff.base
+        || receipt.head != diff.head
+        || receipt.kind != "focused-red-green"
+        || receipt.test_patch_mode != "base-plus-tests"
+        || producer.request_ids.is_empty()
+        || !producer
+            .request_ids
+            .iter()
+            .all(|id| receipt.request_ids.contains(id))
+    {
+        return None;
+    }
+    let [head, base] = receipt.commands.as_slice() else {
+        return None;
+    };
+    let completed_comparison = match receipt.result.as_str() {
+        "discriminating" => base.status == "failed" && base.exit_code.is_some_and(|code| code != 0),
+        "non_discriminating" => base.status == "passed" && base.exit_code == Some(0),
+        _ => false,
+    };
+    let command = crate::test_parse::command_display_with_env(&specs.head.env, &specs.head.argv);
+    (head.side == "head"
+        && head.command == command
+        && head.env == specs.head.env
+        && head.status == "passed"
+        && head.exit_code == Some(0)
+        && !head.timed_out
+        && head.timeout_sec > 0
+        && head.timeout_sec <= focused_test_task_command_timeout(impact, budget)
+        && base.side == "base-plus-tests"
+        && base.command == command
+        && base.env == specs.head.env
+        && base.timeout_sec > 0
+        && !base.timed_out
+        && completed_comparison)
+        .then_some(receipt)
 }
 
 #[expect(
@@ -419,7 +521,7 @@ fn prior_file_capacity(
     let mut unknown = 0usize;
     if leases.iter().any(|lease| {
         matches!(lease.kind.as_str(), "focused-test" | "focused-build")
-            && matches!(lease.status.as_str(), "exhausted" | "absent")
+            && focused_proof_lease_blocks_budget(&lease.status)
     }) {
         return (remaining, files);
     }
@@ -3096,8 +3198,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn prior_catalog_retains_impact_and_requested_identities_for_same_target() -> Result<()> {
+    fn matching_impact_and_required_test() -> (DiffContext, ImpactPlan, ProofRequest) {
         let diff = test_diff();
         let impact = ImpactPlan {
             schema: "ub-review.impact_plan.v1",
@@ -3121,6 +3222,28 @@ mod tests {
         };
         let mut request = proof_request("requested-cli", true);
         request.command = "cargo test --locked --package fixture --test cli".to_owned();
+        (diff, impact, request)
+    }
+
+    fn passed_cargo_head(request: &ProofRequest) -> ProofCommandReceipt {
+        ProofCommandReceipt {
+            side: "head".to_owned(),
+            command: request.command.clone(),
+            env: BTreeMap::new(),
+            status: "passed".to_owned(),
+            exit_code: Some(0),
+            timed_out: false,
+            timeout_sec: request.timeout_sec,
+            duration_ms: 5,
+            stdout: String::new(),
+            stderr: String::new(),
+            reason: "completed".to_owned(),
+        }
+    }
+
+    #[test]
+    fn prior_catalog_retains_impact_and_requested_identities_for_same_target() -> Result<()> {
+        let (diff, impact, request) = matching_impact_and_required_test();
         let catalog = prior_proof_test_catalog(&diff, std::slice::from_ref(&request), &impact);
         let head = catalog
             .iter()
@@ -3138,12 +3261,21 @@ mod tests {
         total.max_focused_test_files = 1;
         let (remaining, files) = prior_file_capacity(total, total, &[lease], &catalog);
         assert!(files.contains(&redgreen.file));
+        // Reverse order: the passing impact process cannot answer the
+        // stronger request. The broker must still select the red/green task.
+        let head_receipt = focused_head_receipt(
+            &diff,
+            head,
+            vec![passed_cargo_head(&request)],
+            "head_passed".to_owned(),
+            String::new(),
+        );
         let selected = select_proof_portfolio_with_prior_files(
             ProofPortfolioInput {
                 test_tasks: std::slice::from_ref(redgreen),
                 build_tasks: &[],
                 proof_requests: std::slice::from_ref(&request),
-                proof_receipts: &[],
+                proof_receipts: &[head_receipt],
                 head: &diff.head,
                 budget: remaining,
                 runtime: portfolio_runtime_for_test(600, 4, Some(8192), Some(20000)),
@@ -3151,6 +3283,94 @@ mod tests {
             &files,
         );
         assert_eq!(selected.test_tasks.len(), 1, "{:?}", selected.decisions);
+        Ok(())
+    }
+
+    #[test]
+    fn impact_head_reuse_requires_the_current_leased_comparison_and_exact_command() -> Result<()> {
+        let (diff, impact, request) = matching_impact_and_required_test();
+        let catalog = prior_proof_test_catalog(&diff, std::slice::from_ref(&request), &impact);
+        let impact = catalog
+            .iter()
+            .find(|t| t.mode == FocusedProofMode::HeadOnly)
+            .context("impact task")?;
+        let producer = catalog
+            .iter()
+            .find(|t| t.required)
+            .context("required task")?;
+        let budget = proof_budget_for_test(3, 600);
+        let head = passed_cargo_head(&request);
+        let base = ProofCommandReceipt {
+            side: "base-plus-tests".to_owned(),
+            ..head.clone()
+        };
+        let receipt = focused_red_green_receipt(
+            &diff,
+            producer,
+            vec![head, base],
+            "non_discriminating".to_owned(),
+            String::new(),
+        );
+        let lease = granted_focused_test_lease(&producer.id, request.timeout_sec);
+        let covers = |receipt, lease| {
+            required_receipt_covering_impact_head(
+                impact,
+                &catalog,
+                &ProofBrokerResult {
+                    proof_receipts: vec![receipt],
+                    resource_leases: vec![lease],
+                },
+                &diff,
+                budget,
+            )
+            .is_some()
+        };
+        assert!(covers(receipt.clone(), lease.clone()));
+        for invalid in [
+            ProofReceipt {
+                id: impact.id.clone(),
+                ..receipt.clone()
+            },
+            ProofReceipt {
+                head: "older".to_owned(),
+                ..receipt.clone()
+            },
+            ProofReceipt {
+                base: "other".to_owned(),
+                ..receipt.clone()
+            },
+            ProofReceipt {
+                request_ids: vec!["unrelated".to_owned()],
+                ..receipt.clone()
+            },
+            ProofReceipt {
+                result: "skipped_profile".to_owned(),
+                ..receipt.clone()
+            },
+            ProofReceipt {
+                commands: vec![receipt.commands[0].clone()],
+                ..receipt.clone()
+            },
+        ] {
+            assert!(!covers(invalid, lease.clone()));
+        }
+        let mut other_command = receipt.clone();
+        other_command.commands[0].command.push_str(" --exact");
+        assert!(!covers(other_command, lease.clone()));
+        let mut other_env = receipt.clone();
+        other_env.commands[0]
+            .env
+            .insert("RUSTFLAGS".to_owned(), "-Copt-level=3".to_owned());
+        assert!(!covers(other_env, lease.clone()));
+        let mut timed_out = receipt.clone();
+        timed_out.commands[0].timed_out = true;
+        assert!(!covers(timed_out, lease.clone()));
+        let mut interrupted = receipt.clone();
+        interrupted.commands[0].exit_code = None;
+        assert!(!covers(interrupted, lease.clone()));
+        let mut refused = lease;
+        refused.status = "absent".to_owned();
+        assert!(!covers(receipt, refused));
         Ok(())
     }
 
