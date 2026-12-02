@@ -145,6 +145,11 @@ pub(crate) fn starter_config(profile: &str) -> Config {
     };
     config.repo.kind.clear();
     config.repo.ledger.clear();
+    // Leave this repository-local sensor to discovery. Serializing its
+    // built-in policy would explicitly opt every fresh consumer into it.
+    if profile == "gh-runner" {
+        config.tools.remove("artifact-verifier");
+    }
     config
 }
 

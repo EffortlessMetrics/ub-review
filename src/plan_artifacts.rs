@@ -52,6 +52,7 @@ pub(crate) fn prepare_plan(
         revision.validate()?;
         let mut plan = build_plan(&config, profile, &box_state, &diff, &args.root, allow_heavy);
         apply_plan_selectors(&mut plan, selectors)?;
+        apply_repository_verifier_default(&mut plan, &config, selectors, &args.root);
         Ok((diff, box_state, plan, revision))
     })();
     let (diff, box_state, plan, revision) = prepared.map_err(|error| {
@@ -64,6 +65,34 @@ pub(crate) fn prepare_plan(
         }
     })?;
     Ok((config, diff, box_state, plan, revision))
+}
+
+/// An explicitly configured or selected verifier owns its normal execution
+/// result, including a missing-script failure. Only infer applicability for
+/// the built-in default in generic gh-runner repositories.
+fn apply_repository_verifier_default(
+    plan: &mut Plan,
+    config: &Config,
+    selectors: &SelectorArgs,
+    root: &Path,
+) {
+    if plan.profile_name != "gh-runner"
+        || config.repo.kind == "bun"
+        || !selector_values_or_empty(&selectors.tools).is_empty()
+    {
+        return;
+    }
+    if let Some(tool) = config.tools.get("artifact-verifier")
+        && !tool.provided.table
+        && let Some(sensor) = plan
+            .sensors
+            .iter_mut()
+            .find(|sensor| sensor.id == "artifact-verifier")
+        && matches!(root.join(BUN_ARTIFACT_VERIFIER).try_exists(), Ok(false))
+    {
+        sensor.run = false;
+        sensor.reason = format!("repository verifier {BUN_ARTIFACT_VERIFIER} is absent");
+    }
 }
 
 pub(crate) fn trusted_diff_inputs(args: &ReviewArgs) -> Result<Option<TrustedDiffInputs>> {

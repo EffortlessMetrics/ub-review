@@ -11,6 +11,8 @@ use crate::{
 };
 use std::path::Path;
 
+pub(crate) const BUN_ARTIFACT_VERIFIER: &str = "scripts/verify-bun-review-artifacts.py";
+
 pub(crate) fn sensor_run_input_path(sensor_dir: &Path, name: &str) -> String {
     sensor_dir
         .parent()
@@ -139,7 +141,7 @@ pub(crate) fn build_sensor_argv(
         ],
         "artifact-verifier" => vec![
             "python".to_owned(),
-            "scripts/verify-bun-review-artifacts.py".to_owned(),
+            BUN_ARTIFACT_VERIFIER.to_owned(),
             "--self-test".to_owned(),
         ],
         "ast-grep" => {
