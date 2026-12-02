@@ -3,10 +3,6 @@
 //! Callers inject monotonic timestamps and resource reservations. No clock,
 //! filesystem, process, scheduler, or artifact I/O lives here. The reducer
 //! binds every task to the admitted revision and rejects events atomically.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "tracked in policy/allow.toml#task-ledger-shadow")
-)]
 
 use crate::RevisionRef;
 use anyhow::{Result, ensure};
@@ -133,11 +129,13 @@ impl ResourceReservation {
     }
 
     /// Return the reserved resource class.
+    #[cfg(test)]
     pub(crate) const fn class(&self) -> TaskResourceClass {
         self.class
     }
 
     /// Return the reserved unit count.
+    #[cfg(test)]
     pub(crate) const fn units(&self) -> u64 {
         self.units
     }
@@ -161,6 +159,7 @@ impl TaskExecutionLimits {
     }
 
     /// Return the admission-metadata timeout ceiling.
+    #[cfg(test)]
     pub(crate) const fn timeout_ceiling_ms(&self) -> u64 {
         self.timeout_ceiling_ms
     }
@@ -366,6 +365,7 @@ pub(crate) struct TaskReducer {
 
 impl TaskReducer {
     /// Construct an empty reducer.
+    #[cfg(test)]
     pub(crate) fn new() -> Self {
         Self::default()
     }

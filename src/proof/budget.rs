@@ -174,7 +174,11 @@ fn focused_proof_budget_with_charges(
         .filter(|lease| lease.status == "granted")
         .fold(0_u64, |total, lease| total.saturating_add(charge(lease)));
     budget.max_focused_tests = budget.max_focused_tests.saturating_sub(granted);
-    budget.max_focused_test_files = budget.max_focused_test_files.saturating_sub(granted);
+    let granted_tests = focused_leases
+        .iter()
+        .filter(|lease| lease.status == "granted" && lease.kind == "focused-test")
+        .count();
+    budget.max_focused_test_files = budget.max_focused_test_files.saturating_sub(granted_tests);
     budget.max_total_seconds = budget.max_total_seconds.saturating_sub(granted_seconds);
     budget
 }
@@ -183,8 +187,10 @@ fn focused_proof_lease_counts_budget(kind: &str) -> bool {
     matches!(kind, "focused-test" | "focused-build")
 }
 
-fn focused_proof_lease_blocks_budget(status: &str) -> bool {
-    matches!(status, "exhausted" | "absent")
+pub(crate) fn focused_proof_lease_blocks_budget(status: &str) -> bool {
+    // An absent worker prevents execution in its own runner; it reserves no
+    // shared file, task slot, or time from an enabled runner.
+    status == "exhausted"
 }
 
 #[cfg(test)]
@@ -628,7 +634,7 @@ mod tests {
     #[test]
     fn focused_proof_lease_statuses_block_budget_when_no_command_may_run() {
         assert!(focused_proof_lease_blocks_budget("exhausted"));
-        assert!(focused_proof_lease_blocks_budget("absent"));
+        assert!(!focused_proof_lease_blocks_budget("absent"));
         assert!(!focused_proof_lease_blocks_budget("granted"));
         assert!(!focused_proof_lease_blocks_budget("skipped_profile"));
     }
@@ -645,7 +651,7 @@ mod tests {
         );
 
         assert_eq!(remaining.max_focused_tests, 2);
-        assert_eq!(remaining.max_focused_test_files, 1);
+        assert_eq!(remaining.max_focused_test_files, 2);
         assert_eq!(remaining.max_total_seconds, 420);
         assert_eq!(remaining.per_command_timeout_sec, 300);
     }
@@ -664,16 +670,17 @@ mod tests {
     }
 
     #[test]
-    fn remaining_focused_proof_budget_zeroes_after_absent_focused_lease() {
+    fn absent_workers_leave_shared_budget_for_granted_work() {
         let remaining = remaining_focused_proof_budget(
             test_budget(),
-            &[test_lease("focused-build", "absent", 120)],
+            &[
+                test_lease("focused-build", "absent", 120),
+                test_lease("focused-test", "granted", 30),
+            ],
         );
-
-        assert_eq!(remaining.max_focused_tests, 0);
-        assert_eq!(remaining.max_focused_test_files, 0);
-        assert_eq!(remaining.max_total_seconds, 0);
-        assert_eq!(remaining.per_command_timeout_sec, 300);
+        assert_eq!(remaining.max_focused_test_files, 2);
+        assert_eq!(remaining.max_focused_tests, 3);
+        assert_eq!(remaining.max_total_seconds, 570);
     }
 
     #[test]

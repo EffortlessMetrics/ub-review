@@ -78,12 +78,17 @@ a concurrency primitive. The broker is a sequential loop over tasks.
 `command.rs:65-80`) refuses to run unless `lease.status == "granted"` AND
 `lease.consumer == receipt_id` — a command cannot borrow another task's lease.
 
+When a seeded Required Cargo red/green comparison has already run the exact
+optional impact test at HEAD, the impact decision links to that receipt. The
+original task keeps its lease and both command results. An earlier HEAD-only
+impact receipt cannot discharge a subsequent Required base comparison.
+
 **Status vocabulary** (string-typed):
 
 | Status | Meaning | Budget effect |
 |---|---|---|
 | `granted` | Leased; command may run. | Subtracts from remaining budget. |
-| `absent` | Profile opts out of the whole proof class (`limits.tests == 0` / `limits.builds == 0`). | **Blocks** further budget (`focused_proof_lease_blocks_budget`, `budget.rs:97`). |
+| `absent` | Profile opts out of the whole proof class (`limits.tests == 0` / `limits.builds == 0`). | Consumes no shared slots, files, or time. The disabled class still yields `skipped_profile`. |
 | `exhausted` | Runtime time/count budget used up. | **Blocks** further budget. |
 | `skipped_profile` | `args.dry_run` set; broker did not execute. | Ignored (non-blocking). |
 
@@ -251,7 +256,7 @@ The contract above is test-pinned by the proof module's test suite. The load-bea
 - **Budget**: `proof_budget_comes_from_runtime_profile_budgets` (`budget.rs:134`),
   `remaining_focused_proof_budget_subtracts_granted_focused_leases` (`budget.rs:367`),
   `remaining_focused_proof_budget_zeroes_after_exhausted_focused_lease` (`budget.rs:384`),
-  `remaining_focused_proof_budget_zeroes_after_absent_focused_lease` (`budget.rs:397`),
+  `absent_workers_leave_shared_budget_for_granted_work` (`budget.rs`),
   `invalid_enabled_proof_budget_is_rejected` (`budget.rs:158`).
 - **Edge cases**: see the table above (each row cites its pinning test).
 - **End-to-end**: `run_executes_focused_proof_and_writes_receipts` (integration,
