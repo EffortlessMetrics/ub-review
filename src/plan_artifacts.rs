@@ -25,8 +25,9 @@ pub(crate) fn prepare_plan(
     let prepared: Result<_> = (|| {
         let profile = config.selected_profile()?;
         let box_state = BoxState::detect()?;
-        let (diff, revision) = if let Some(admission) = trusted_admission {
-            admission
+        let trusted_verifier = trusted_admission.as_ref().map(|(_, _, present)| *present);
+        let (diff, revision) = if let Some((diff, revision, _)) = trusted_admission {
+            (diff, revision)
         } else {
             let diff = DiffContext::from_git(&args.root, &args.base, &args.head)?;
             // A1.2 (#949): admit the exact reviewed revision next to the diff so the
@@ -52,7 +53,14 @@ pub(crate) fn prepare_plan(
         revision.validate()?;
         let mut plan = build_plan(&config, profile, &box_state, &diff, &args.root, allow_heavy);
         apply_plan_selectors(&mut plan, selectors)?;
-        apply_repository_verifier_default(&mut plan, &config, selectors, &args.root);
+        apply_repository_verifier_default(
+            &mut plan,
+            &config,
+            selectors,
+            &args.root,
+            &revision,
+            trusted_verifier,
+        )?;
         Ok((diff, box_state, plan, revision))
     })();
     let (diff, box_state, plan, revision) = prepared.map_err(|error| {
@@ -75,12 +83,11 @@ fn apply_repository_verifier_default(
     config: &Config,
     selectors: &SelectorArgs,
     root: &Path,
-) {
-    if plan.profile_name != "gh-runner"
-        || config.repo.kind == "bun"
-        || !selector_values_or_empty(&selectors.tools).is_empty()
-    {
-        return;
+    revision: &RevisionAdmission,
+    trusted_verifier: Option<bool>,
+) -> Result<()> {
+    if plan.profile_name != "gh-runner" || !selector_values_or_empty(&selectors.tools).is_empty() {
+        return Ok(());
     }
     if let Some(tool) = config.tools.get("artifact-verifier")
         && !tool.provided.table
@@ -88,11 +95,21 @@ fn apply_repository_verifier_default(
             .sensors
             .iter_mut()
             .find(|sensor| sensor.id == "artifact-verifier")
-        && matches!(root.join(BUN_ARTIFACT_VERIFIER).try_exists(), Ok(false))
     {
-        sensor.run = false;
-        sensor.reason = format!("repository verifier {BUN_ARTIFACT_VERIFIER} is absent");
+        let present = match trusted_verifier {
+            Some(present) => present,
+            None => {
+                !git_text(root, &verifier_tree_query(&revision.reviewed_commit_oid))?.is_empty()
+            }
+        };
+        if !present {
+            sensor.run = false;
+            sensor.reason = format!(
+                "repository verifier {BUN_ARTIFACT_VERIFIER} is absent from the reviewed tree"
+            );
+        }
     }
+    Ok(())
 }
 
 pub(crate) fn trusted_diff_inputs(args: &ReviewArgs) -> Result<Option<TrustedDiffInputs>> {

@@ -273,8 +273,22 @@ fn gh_runner_starter_discovers_the_repository_verifier_and_respects_explicit_pol
 
     let script = repo.join("scripts/verify-bun-review-artifacts.py");
     write_file(&script, "# repository verifier\n")?;
+    check(false, false)?; // untracked files are outside the reviewed tree
+    run(
+        &repo,
+        "git",
+        &["add", "scripts/verify-bun-review-artifacts.py"],
+    )?;
+    run(&repo, "git", &["commit", "-m", "Add repository verifier"])?;
     check(false, true)?;
     fs::remove_file(script)?;
+    check(false, true)?; // tracked but unavailable remains applicable
+    run(
+        &repo,
+        "git",
+        &["commit", "-am", "Remove repository verifier"],
+    )?;
+    check(false, false)?;
     write_file(
         &config,
         &format!("{inherited}\n[tools.artifact-verifier]\nenabled = true\n"),

@@ -724,8 +724,11 @@ fn sensor_process_disposition(status: &str) -> TaskTerminalDisposition {
 }
 
 fn remove_prior_sensor_status(dir: &Path) -> Result<()> {
-    let path = dir.join("ub-review-sensor-status.json");
-    match fs::remove_file(&path) {
+    remove_previous_receipt(&dir.join("ub-review-sensor-status.json"))
+}
+
+fn remove_previous_receipt(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error).with_context(|| format!("remove stale {}", path.display())),
@@ -1149,8 +1152,13 @@ pub(crate) fn write_sensor_status(
     fields: SensorStatusWrite<'_>,
 ) -> Result<()> {
     let dir = out.join("sensors").join(&sensor.id);
-    fs::create_dir_all(&dir)?;
-    ensure_sensor_text_receipts(&dir)?;
+    let skipped_verifier = sensor.id == "artifact-verifier" && fields.status == "skipped";
+    if skipped_verifier {
+        prepare_skipped_verifier_receipts(out, &dir)?;
+    } else {
+        fs::create_dir_all(&dir)?;
+        ensure_sensor_text_receipts(&dir)?;
+    }
     let mut value = serde_json::json!({
         "sensor": sensor.id,
         "status": fields.status,
@@ -1174,11 +1182,45 @@ pub(crate) fn write_sensor_status(
     // receipts while the main thread may concurrently read them for renders.
     let status_path = dir.join("ub-review-sensor-status.json");
     let tmp_path = dir.join("ub-review-sensor-status.json.tmp");
-    fs::write(&tmp_path, serde_json::to_vec_pretty(&value)?)?;
+    if skipped_verifier {
+        let file = fs::File::create_new(&tmp_path)
+            .with_context(|| format!("reserve verifier status {}", tmp_path.display()))?;
+        serde_json::to_writer_pretty(file, &value)?;
+    } else {
+        fs::write(&tmp_path, serde_json::to_vec_pretty(&value)?)?;
+    }
     fs::rename(&tmp_path, &status_path)
         .with_context(|| format!("publish sensor status {}", status_path.display()))?;
     if sensor.id == "coverage" {
         write_coverage_status_receipt(&dir, fields)?;
+    }
+    Ok(())
+}
+
+/// A skipped verifier has exactly two empty stream placeholders. Reuse a
+/// packet without following links to previous stream contents or sweeping
+/// unrelated files. Invalidate the prior status before publishing this attempt.
+fn prepare_skipped_verifier_receipts(out: &Path, dir: &Path) -> Result<()> {
+    for path in [out.join("sensors").as_path(), dir] {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(e)
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && fs::symlink_metadata(path)?.is_dir() => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("prepare verifier receipt directory {}", path.display())
+                });
+            }
+        }
+    }
+    remove_prior_sensor_status(dir)?;
+    remove_previous_receipt(&dir.join("ub-review-sensor-status.json.tmp"))?;
+    for name in ["stdout.txt", "stderr.txt"] {
+        let path = dir.join(name);
+        remove_previous_receipt(&path)?;
+        fs::File::create_new(&path)
+            .with_context(|| format!("create empty verifier stream {}", path.display()))?;
     }
     Ok(())
 }
@@ -1271,6 +1313,42 @@ mod tests {
     use crate::task_ledger::TaskTerminalDisposition;
     use crate::tests::{run_test_command, sensor_plan, sleeper_argv, test_diff, test_plan};
     use crate::*;
+
+    #[test]
+    fn skipped_verifier_publishes_empty_current_streams_on_reuse() -> Result<()> {
+        let out = tempfile::tempdir()?;
+        let sensor = sensor_plan("artifact-verifier", "python", false);
+        let dir = out.path().join("sensors/artifact-verifier");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("stdout.txt"), "previous verifier passed")?;
+        fs::write(dir.join("stderr.txt"), "previous diagnostic")?;
+        fs::write(dir.join("notes"), "keep")?;
+        for _ in 0..2 {
+            write_sensor_status(
+                out.path(),
+                &sensor,
+                SensorStatusWrite {
+                    status: "skipped",
+                    argv: &[],
+                    duration_ms: 0,
+                    reason: "absent from reviewed tree",
+                    exit_code: None,
+                    timed_out: false,
+                },
+            )?;
+            let status: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("ub-review-sensor-status.json"))?)?;
+            assert_eq!(status["status"], "skipped");
+            assert_eq!(
+                status["outputs"],
+                serde_json::json!(["stdout.txt", "stderr.txt"])
+            );
+            assert!(fs::read(dir.join("stdout.txt"))?.is_empty());
+            assert!(fs::read(dir.join("stderr.txt"))?.is_empty());
+            assert_eq!(fs::read_to_string(dir.join("notes"))?, "keep");
+        }
+        Ok(())
+    }
 
     #[test]
     fn sensor_pool_routes_shared_cargo_targets_to_one_ordered_queue() -> Result<()> {
