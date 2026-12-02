@@ -301,3 +301,80 @@ fn gh_runner_starter_discovers_the_repository_verifier_and_respects_explicit_pol
     check(true, false)?;
     Ok(())
 }
+
+#[test]
+fn linked_verifier_directory_is_reported_as_missing_evidence() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    write_file(
+        &repo.join("tools/verify-bun-review-artifacts.py"),
+        "# verifier\n",
+    )?;
+    // Build an actual Git symlink entry without depending on whether the
+    // host can materialize a symlink. Only the committed tree owns discovery.
+    write_file(&repo.join("link-target"), "tools")?;
+    let object = isolated_command("git", &repo)
+        .args(["hash-object", "-w", "link-target"])
+        .output()?;
+    anyhow::ensure!(object.status.success(), "could not store the symlink blob");
+    let oid = String::from_utf8(object.stdout)?;
+    run(&repo, "git", &["add", "tools"])?;
+    run(
+        &repo,
+        "git",
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{},scripts", oid.trim()),
+        ],
+    )?;
+    run(&repo, "git", &["commit", "-m", "Link verifier directory"])?;
+
+    let bin = env!("CARGO_BIN_EXE_ub-review");
+    run(&repo, bin, &["init", "--profile", "gh-runner"])?;
+    let out = temp.path().join("packet");
+    run(
+        &repo,
+        bin,
+        &[
+            "run",
+            "--base",
+            "HEAD^",
+            "--head",
+            "HEAD",
+            "--dry-run",
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--out",
+            path_str(&out)?,
+        ],
+    )?;
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(
+        out.join("sensors/artifact-verifier/ub-review-sensor-status.json"),
+    )?)?;
+    assert_eq!(receipt["status"], "skipped");
+    assert!(
+        receipt["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("indeterminate"))
+    );
+    let summary = fs::read_to_string(out.join("running-summary.md"))?;
+    let missing = summary
+        .split_once("## Missing evidence\n")
+        .context("missing evidence section")?
+        .1
+        .split("\n## ")
+        .next()
+        .context("empty summary")?;
+    assert!(
+        missing
+            .lines()
+            .any(|line| line.contains("artifact-verifier") && line.contains("indeterminate"))
+    );
+    Ok(())
+}

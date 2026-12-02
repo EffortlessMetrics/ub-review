@@ -414,6 +414,8 @@ pub(crate) fn is_sensor_evidence_issue(sensor: &SensorPlan, status: &str, reason
 pub(crate) fn is_sensor_skipped_evidence_issue(sensor: &SensorPlan, reason: &str) -> bool {
     sensor.required
         || sensor.run
+        || (sensor.id == "artifact-verifier"
+            && reason == crate::plan_artifacts::VERIFIER_INDETERMINATE_REASON)
         || reason == "dry-run; sensor not executed"
         || reason.starts_with("box guard failed")
 }

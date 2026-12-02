@@ -63,7 +63,7 @@ const MAX_TRUSTED_DIFF_PATCH_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) fn admit_trusted_diff(
     root: &Path,
     inputs: &TrustedDiffInputs,
-) -> Result<(crate::DiffContext, RevisionAdmission, bool)> {
+) -> Result<(crate::DiffContext, RevisionAdmission, VerifierPresence)> {
     let base_tree = inputs.base_tree.trim();
     let head_sha = inputs.head_sha.trim();
     if let Some(pr_head_sha) = inputs
@@ -103,7 +103,7 @@ pub(crate) fn admit_trusted_diff(
         bail!("trusted diff patch must not be empty");
     }
 
-    let (derived_tree, derived_paths, verifier_present) =
+    let (derived_tree, derived_paths, verifier_presence) =
         derive_patched_tree(root, base_tree, patch.as_bytes())?;
     if derived_paths != changed_files {
         bail!(
@@ -144,7 +144,7 @@ pub(crate) fn admit_trusted_diff(
         flags,
         diff_class,
     };
-    Ok((diff, admission, verifier_present))
+    Ok((diff, admission, verifier_presence))
 }
 
 fn read_trusted_changed_files(path: &Path) -> Result<Vec<String>> {
@@ -264,22 +264,42 @@ impl Drop for AdmissionScratch {
     }
 }
 
-pub(crate) fn verifier_tree_query(treeish: &str) -> [&str; 6] {
-    [
-        "ls-tree",
-        "--full-tree",
-        "--name-only",
-        treeish,
-        "--",
-        crate::BUN_ARTIFACT_VERIFIER,
-    ]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifierPresence {
+    Present,
+    Absent,
+    Indeterminate,
+}
+
+pub(crate) fn reviewed_verifier_presence(
+    treeish: &str,
+    mut query: impl FnMut([&str; 5]) -> Result<String>,
+) -> Result<VerifierPresence> {
+    let mut entry = |path: &str| query(["ls-tree", "--full-tree", treeish, "--", path]);
+    let verifier = crate::BUN_ARTIFACT_VERIFIER;
+    if !entry(verifier)?.is_empty() {
+        return Ok(VerifierPresence::Present);
+    }
+    // ls-tree does not descend through symlinks or gitlinks. An empty leaf
+    // lookup is inconclusive across either boundary. Inspect individual
+    // ancestor modes without resolving their targets or enumerating siblings.
+    for (slash, _) in verifier.match_indices('/') {
+        let ancestor = entry(&verifier[..slash])?;
+        if matches!(
+            ancestor.split_ascii_whitespace().next(),
+            Some("120000" | "160000")
+        ) {
+            return Ok(VerifierPresence::Indeterminate);
+        }
+    }
+    Ok(VerifierPresence::Absent)
 }
 
 fn derive_patched_tree(
     root: &Path,
     base_tree: &str,
     patch: &[u8],
-) -> Result<(String, Vec<String>, bool)> {
+) -> Result<(String, Vec<String>, VerifierPresence)> {
     let scratch = AdmissionScratch::create()?;
     let object_dir_text = git_text(root, &["rev-parse", "--git-path", "objects"])?;
     let object_dir = PathBuf::from(object_dir_text.trim());
@@ -331,10 +351,11 @@ fn derive_patched_tree(
     // The candidate tree may exist only in this temporary object store.
     // Inspect its entry without looking up the untrusted head label or
     // materializing candidate code in the base checkout.
-    let verifier_present =
-        !trusted_git(root, &scratch, &object_dir, verifier_tree_query(&head_tree))?.is_empty();
+    let verifier_presence = reviewed_verifier_presence(&head_tree, |args| {
+        trusted_git(root, &scratch, &object_dir, args)
+    })?;
     scratch.close()?;
-    Ok((head_tree, paths, verifier_present))
+    Ok((head_tree, paths, verifier_presence))
 }
 
 fn trusted_git<const N: usize>(
@@ -756,7 +777,14 @@ mod tests {
             let patch = git(&repo, &["diff", "--binary", base, head])?;
             let (_, _, discovered) =
                 derive_patched_tree(repo.root(), base_tree.trim(), patch.as_bytes())?;
-            assert_eq!(discovered, expected);
+            assert_eq!(
+                discovered,
+                if expected {
+                    VerifierPresence::Present
+                } else {
+                    VerifierPresence::Absent
+                }
+            );
             assert_eq!(
                 repo.root().join(crate::BUN_ARTIFACT_VERIFIER).exists(),
                 !expected

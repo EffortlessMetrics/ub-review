@@ -75,6 +75,9 @@ pub(crate) fn prepare_plan(
     Ok((config, diff, box_state, plan, revision))
 }
 
+pub(crate) const VERIFIER_INDETERMINATE_REASON: &str =
+    "repository verifier availability is indeterminate: the reviewed path crosses a tracked link";
+
 /// An explicitly configured or selected verifier owns its normal execution
 /// result, including a missing-script failure. Only infer applicability for
 /// the built-in default in generic gh-runner repositories.
@@ -84,7 +87,7 @@ fn apply_repository_verifier_default(
     selectors: &SelectorArgs,
     root: &Path,
     revision: &RevisionAdmission,
-    trusted_verifier: Option<bool>,
+    trusted_verifier: Option<VerifierPresence>,
 ) -> Result<()> {
     if plan.profile_name != "gh-runner" || !selector_values_or_empty(&selectors.tools).is_empty() {
         return Ok(());
@@ -96,18 +99,20 @@ fn apply_repository_verifier_default(
             .iter_mut()
             .find(|sensor| sensor.id == "artifact-verifier")
     {
-        let present = match trusted_verifier {
-            Some(present) => present,
-            None => {
-                !git_text(root, &verifier_tree_query(&revision.reviewed_commit_oid))?.is_empty()
-            }
+        let presence = match trusted_verifier {
+            Some(presence) => presence,
+            None => reviewed_verifier_presence(&revision.reviewed_commit_oid, |args| {
+                git_text(root, &args)
+            })?,
         };
-        if !present {
-            sensor.run = false;
-            sensor.reason = format!(
+        sensor.reason = match presence {
+            VerifierPresence::Present => return Ok(()),
+            VerifierPresence::Absent => format!(
                 "repository verifier {BUN_ARTIFACT_VERIFIER} is absent from the reviewed tree"
-            );
-        }
+            ),
+            VerifierPresence::Indeterminate => VERIFIER_INDETERMINATE_REASON.to_owned(),
+        };
+        sensor.run = false;
     }
     Ok(())
 }
