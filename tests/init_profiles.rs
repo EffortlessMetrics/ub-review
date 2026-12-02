@@ -222,3 +222,159 @@ fn plan_preserves_explicit_builtin_sensor_timeout_zero() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn gh_runner_starter_discovers_the_repository_verifier_and_respects_explicit_policy() -> Result<()>
+{
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    let bin = env!("CARGO_BIN_EXE_ub-review");
+    let config = repo.join(".ub-review.toml");
+    run(&repo, bin, &["init", "--profile", "gh-runner"])?;
+    let mut starter: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
+    assert!(starter["tools"].get("artifact-verifier").is_none());
+    // Host load and available disk are unrelated to this applicability test.
+    let guards = &mut starter["profiles"]["gh-runner"]["guards"];
+    guards["max_load_1m"] = toml::Value::Float(f64::from(f32::MAX));
+    guards["min_free_mem_mb"] = toml::Value::Integer(0);
+    guards["min_free_disk_mb"] = toml::Value::Integer(0);
+    let inherited = toml::to_string(&starter)?;
+    let out = temp.path().join("plan");
+    let check = |selected: bool, should_run: bool| -> Result<()> {
+        let mut args = vec![
+            "plan",
+            "--base",
+            "HEAD^",
+            "--head",
+            "HEAD",
+            "--write",
+            "--out",
+            path_str(&out)?,
+        ];
+        if selected {
+            args.extend(["--tools", "artifact-verifier"]);
+        }
+        run(&repo, bin, &args)?;
+        let plan: serde_json::Value = serde_json::from_slice(&fs::read(out.join("plan.json"))?)?;
+        let sensor = plan["sensors"]
+            .as_array()
+            .context("missing plan sensors")?
+            .iter()
+            .find(|s| s["id"] == "artifact-verifier")
+            .context("missing verifier")?;
+        assert_eq!(sensor["run"], should_run, "{sensor}");
+        Ok(())
+    };
+    write_file(&config, &inherited)?;
+    check(false, false)?;
+    check(true, true)?;
+
+    let script = repo.join("scripts/verify-bun-review-artifacts.py");
+    write_file(&script, "# repository verifier\n")?;
+    check(false, false)?; // untracked files are outside the reviewed tree
+    run(
+        &repo,
+        "git",
+        &["add", "scripts/verify-bun-review-artifacts.py"],
+    )?;
+    run(&repo, "git", &["commit", "-m", "Add repository verifier"])?;
+    check(false, true)?;
+    fs::remove_file(script)?;
+    check(false, true)?; // tracked but unavailable remains applicable
+    run(
+        &repo,
+        "git",
+        &["commit", "-am", "Remove repository verifier"],
+    )?;
+    check(false, false)?;
+    write_file(
+        &config,
+        &format!("{inherited}\n[tools.artifact-verifier]\nenabled = true\n"),
+    )?;
+    check(false, true)?;
+    write_file(
+        &config,
+        &format!("{inherited}\n[tools.artifact-verifier]\nenabled = false\n"),
+    )?;
+    check(true, false)?;
+    Ok(())
+}
+
+#[test]
+fn linked_verifier_directory_is_reported_as_missing_evidence() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    write_file(
+        &repo.join("tools/verify-bun-review-artifacts.py"),
+        "# verifier\n",
+    )?;
+    // Build an actual Git symlink entry without depending on whether the
+    // host can materialize a symlink. Only the committed tree owns discovery.
+    write_file(&repo.join("link-target"), "tools")?;
+    let object = isolated_command("git", &repo)
+        .args(["hash-object", "-w", "link-target"])
+        .output()?;
+    anyhow::ensure!(object.status.success(), "could not store the symlink blob");
+    let oid = String::from_utf8(object.stdout)?;
+    run(&repo, "git", &["add", "tools"])?;
+    run(
+        &repo,
+        "git",
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{},scripts", oid.trim()),
+        ],
+    )?;
+    run(&repo, "git", &["commit", "-m", "Link verifier directory"])?;
+
+    let bin = env!("CARGO_BIN_EXE_ub-review");
+    run(&repo, bin, &["init", "--profile", "gh-runner"])?;
+    let out = temp.path().join("packet");
+    run(
+        &repo,
+        bin,
+        &[
+            "run",
+            "--base",
+            "HEAD^",
+            "--head",
+            "HEAD",
+            "--dry-run",
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--out",
+            path_str(&out)?,
+        ],
+    )?;
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(
+        out.join("sensors/artifact-verifier/ub-review-sensor-status.json"),
+    )?)?;
+    assert_eq!(receipt["status"], "skipped");
+    assert!(
+        receipt["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("indeterminate"))
+    );
+    let summary = fs::read_to_string(out.join("running-summary.md"))?;
+    let missing = summary
+        .split_once("## Missing evidence\n")
+        .context("missing evidence section")?
+        .1
+        .split("\n## ")
+        .next()
+        .context("empty summary")?;
+    assert!(
+        missing
+            .lines()
+            .any(|line| line.contains("artifact-verifier") && line.contains("indeterminate"))
+    );
+    Ok(())
+}
