@@ -6823,7 +6823,40 @@ fn model_off_required_builds_precede_optional_impact_with_four_slots() -> Result
         .iter()
         .find(|phase| phase["stage"] == "initial-diff-broker")
         .ok_or_else(|| anyhow::anyhow!("impact phase missing"))?;
-    assert!(required["finished_at_offset_ms"].as_u64() <= impact["started_at_offset_ms"].as_u64());
+    assert!(required_finishes_before_impact(required, impact)?);
+    Ok(())
+}
+
+fn required_finishes_before_impact(
+    required: &serde_json::Value,
+    impact: &serde_json::Value,
+) -> Result<bool> {
+    let finished = required["finished_at_offset_ms"]
+        .as_u64()
+        .context("Required phase missing numeric finish")?;
+    let started = impact["started_at_offset_ms"]
+        .as_u64()
+        .context("impact phase missing numeric start")?;
+    Ok(finished <= started)
+}
+
+#[test]
+fn required_phase_order_requires_two_present_numeric_offsets() -> Result<()> {
+    use serde_json::json;
+    let finish = json!({"finished_at_offset_ms": 10});
+    let start = json!({"started_at_offset_ms": 10});
+    assert!(required_finishes_before_impact(&finish, &start)?);
+    assert!(!required_finishes_before_impact(
+        &finish,
+        &json!({"started_at_offset_ms": 9})
+    )?);
+    for bad in [
+        json!({}),
+        json!({"finished_at_offset_ms": "10", "started_at_offset_ms": "10"}),
+    ] {
+        assert!(required_finishes_before_impact(&bad, &start).is_err());
+        assert!(required_finishes_before_impact(&finish, &bad).is_err());
+    }
     Ok(())
 }
 
