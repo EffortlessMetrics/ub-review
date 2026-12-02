@@ -5235,25 +5235,18 @@ fn lane_turn_artifact_ref(lane: &str, turn: u32) -> String {
 }
 
 /// Acquire the checkout's shared Cargo target for proof execution by waiting
-/// for its late-sensor owner, then open the proof scheduler interval. Keeping
+/// for its late-sensor owner. Keeping
 /// this ordering in one helper makes model-on and model-off runs share the
 /// same no-overlap contract (#1257).
-fn start_initial_proof_after_late_sensors(
+fn join_late_sensors_before_proof(
     late_phase: Option<LateSensorPhase>,
     event_log: &EventLog,
     run_started: &Instant,
-) -> Result<(ActiveRunLoop, Option<RunLoopPhase>)> {
+) -> Result<Option<RunLoopPhase>> {
     let late_sensor_phase = late_phase
         .map(|phase| phase.join_phase(event_log, run_started))
         .transpose()?;
-    let proof_loop = start_run_loop(
-        event_log,
-        run_started,
-        "proof",
-        "proof",
-        "initial-diff-broker",
-    )?;
-    Ok((proof_loop, late_sensor_phase))
+    Ok(late_sensor_phase)
 }
 
 #[expect(
@@ -5379,12 +5372,8 @@ fn write_review_artifacts(
         let proof_late_phase = late_phase.take();
         thread::scope(|scope| -> Result<()> {
             let proof_handle = scope.spawn(move || {
-                let (initial_proof_loop, late_sensor_phase) =
-                    start_initial_proof_after_late_sensors(
-                        proof_late_phase,
-                        event_log,
-                        run_started,
-                    )?;
+                let late_sensor_phase =
+                    join_late_sensors_before_proof(proof_late_phase, event_log, run_started)?;
                 let (result, proof_phases) = run_seeded_proof_stream_v0(
                     root,
                     out,
@@ -5392,7 +5381,6 @@ fn write_review_artifacts(
                     profile,
                     args,
                     &seeded_proof_requests,
-                    initial_proof_loop,
                     event_log,
                     run_started,
                     box_state,
@@ -5591,29 +5579,28 @@ fn write_review_artifacts(
             model_loop,
             "skipped_model_mode_off",
         )?;
-        let (initial_proof_loop, late_sensor_phase) =
-            start_initial_proof_after_late_sensors(late_phase.take(), event_log, run_started)?;
+        let late_sensor_phase =
+            join_late_sensors_before_proof(late_phase.take(), event_log, run_started)?;
         if let Some(phase) = late_sensor_phase {
             run_loop_tracker.record(phase);
         }
-        proof_result = run_initial_diff_proof_broker_v0(
+        let (seeded_result, proof_phases) = run_seeded_proof_stream_v0(
             root,
             out,
             diff,
             profile,
             args,
-            box_state,
+            &seeded_proof_requests,
+            event_log,
             run_started,
+            box_state,
             impact_plan_ref,
             proof_task_ledger,
         )?;
-        finish_run_loop(
-            event_log,
-            run_started,
-            run_loop_tracker,
-            initial_proof_loop,
-            "completed",
-        )?;
+        proof_result = seeded_result;
+        for phase in proof_phases {
+            run_loop_tracker.record(phase);
+        }
     }
     // #325 stream-as-it-lands join point: the late evidence phase lands here,
     // before anything downstream reads sensor state — the model-request proof
@@ -5682,39 +5669,30 @@ fn write_review_artifacts(
         &proof_result.proof_receipts,
         &diff.head,
     ) {
-        let request_proof_loop = start_run_loop(
-            event_log,
-            run_started,
-            "proof",
-            "proof",
-            "model-request-broker",
-        )?;
-        let request_proof_result = run_request_proof_broker_v0(
-            root,
-            out,
-            diff,
-            profile,
-            &proof_requests,
-            &proof_result.proof_receipts,
-            &proof_result.resource_leases,
-            args,
-            box_state,
-            run_started,
-            proof_task_ledger,
-        )?;
+        let prior_catalog = prior_proof_test_catalog(diff, &proof_requests, impact_plan_ref);
+        let request_proof_result =
+            run_model_request_proof_phase(event_log, run_started, run_loop_tracker, || {
+                run_request_proof_broker_v0(
+                    root,
+                    out,
+                    diff,
+                    profile,
+                    &proof_requests,
+                    &proof_result.proof_receipts,
+                    &proof_result.resource_leases,
+                    args,
+                    box_state,
+                    run_started,
+                    &prior_catalog,
+                    proof_task_ledger,
+                )
+            })?;
         proof_result
             .proof_receipts
             .extend(request_proof_result.proof_receipts);
         proof_result
             .resource_leases
             .extend(request_proof_result.resource_leases);
-        finish_run_loop(
-            event_log,
-            run_started,
-            run_loop_tracker,
-            request_proof_loop,
-            "completed",
-        )?;
     }
     // Order 9 (#678): the live reporter — the same-model coordinator. Runs
     // after the primary wave + proof broker, reads lane digests, makes one
@@ -5949,6 +5927,7 @@ fn write_review_artifacts(
     append_follow_up_proof_requests(&mut review.proof_requests, &follow_up_evidence);
     let follow_up_proof_loop =
         start_run_loop(event_log, run_started, "proof", "proof", "follow-up-broker")?;
+    let follow_up_catalog = prior_proof_test_catalog(diff, &review.proof_requests, impact_plan_ref);
     let follow_up_proof_result = run_follow_up_proof_broker_v0(
         root,
         out,
@@ -5960,6 +5939,7 @@ fn write_review_artifacts(
         args,
         box_state,
         run_started,
+        &follow_up_catalog,
         proof_task_ledger,
     )?;
     let follow_up_proof_receipts = follow_up_proof_result.proof_receipts;

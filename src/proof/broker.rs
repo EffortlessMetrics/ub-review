@@ -56,20 +56,34 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
     box_state: &BoxState,
     run_started: &Instant,
     impact: &ImpactPlan,
+    prior: &ProofBrokerResult,
+    seeded_requests: &[ProofRequest],
     task_ledger: Option<&ProofTaskLedger>,
 ) -> Result<ProofBrokerResult> {
-    let budget = proof_budget(profile)?;
+    let total_budget = proof_budget(profile)?;
+    let budget = settled_focused_proof_budget(
+        total_budget,
+        &prior.resource_leases,
+        &prior.proof_receipts,
+        &diff.head,
+    );
     let runtime = current_portfolio_runtime(profile, box_state, run_started)?;
     let tasks = focused_test_candidates_from_diff(diff, &[], Some(impact));
-    let selection = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &tasks,
-        build_tasks: &[],
-        proof_requests: &[],
-        proof_receipts: &[],
-        head: &diff.head,
-        budget,
-        runtime,
-    });
+    let catalog = prior_proof_test_catalog(diff, seeded_requests, impact);
+    let (budget, prior_files) =
+        prior_file_capacity(total_budget, budget, &prior.resource_leases, &catalog);
+    let selection = select_proof_portfolio_with_prior_files(
+        ProofPortfolioInput {
+            test_tasks: &tasks,
+            build_tasks: &[],
+            proof_requests: &[],
+            proof_receipts: &prior.proof_receipts,
+            head: &diff.head,
+            budget,
+            runtime,
+        },
+        &prior_files,
+    );
     let result = run_focused_red_green_proof_tasks_with_runner(
         root,
         out,
@@ -83,21 +97,40 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         run_command_to_files_with_spawn_observer,
         prepare_base_plus_tests_worktree,
     )?;
-    let final_budget = settled_focused_proof_budget(
-        budget,
+    let receipts = prior
+        .proof_receipts
+        .iter()
+        .chain(&result.proof_receipts)
+        .cloned()
+        .collect::<Vec<_>>();
+    let final_budget = remaining_focused_proof_budget_after(
+        total_budget,
+        &prior.resource_leases,
         &result.resource_leases,
-        &result.proof_receipts,
+        &receipts,
         &diff.head,
     );
-    let final_selection = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &tasks,
-        build_tasks: &[],
-        proof_requests: &[],
-        proof_receipts: &result.proof_receipts,
-        head: &diff.head,
-        budget: final_budget,
-        runtime: current_portfolio_runtime(profile, box_state, run_started)?,
-    });
+    let all_leases = prior
+        .resource_leases
+        .iter()
+        .chain(&result.resource_leases)
+        .cloned()
+        .collect::<Vec<_>>();
+    let (final_budget, final_files) =
+        prior_file_capacity(total_budget, final_budget, &all_leases, &catalog);
+    let final_selection =
+        defer_unexecuted_final_selection(select_proof_portfolio_with_prior_files(
+            ProofPortfolioInput {
+                test_tasks: &tasks,
+                build_tasks: &[],
+                proof_requests: &[],
+                proof_receipts: &receipts,
+                head: &diff.head,
+                budget: final_budget,
+                runtime: current_portfolio_runtime(profile, box_state, run_started)?,
+            },
+            &final_files,
+        ));
     write_proof_portfolio_selection_artifact(
         out,
         diff,
@@ -121,7 +154,6 @@ pub(crate) fn run_seeded_proof_stream_v0(
     profile: &Profile,
     args: &RunArgs,
     seeded_proof_requests: &[ProofRequest],
-    initial_proof_loop: ActiveRunLoop,
     event_log: &EventLog,
     run_started: &Instant,
     box_state: &BoxState,
@@ -129,6 +161,60 @@ pub(crate) fn run_seeded_proof_stream_v0(
     task_ledger: Option<&ProofTaskLedger>,
 ) -> Result<(ProofBrokerResult, Vec<RunLoopPhase>)> {
     let mut phases = Vec::new();
+    let required = seeded_proof_requests
+        .iter()
+        .filter(|request| request.required)
+        .cloned()
+        .collect::<Vec<_>>();
+    let prior_catalog = prior_proof_test_catalog(diff, seeded_proof_requests, impact);
+    let mut proof_result = ProofBrokerResult::default();
+    if has_unreceipted_proof_request_tasks(&required, &[], &diff.head) {
+        let active = start_run_loop(
+            event_log,
+            run_started,
+            "proof",
+            "proof",
+            "seeded-required-broker",
+        )?;
+        let result = run_required_until_settled(&required, &diff.head, |accumulated| {
+            run_request_proof_broker_v0_with_runners(
+                root,
+                out,
+                diff,
+                profile,
+                seeded_proof_requests,
+                &accumulated.proof_receipts,
+                &accumulated.resource_leases,
+                args,
+                box_state,
+                run_started,
+                task_ledger,
+                true,
+                &prior_catalog,
+                run_command_to_files_with_spawn_observer,
+                prepare_base_plus_tests_worktree,
+                run_command_to_files_with_spawn_observer,
+            )
+        });
+        phases.push(finish_run_loop_phase(
+            event_log,
+            run_started,
+            active,
+            if result.is_ok() {
+                "completed"
+            } else {
+                "failed"
+            },
+        )?);
+        proof_result = result?;
+    }
+    let initial_proof_loop = start_run_loop(
+        event_log,
+        run_started,
+        "proof",
+        "proof",
+        "initial-diff-broker",
+    )?;
     let initial_result = run_initial_diff_proof_broker_v0(
         root,
         out,
@@ -138,6 +224,8 @@ pub(crate) fn run_seeded_proof_stream_v0(
         box_state,
         run_started,
         impact,
+        &proof_result,
+        seeded_proof_requests,
         task_ledger,
     );
     let initial_status = if initial_result.is_ok() {
@@ -151,7 +239,13 @@ pub(crate) fn run_seeded_proof_stream_v0(
         initial_proof_loop,
         initial_status,
     )?);
-    let mut proof_result = initial_result?;
+    let initial_result = initial_result?;
+    proof_result
+        .proof_receipts
+        .extend(initial_result.proof_receipts);
+    proof_result
+        .resource_leases
+        .extend(initial_result.resource_leases);
 
     if has_unreceipted_proof_request_tasks(
         seeded_proof_requests,
@@ -176,6 +270,7 @@ pub(crate) fn run_seeded_proof_stream_v0(
             args,
             box_state,
             run_started,
+            &prior_catalog,
             task_ledger,
         );
         let request_status = if request_result.is_ok() {
@@ -199,6 +294,52 @@ pub(crate) fn run_seeded_proof_stream_v0(
     }
 
     Ok((proof_result, phases))
+}
+
+fn run_required_until_settled(
+    required: &[ProofRequest],
+    head: &str,
+    mut run: impl FnMut(&ProofBrokerResult) -> Result<ProofBrokerResult>,
+) -> Result<ProofBrokerResult> {
+    let mut accumulated = ProofBrokerResult::default();
+    while has_unreceipted_proof_request_tasks(required, &accumulated.proof_receipts, head) {
+        let next = run(&accumulated)?;
+        let progress = !next.proof_receipts.is_empty();
+        accumulated.proof_receipts.extend(next.proof_receipts);
+        accumulated.resource_leases.extend(next.resource_leases);
+        if !progress {
+            break;
+        }
+    }
+    Ok(accumulated)
+}
+
+pub(crate) fn run_model_request_proof_phase(
+    event_log: &EventLog,
+    run_started: &Instant,
+    tracker: &mut RunLoopTracker,
+    broker: impl FnOnce() -> Result<ProofBrokerResult>,
+) -> Result<ProofBrokerResult> {
+    let active = start_run_loop(
+        event_log,
+        run_started,
+        "proof",
+        "proof",
+        "model-request-broker",
+    )?;
+    let result = broker();
+    finish_run_loop(
+        event_log,
+        run_started,
+        tracker,
+        active,
+        if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        },
+    )?;
+    result
 }
 
 /// Normalize a v1 `ProofRequest` to a typed `ProofRequestV2` (Order 4b of
@@ -242,6 +383,20 @@ pub(crate) struct ProofPortfolioSelection {
     pub(crate) runtime: ProofPortfolioRuntime,
 }
 
+fn defer_unexecuted_final_selection(
+    mut selection: ProofPortfolioSelection,
+) -> ProofPortfolioSelection {
+    for decision in &mut selection.decisions {
+        if decision.status == "selected" && decision.receipt_ids.is_empty() {
+            decision.status = "deferred_by_safe_wind_down".to_owned();
+            decision.reason = "broker phase ended before dispatch".to_owned();
+        }
+    }
+    selection.test_tasks.clear();
+    selection.build_tasks.clear();
+    selection
+}
+
 fn remaining_focused_proof_budget_after(
     total_budget: ProofBudget,
     existing_leases: &[ResourceLease],
@@ -254,6 +409,46 @@ fn remaining_focused_proof_budget_after(
     settled_focused_proof_budget(total_budget, &all_leases, receipts, head)
 }
 
+fn prior_file_capacity(
+    total: ProofBudget,
+    mut remaining: ProofBudget,
+    leases: &[ResourceLease],
+    candidates: &[FocusedTestTask],
+) -> (ProofBudget, BTreeSet<String>) {
+    let mut files = BTreeSet::new();
+    let mut unknown = 0usize;
+    if leases.iter().any(|lease| {
+        matches!(lease.kind.as_str(), "focused-test" | "focused-build")
+            && matches!(lease.status.as_str(), "exhausted" | "absent")
+    }) {
+        return (remaining, files);
+    }
+    for lease in leases
+        .iter()
+        .filter(|lease| lease.kind == "focused-test" && lease.status == "granted")
+    {
+        if let Some(task) = candidates.iter().find(|task| task.id == lease.consumer) {
+            files.insert(task.file.clone());
+        } else {
+            unknown += 1;
+        }
+    }
+    remaining.max_focused_test_files = total.max_focused_test_files.saturating_sub(unknown);
+    (remaining, files)
+}
+
+pub(crate) fn prior_proof_test_catalog(
+    diff: &DiffContext,
+    requests: &[ProofRequest],
+    impact: &ImpactPlan,
+) -> Vec<FocusedTestTask> {
+    let mut catalog = focused_test_candidates_from_diff(diff, &[], Some(impact));
+    // Keep head-only impact and red/green request identities separate even
+    // when both address the same test target.
+    catalog.extend(focused_test_candidates_from_requests(requests));
+    catalog
+}
+
 #[derive(Clone, Copy)]
 enum PortfolioCandidate {
     Test(usize),
@@ -264,6 +459,13 @@ enum PortfolioCandidate {
 /// set. The selector is deterministic and receipt-aware so the broker can
 /// call it again after each execution phase without rerunning answered work.
 pub(crate) fn select_proof_portfolio(input: ProofPortfolioInput<'_>) -> ProofPortfolioSelection {
+    select_proof_portfolio_with_prior_files(input, &BTreeSet::new())
+}
+
+fn select_proof_portfolio_with_prior_files(
+    input: ProofPortfolioInput<'_>,
+    prior_files: &BTreeSet<String>,
+) -> ProofPortfolioSelection {
     let request_by_id = input
         .proof_requests
         .iter()
@@ -305,7 +507,7 @@ pub(crate) fn select_proof_portfolio(input: ProofPortfolioInput<'_>) -> ProofPor
 
     let mut selected_tests = Vec::new();
     let mut selected_builds = Vec::new();
-    let mut selected_files = BTreeSet::new();
+    let mut selected_files = prior_files.clone();
     let mut used_tasks = 0_usize;
     let mut used_seconds = 0_u64;
     let mut decisions = Vec::new();
@@ -729,6 +931,7 @@ pub(crate) fn run_request_proof_broker_v0(
     args: &RunArgs,
     box_state: &BoxState,
     run_started: &Instant,
+    prior_catalog: &[FocusedTestTask],
     task_ledger: Option<&ProofTaskLedger>,
 ) -> Result<ProofBrokerResult> {
     run_request_proof_broker_v0_with_runners(
@@ -743,6 +946,8 @@ pub(crate) fn run_request_proof_broker_v0(
         box_state,
         run_started,
         task_ledger,
+        false,
+        prior_catalog,
         run_command_to_files_with_spawn_observer,
         prepare_base_plus_tests_worktree,
         run_command_to_files_with_spawn_observer,
@@ -765,6 +970,8 @@ fn run_request_proof_broker_v0_with_runners<F, G, H>(
     box_state: &BoxState,
     run_started: &Instant,
     task_ledger: Option<&ProofTaskLedger>,
+    required_only: bool,
+    prior_catalog: &[FocusedTestTask],
     test_runner: F,
     prepare_base_plus_tests: G,
     build_runner: H,
@@ -804,21 +1011,36 @@ where
     // Diff-derived Cargo candidates are owned by the initial diff broker and
     // already carry receipts by the time a request phase runs; this phase
     // re-plans requested work only.
-    let mut test_candidates = focused_test_candidates_from_diff(diff, &[], None);
+    let mut test_candidates = if required_only {
+        Vec::new()
+    } else {
+        focused_test_candidates_from_diff(diff, &[], None)
+    };
     merge_focused_test_candidates(
         &mut test_candidates,
         focused_test_candidates_from_v2(&v2_requests),
     );
-    let build_candidates = focused_build_candidates_from_v2(&v2_requests);
-    let selection = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &test_candidates,
-        build_tasks: &build_candidates,
-        proof_requests,
-        proof_receipts: existing_receipts,
-        head: &diff.head,
-        budget,
-        runtime: current_portfolio_runtime(profile, box_state, run_started)?,
-    });
+    let mut build_candidates = focused_build_candidates_from_v2(&v2_requests);
+    if required_only {
+        test_candidates.retain(|task| task.required);
+        build_candidates.retain(|task| task.required);
+    }
+    let mut catalog = prior_catalog.to_vec();
+    merge_focused_test_candidates(&mut catalog, test_candidates.clone());
+    let (budget, prior_files) =
+        prior_file_capacity(total_budget, budget, existing_leases, &catalog);
+    let selection = select_proof_portfolio_with_prior_files(
+        ProofPortfolioInput {
+            test_tasks: &test_candidates,
+            build_tasks: &build_candidates,
+            proof_requests,
+            proof_receipts: existing_receipts,
+            head: &diff.head,
+            budget,
+            runtime: current_portfolio_runtime(profile, box_state, run_started)?,
+        },
+        &prior_files,
+    );
     let mut result = run_follow_up_proof_broker_v0_with_runner(
         root,
         out,
@@ -845,15 +1067,20 @@ where
         &existing_and_new_receipts,
         &diff.head,
     );
-    let replan = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &test_candidates,
-        build_tasks: &build_candidates,
-        proof_requests,
-        proof_receipts: &existing_and_new_receipts,
-        head: &diff.head,
-        budget: remaining_budget,
-        runtime: current_portfolio_runtime(profile, box_state, run_started)?,
-    });
+    let (remaining_budget, remaining_files) =
+        prior_file_capacity(total_budget, remaining_budget, &consumed_leases, &catalog);
+    let replan = select_proof_portfolio_with_prior_files(
+        ProofPortfolioInput {
+            test_tasks: &test_candidates,
+            build_tasks: &build_candidates,
+            proof_requests,
+            proof_receipts: &existing_and_new_receipts,
+            head: &diff.head,
+            budget: remaining_budget,
+            runtime: current_portfolio_runtime(profile, box_state, run_started)?,
+        },
+        &remaining_files,
+    );
     let build_result = run_focused_build_proof_tasks_with_runner(
         root,
         out,
@@ -880,15 +1107,26 @@ where
         &final_receipts,
         &diff.head,
     );
-    let final_selection = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &test_candidates,
-        build_tasks: &build_candidates,
-        proof_requests,
-        proof_receipts: &final_receipts,
-        head: &diff.head,
-        budget: final_budget,
-        runtime: current_portfolio_runtime(profile, box_state, run_started)?,
-    });
+    let all_leases = existing_leases
+        .iter()
+        .chain(&result.resource_leases)
+        .cloned()
+        .collect::<Vec<_>>();
+    let (final_budget, final_files) =
+        prior_file_capacity(total_budget, final_budget, &all_leases, &catalog);
+    let final_selection =
+        defer_unexecuted_final_selection(select_proof_portfolio_with_prior_files(
+            ProofPortfolioInput {
+                test_tasks: &test_candidates,
+                build_tasks: &build_candidates,
+                proof_requests,
+                proof_receipts: &final_receipts,
+                head: &diff.head,
+                budget: final_budget,
+                runtime: current_portfolio_runtime(profile, box_state, run_started)?,
+            },
+            &final_files,
+        ));
     write_proof_portfolio_selection_artifact(
         out,
         diff,
@@ -916,6 +1154,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
     args: &RunArgs,
     box_state: &BoxState,
     run_started: &Instant,
+    prior_catalog: &[FocusedTestTask],
     task_ledger: Option<&ProofTaskLedger>,
 ) -> Result<ProofBrokerResult> {
     let total_budget = proof_budget(profile)?;
@@ -929,15 +1168,22 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         focused_test_candidates_from_requests(proof_requests),
     );
     let build_candidates = focused_build_candidates_from_requests(proof_requests);
-    let selection = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &test_candidates,
-        build_tasks: &build_candidates,
-        proof_requests,
-        proof_receipts: existing_receipts,
-        head: &diff.head,
-        budget,
-        runtime: current_portfolio_runtime(profile, box_state, run_started)?,
-    });
+    let mut catalog = prior_catalog.to_vec();
+    merge_focused_test_candidates(&mut catalog, test_candidates.clone());
+    let (budget, prior_files) =
+        prior_file_capacity(total_budget, budget, existing_leases, &catalog);
+    let selection = select_proof_portfolio_with_prior_files(
+        ProofPortfolioInput {
+            test_tasks: &test_candidates,
+            build_tasks: &build_candidates,
+            proof_requests,
+            proof_receipts: existing_receipts,
+            head: &diff.head,
+            budget,
+            runtime: current_portfolio_runtime(profile, box_state, run_started)?,
+        },
+        &prior_files,
+    );
     let mut result = run_follow_up_proof_broker_v0_with_runner(
         root,
         out,
@@ -964,15 +1210,20 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         &existing_and_new_receipts,
         &diff.head,
     );
-    let replan = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &test_candidates,
-        build_tasks: &build_candidates,
-        proof_requests,
-        proof_receipts: &existing_and_new_receipts,
-        head: &diff.head,
-        budget: remaining_budget,
-        runtime: current_portfolio_runtime(profile, box_state, run_started)?,
-    });
+    let (remaining_budget, remaining_files) =
+        prior_file_capacity(total_budget, remaining_budget, &consumed_leases, &catalog);
+    let replan = select_proof_portfolio_with_prior_files(
+        ProofPortfolioInput {
+            test_tasks: &test_candidates,
+            build_tasks: &build_candidates,
+            proof_requests,
+            proof_receipts: &existing_and_new_receipts,
+            head: &diff.head,
+            budget: remaining_budget,
+            runtime: current_portfolio_runtime(profile, box_state, run_started)?,
+        },
+        &remaining_files,
+    );
     let build_result = run_focused_build_proof_tasks_with_runner(
         root,
         out,
@@ -999,15 +1250,26 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         &final_receipts,
         &diff.head,
     );
-    let final_selection = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &test_candidates,
-        build_tasks: &build_candidates,
-        proof_requests,
-        proof_receipts: &final_receipts,
-        head: &diff.head,
-        budget: final_budget,
-        runtime: current_portfolio_runtime(profile, box_state, run_started)?,
-    });
+    let all_leases = existing_leases
+        .iter()
+        .chain(&result.resource_leases)
+        .cloned()
+        .collect::<Vec<_>>();
+    let (final_budget, final_files) =
+        prior_file_capacity(total_budget, final_budget, &all_leases, &catalog);
+    let final_selection =
+        defer_unexecuted_final_selection(select_proof_portfolio_with_prior_files(
+            ProofPortfolioInput {
+                test_tasks: &test_candidates,
+                build_tasks: &build_candidates,
+                proof_requests,
+                proof_receipts: &final_receipts,
+                head: &diff.head,
+                budget: final_budget,
+                runtime: current_portfolio_runtime(profile, box_state, run_started)?,
+            },
+            &final_files,
+        ));
     // A follow-up pass with no newly requested proof must not replace the
     // primary broker's authoritative portfolio with an empty/zero-budget
     // snapshot. The primary portfolio contains the request-to-task decisions
@@ -1165,11 +1427,22 @@ fn merge_proof_portfolio_with_disk(
     if existing.head != head {
         return (candidate_tasks, selected_task_ids, decisions);
     }
+    let speculative_ids = decisions
+        .iter()
+        .filter(|decision| {
+            decision.status == "deferred_by_safe_wind_down"
+                && decision.reason == "broker phase ended before dispatch"
+        })
+        .map(|decision| decision.task_id.as_str())
+        .collect::<BTreeSet<_>>();
+    let retained_selected = existing
+        .selected_task_ids
+        .into_iter()
+        .filter(|id| !speculative_ids.contains(id.as_str()))
+        .collect();
     (
         merge_proof_portfolio_candidate_tasks(existing.candidate_tasks, candidate_tasks),
-        merge_proof_portfolio_entries(existing.selected_task_ids, selected_task_ids, |id| {
-            id.as_str()
-        }),
+        merge_proof_portfolio_entries(retained_selected, selected_task_ids, |id| id.as_str()),
         merge_proof_portfolio_decisions(existing.decisions, decisions),
     )
 }
@@ -1795,6 +2068,8 @@ mod tests {
                 },
                 &Instant::now(),
                 None,
+                false,
+                &[],
                 |_root, argv, _env, _timeout, stdout, stderr, _observe| {
                     requested_commands.push(argv.to_vec());
                     fs::write(stdout, b"requested target fails\n")?;
@@ -1950,6 +2225,8 @@ mod tests {
                 &box_state,
                 &started,
                 Some(&ledger),
+                false,
+                &[],
                 |root, argv, env, timeout, stdout, stderr, observer| {
                     ensure!(argv.first().is_some_and(|arg| arg == "cargo"));
                     ensure!(timeout == 3);
@@ -2139,6 +2416,8 @@ mod tests {
             &BoxState::detect()?,
             &Instant::now(),
             None,
+            false,
+            &[],
             |_root, argv, _env, timeout, stdout, stderr, _observer| {
                 ensure!(argv.join(" ") == "cargo test --locked --package fixture --test probe");
                 ensure!(timeout == 3);
@@ -2703,6 +2982,436 @@ mod tests {
     }
 
     #[test]
+    fn model_request_phase_records_failure_and_preserves_error() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("events.ndjson");
+        let log = EventLog::open(&path)?;
+        let mut tracker = RunLoopTracker::new();
+        let result = run_model_request_proof_phase(&log, &Instant::now(), &mut tracker, || {
+            Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "fixture failure").into())
+        });
+        let error = result
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected failure"))?;
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::BrokenPipe)
+        );
+        assert_eq!(tracker.phases.len(), 1);
+        assert_eq!(tracker.phases[0].stage, "model-request-broker");
+        assert_eq!(tracker.phases[0].status, "failed");
+        let events = fs::read_to_string(path)?;
+        assert!(
+            events.contains("proof_loop_started")
+                && events.contains("proof_loop_finished")
+                && events.contains("failed")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn final_replan_does_not_publish_unexecuted_impact_as_selected() {
+        let mut first = focused_test_task("first", Vec::new(), 300);
+        let mut second = focused_test_task("second", Vec::new(), 300);
+        first.mode = FocusedProofMode::HeadOnly;
+        second.mode = FocusedProofMode::HeadOnly;
+        let tasks = [first, second];
+        let receipt = test_receipt("first", Vec::new(), "head_passed");
+        let selection = select_proof_portfolio(ProofPortfolioInput {
+            test_tasks: &tasks,
+            build_tasks: &[],
+            proof_requests: &[],
+            proof_receipts: &[receipt],
+            head: "head",
+            budget: proof_budget_for_test(3, 349),
+            runtime: portfolio_runtime_for_test(349, 4, Some(8192), Some(20000)),
+        });
+        assert!(
+            selection
+                .decisions
+                .iter()
+                .any(|decision| decision.task_id == "second" && decision.status == "selected")
+        );
+        let final_selection = defer_unexecuted_final_selection(selection);
+        assert!(final_selection.test_tasks.is_empty());
+        assert!(
+            final_selection
+                .decisions
+                .iter()
+                .any(|decision| decision.task_id == "second"
+                    && decision.status == "deferred_by_safe_wind_down"
+                    && decision.receipt_ids.is_empty())
+        );
+    }
+
+    #[test]
+    fn speculative_final_selection_is_removed_without_erasing_unrelated_selection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        fs::write(
+            temp.path().join("proof_portfolio.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "head":"head", "candidate_tasks":[], "selected_task_ids":["second", "unrelated"], "decisions":[]
+            }))?,
+        )?;
+        let decision = ProofPortfolioDecision {
+            task_id: "second".to_owned(),
+            kind: "focused-head".to_owned(),
+            status: "deferred_by_safe_wind_down".to_owned(),
+            reason: "broker phase ended before dispatch".to_owned(),
+            required: false,
+            estimated_cost_sec: 300,
+            request_ids: Vec::new(),
+            receipt_ids: Vec::new(),
+        };
+        let (_, selected, decisions) = merge_proof_portfolio_with_disk(
+            temp.path(),
+            "head",
+            Vec::new(),
+            Vec::new(),
+            vec![decision],
+        );
+        assert_eq!(selected, ["unrelated"]);
+        assert_eq!(decisions[0].status, "deferred_by_safe_wind_down");
+        fs::write(
+            temp.path().join("proof_portfolio.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "head":"head", "candidate_tasks":[], "selected_task_ids":&selected, "decisions":&decisions
+            }))?,
+        )?;
+        let mut answered = decisions[0].clone();
+        answered.status = "answered_by_existing_receipt".to_owned();
+        answered.reason = "terminal receipt".to_owned();
+        answered.receipt_ids.push("receipt-second".to_owned());
+        let (_, _, later) = merge_proof_portfolio_with_disk(
+            temp.path(),
+            "head",
+            Vec::new(),
+            Vec::new(),
+            vec![answered],
+        );
+        assert_eq!(later[0].status, "answered_by_existing_receipt");
+        assert_eq!(later[0].receipt_ids, ["receipt-second"]);
+        Ok(())
+    }
+
+    #[test]
+    fn prior_catalog_retains_impact_and_requested_identities_for_same_target() -> Result<()> {
+        let diff = test_diff();
+        let impact = ImpactPlan {
+            schema: "ub-review.impact_plan.v1",
+            changed_files: diff.changed_files.clone(),
+            changed_packages: Vec::new(),
+            affected_packages: Vec::new(),
+            candidate_tasks: vec![ImpactCandidateTask {
+                target: "cli".to_owned(),
+                kind: "test".to_owned(),
+                reason: "fixture".to_owned(),
+                owning_package: "fixture".to_owned(),
+                test_package: "fixture".to_owned(),
+                estimated_cost: "low",
+                expected_value: "high",
+                rank: 100,
+                selection: "selected",
+            }],
+            evidence_gaps: Vec::new(),
+            selection_mode: "shadow",
+            cargo_lockfile: true,
+        };
+        let mut request = proof_request("requested-cli", true);
+        request.command = "cargo test --locked --package fixture --test cli".to_owned();
+        let catalog = prior_proof_test_catalog(&diff, std::slice::from_ref(&request), &impact);
+        let head = catalog
+            .iter()
+            .find(|task| task.mode == FocusedProofMode::HeadOnly)
+            .ok_or_else(|| anyhow::anyhow!("missing impact identity"))?;
+        let redgreen = catalog
+            .iter()
+            .find(|task| task.mode == FocusedProofMode::RedGreen)
+            .ok_or_else(|| anyhow::anyhow!("missing requested identity"))?;
+        assert_ne!(head.id, redgreen.id);
+        assert_eq!(head.file, redgreen.file);
+        let mut lease = granted_focused_test_lease("fixture", 1);
+        lease.consumer = head.id.clone();
+        let mut total = proof_budget_for_test(2, 600);
+        total.max_focused_test_files = 1;
+        let (remaining, files) = prior_file_capacity(total, total, &[lease], &catalog);
+        assert!(files.contains(&redgreen.file));
+        let selected = select_proof_portfolio_with_prior_files(
+            ProofPortfolioInput {
+                test_tasks: std::slice::from_ref(redgreen),
+                build_tasks: &[],
+                proof_requests: std::slice::from_ref(&request),
+                proof_receipts: &[],
+                head: &diff.head,
+                budget: remaining,
+                runtime: portfolio_runtime_for_test(600, 4, Some(8192), Some(20000)),
+            },
+            &files,
+        );
+        assert_eq!(selected.test_tasks.len(), 1, "{:?}", selected.decisions);
+        Ok(())
+    }
+
+    #[test]
+    fn prior_test_files_are_counted_distinctly_and_builds_do_not_consume_them() {
+        let mut total = proof_budget_for_test(4, 600);
+        total.max_focused_test_files = 1;
+        let mut a = focused_test_task("a", Vec::new(), 1);
+        a.mode = FocusedProofMode::HeadOnly;
+        let mut same = focused_test_task("same", Vec::new(), 1);
+        same.file = a.file.clone();
+        let other = focused_test_task("other", Vec::new(), 1);
+        let prior = granted_focused_test_lease("a", 1);
+        let catalog = [a.clone(), same.clone(), other.clone()];
+        let (remaining, files) =
+            prior_file_capacity(total, total, std::slice::from_ref(&prior), &catalog);
+        let same_tasks = [same];
+        let selected = select_proof_portfolio_with_prior_files(
+            ProofPortfolioInput {
+                test_tasks: &same_tasks,
+                build_tasks: &[],
+                proof_requests: &[],
+                proof_receipts: &[],
+                head: "head",
+                budget: remaining,
+                runtime: portfolio_runtime_for_test(600, 4, Some(8192), Some(20000)),
+            },
+            &files,
+        );
+        assert_eq!(selected.test_tasks.len(), 1);
+        let other_tasks = [other];
+        let selected = select_proof_portfolio_with_prior_files(
+            ProofPortfolioInput {
+                test_tasks: &other_tasks,
+                build_tasks: &[],
+                proof_requests: &[],
+                proof_receipts: &[],
+                head: "head",
+                budget: remaining,
+                runtime: portfolio_runtime_for_test(600, 4, Some(8192), Some(20000)),
+            },
+            &files,
+        );
+        assert!(selected.test_tasks.is_empty());
+        let mut repeated = prior.clone();
+        repeated.consumer = "same".to_owned();
+        let (_, files) = prior_file_capacity(total, total, &[prior.clone(), repeated], &catalog);
+        assert_eq!(files.len(), 1);
+        let (unknown, _) = prior_file_capacity(total, total, &[prior], &[]);
+        assert_eq!(unknown.max_focused_test_files, 0);
+        let build = focused_build_resource_lease(
+            &focused_build_task("build", Vec::new(), 1),
+            total,
+            ProofLeaseBudget {
+                cpu: 1,
+                memory_mb: 512,
+                disk_mb: 64,
+                network: false,
+                scratch: true,
+            },
+            "granted",
+            "fixture",
+        );
+        let (remaining, files) = prior_file_capacity(total, total, &[build], &catalog);
+        assert_eq!(remaining.max_focused_test_files, 1);
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn seeded_required_builds_use_four_slot_consumer_budget_before_impact() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let out = temp.path().join("out");
+        let mut diff = test_diff();
+        // A Bun candidate must not enter the required-only pass.
+        diff.changed_files.push("test/optional.test.ts".to_owned());
+        let specs = [
+            ("proof-0002-d2ae3e742e84", "cargo xtask policy-check", 300),
+            (
+                "proof-0000-291419f6f509",
+                "cargo check --workspace --all-targets --locked",
+                600,
+            ),
+            (
+                "proof-0001-d97c389baa65",
+                "cargo doc --workspace --no-deps --locked",
+                600,
+            ),
+        ];
+        let mut requests: Vec<_> = specs
+            .iter()
+            .map(|(id, command, timeout)| {
+                let mut request = proof_request(id, true);
+                request.command = (*command).to_owned();
+                request.cost = "focused-build".to_owned();
+                request.timeout_sec = *timeout;
+                request
+            })
+            .collect();
+        let mut shared = requests[0].clone();
+        shared.id = "optional-shared-policy".to_owned();
+        shared.required = false;
+        shared.lane = "optional-lane".to_owned();
+        shared.requested_by = vec!["optional-lane".to_owned()];
+        requests.push(shared);
+        let mut profile = Profile::default();
+        profile.limits.tests = 1;
+        profile.limits.builds = 1;
+        profile.budgets.proof_max_focused_test_files = 6;
+        profile.budgets.proof_max_focused_tests = 4;
+        profile.budgets.proof_command_timeout_sec = 600;
+        profile.budgets.proof_total_timeout_sec = 1800;
+        let args = test_run_args(out.clone());
+        let state = BoxState {
+            cpus: 4,
+            free_mem_mb: Some(8192),
+            free_disk_mb: Some(20000),
+            load_1m: Some(0.25),
+            github_actions: false,
+        };
+        let result = run_request_proof_broker_v0_with_runners(
+            temp.path(),
+            &out,
+            &diff,
+            &profile,
+            &requests,
+            &[],
+            &[],
+            &args,
+            &state,
+            &Instant::now(),
+            None,
+            true,
+            &[],
+            |_root, _argv, _env, _timeout, _stdout, _stderr, _observe| {
+                Err(anyhow::anyhow!(
+                    "optional test must not run in required pass"
+                ))
+            },
+            |_root, _out, _diff| Err(anyhow::anyhow!("optional worktree must not be prepared")),
+            |_root, _argv, _env, _timeout, stdout, stderr, _observe| {
+                fs::write(stdout, b"fake build")?;
+                fs::write(stderr, b"")?;
+                Ok(CommandStatus {
+                    exit_code: Some(0),
+                    timed_out: false,
+                    success: true,
+                    reason: "fixture".to_owned(),
+                    duration_ms: 1000,
+                })
+            },
+        )?;
+        assert_eq!(result.proof_receipts.len(), 3);
+        assert!(
+            result
+                .resource_leases
+                .iter()
+                .all(|lease| lease.status == "granted")
+        );
+        for request in &requests {
+            assert!(
+                result
+                    .proof_receipts
+                    .iter()
+                    .any(|receipt| receipt.kind == "focused-build"
+                        && receipt.result == "head_passed"
+                        && receipt.head == diff.head
+                        && receipt.request_ids.contains(&request.id))
+            );
+        }
+        let shared_receipt = result
+            .proof_receipts
+            .iter()
+            .find(|receipt| {
+                receipt
+                    .request_ids
+                    .contains(&"optional-shared-policy".to_owned())
+            })
+            .ok_or_else(|| anyhow::anyhow!("shared request attribution missing"))?;
+        assert!(
+            shared_receipt
+                .request_ids
+                .contains(&"proof-0002-d2ae3e742e84".to_owned())
+        );
+        assert!(
+            shared_receipt
+                .requested_by
+                .contains(&"optional-lane".to_owned())
+        );
+        let remaining = settled_focused_proof_budget(
+            proof_budget(&profile)?,
+            &result.resource_leases,
+            &result.proof_receipts,
+            &diff.head,
+        );
+        assert_eq!(remaining.max_focused_tests, 1);
+        assert!(remaining.max_total_seconds > 0);
+        let mut wrong_head = result.proof_receipts.clone();
+        wrong_head[0].head = "stale".to_owned();
+        let stale_budget = settled_focused_proof_budget(
+            proof_budget(&profile)?,
+            &result.resource_leases,
+            &wrong_head,
+            &diff.head,
+        );
+        assert!(stale_budget.max_total_seconds < remaining.max_total_seconds);
+        // Estimated costs exceed the allocation, but short completed commands
+        // release enough time to admit the remaining required command before
+        // control returns to the impact phase.
+        profile.budgets.proof_total_timeout_sec = 1200;
+        let second_out = temp.path().join("replan-out");
+        let required = requests
+            .iter()
+            .filter(|request| request.required)
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut batches = 0;
+        let rerun = run_required_until_settled(&required, &diff.head, |prior| {
+            batches += 1;
+            run_request_proof_broker_v0_with_runners(
+                temp.path(),
+                &second_out,
+                &diff,
+                &profile,
+                &requests,
+                &prior.proof_receipts,
+                &prior.resource_leases,
+                &args,
+                &state,
+                &Instant::now(),
+                None,
+                true,
+                &[],
+                |_root, _argv, _env, _timeout, _stdout, _stderr, _observe| {
+                    Err(anyhow::anyhow!("unexpected optional test"))
+                },
+                |_root, _out, _diff| Err(anyhow::anyhow!("unexpected worktree")),
+                |_root, _argv, _env, _timeout, stdout, stderr, _observe| {
+                    fs::write(stdout, b"fake build")?;
+                    fs::write(stderr, b"")?;
+                    Ok(CommandStatus {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        success: true,
+                        reason: "fixture".to_owned(),
+                        duration_ms: 1000,
+                    })
+                },
+            )
+        })?;
+        assert!(batches >= 2);
+        assert_eq!(rerun.proof_receipts.len(), 3);
+        assert!(required.iter().all(|request| {
+            rerun
+                .proof_receipts
+                .iter()
+                .any(|receipt| receipt.request_ids.contains(&request.id))
+        }));
+        Ok(())
+    }
+
+    #[test]
     fn seeded_proof_requests_require_a_receipt_for_the_current_head() -> Result<()> {
         let seeded_proof_requests = vec![proof_request("seeded", true)];
         let task = focused_test_candidates_from_requests(&seeded_proof_requests)
@@ -2740,14 +3449,6 @@ mod tests {
         let args = test_run_args(out.clone());
         let event_log = crate::EventLog::open(&temp.path().join("events.ndjson"))?;
         let run_started = Instant::now();
-        let initial_loop = crate::start_run_loop(
-            &event_log,
-            &run_started,
-            "proof",
-            "proof",
-            "initial-diff-broker",
-        )?;
-
         let (_, phases) = run_seeded_proof_stream_v0(
             temp.path(),
             &out,
@@ -2755,7 +3456,6 @@ mod tests {
             &profile,
             &args,
             std::slice::from_ref(&proof_request("seeded", true)),
-            initial_loop,
             &event_log,
             &run_started,
             &BoxState {
@@ -2864,6 +3564,8 @@ mod tests {
             &box_state,
             &Instant::now(),
             None,
+            false,
+            &[],
             |_root, argv, env, timeout, stdout, stderr, _observe_process| {
                 test_commands.push(command_display_with_env(env, argv));
                 let is_base = stdout.to_string_lossy().contains("base-plus-tests");
@@ -2997,6 +3699,8 @@ mod tests {
             &box_state,
             &Instant::now(),
             None,
+            false,
+            &[],
             |_root, _argv, _env, _timeout, _stdout, _stderr, _observe_process| {
                 Err(anyhow::anyhow!(
                     "existing evidence must prevent test execution"
@@ -3095,6 +3799,8 @@ mod tests {
             &box_state,
             &Instant::now(),
             None,
+            false,
+            &[],
             |_root, _argv, _env, _timeout, _stdout, _stderr, _observe_process| {
                 Err(anyhow::anyhow!(
                     "initial receipt must prevent rerunning the changed test"
@@ -3202,6 +3908,7 @@ mod tests {
             &args,
             &box_state,
             &Instant::now(),
+            &[],
             None,
         )?;
 
