@@ -83,11 +83,11 @@ fn timing_history_membership_from_three_cli_attempts() -> Result<()> {
     }
     let mut seen = BTreeSet::new();
     let mut legacy = BTreeSet::new();
-    for (dir, receipt_ms, process_ms, expected) in [
-        (root.join("A"), 207, 207, Sample(207)),
-        (root.join("B"), 189, 190, Sample(189)),
-        (root.join("C"), 161, 162, IncompatibleMode),
-        (replay.path().to_owned(), 207, 207, AlreadyCounted),
+    for (dir, expected_capture, receipt_ms, process_ms, expected) in [
+        (root.join("A"), ("A", 0), 207, 207, Sample(207)),
+        (root.join("B"), ("B", 0), 189, 190, Sample(189)),
+        (root.join("C"), ("C", 2), 161, 162, IncompatibleMode),
+        (replay.path().to_owned(), ("A", 0), 207, 207, AlreadyCounted),
     ] {
         let snapshot = fs::read(dir.join("task_ledger_snapshot.json"))?;
         let receipts = fs::read(dir.join("proof_receipts.json"))?;
@@ -99,6 +99,10 @@ fn timing_history_membership_from_three_cli_attempts() -> Result<()> {
             .iter()
             .find(|c| c.snapshot_sha256 == snapshot_digest)
             .context("snapshot has no matching capture record")?;
+        assert_eq!(
+            (capture.attempt.as_str(), capture.opt_level),
+            expected_capture
+        );
         let attempt = Some(capture.attempt.as_str());
         assert_eq!(sha256_hex(&receipts), capture.receipts_sha256);
         assert_eq!(sha256_hex(&mode_line), capture.mode_line_sha256);
@@ -187,5 +191,50 @@ fn timing_history_membership_from_three_cli_attempts() -> Result<()> {
             .collect::<Vec<_>>(),
         ["A", "B"]
     );
+    Ok(())
+}
+
+/// Two independently witnessed launches can have exactly the same elapsed time.
+/// Replaying a known command still requires compatible mode evidence.
+#[test]
+fn equal_elapsed_attempts_and_replay_require_independent_identity() -> Result<()> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/task-history-membership/B");
+    let ledger: TaskLedgerSnapshotArtifact =
+        serde_json::from_slice(&fs::read(root.join("task_ledger_snapshot.json"))?)?;
+    let [receipt]: [ProofReceipt; 1] =
+        serde_json::from_slice(&fs::read(root.join("proof_receipts.json"))?)?;
+    let [command] = receipt.commands.as_slice() else {
+        anyhow::bail!("expected one B command")
+    };
+    let task = ledger
+        .tasks
+        .iter()
+        .find(|task| task.id.as_str() == "proof-command-proof-build-5ad42375afb8-head")
+        .context("missing B command task")?;
+    // Reuse B's measured command as a controlled equal-duration input for both launches.
+    let command_ms = command.duration_ms;
+    let mut seen = BTreeSet::new();
+    for attempt in ["first", "second"] {
+        assert_eq!(
+            expected_membership(task, command_ms, Some(0), Some(attempt), &mut seen)?,
+            Membership::Sample(189)
+        );
+    }
+    let observed_opt_level = None;
+    assert_eq!(
+        expected_membership(
+            task,
+            command_ms,
+            observed_opt_level,
+            Some("first"),
+            &mut seen
+        )?,
+        Membership::UnknownMode
+    );
+    assert_eq!(
+        expected_membership(task, command_ms, Some(0), Some("first"), &mut seen)?,
+        Membership::AlreadyCounted
+    );
+    assert_eq!(seen.len(), 2);
     Ok(())
 }
