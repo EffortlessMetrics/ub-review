@@ -1,0 +1,39 @@
+[
+  {
+    "schema": "ub-review.proof_receipt.v1",
+    "id": "proof-build-5ad42375afb8",
+    "kind": "focused-build",
+    "base": "d7b8d035634ad7ec0d6ba2d16f69b6552979601d",
+    "head": "5625dbb87e5e7a728df5fecdd6276b5ff38bc031",
+    "revision": {
+      "digest": "5519baf4922307c24f049cb4741a3f9f1ada2558b28043cda27bfef438661947",
+      "semantics": "candidate_head",
+      "reviewed_commit": "5625dbb87e5e7a728df5fecdd6276b5ff38bc031"
+    },
+    "test_patch_mode": "head-only",
+    "requested_by": [
+      "intelligent-ci-policy",
+      "proof-policy:fixture-build"
+    ],
+    "request_ids": [
+      "proof-0000-a3b0f2f8cbe0"
+    ],
+    "commands": [
+      {
+        "side": "head",
+        "command": "cargo check --workspace --locked",
+        "env": {},
+        "status": "passed",
+        "exit_code": 0,
+        "timed_out": false,
+        "timeout_sec": 30,
+        "duration_ms": 189,
+        "stdout": "proof/proof-build-5ad42375afb8/head/stdout.txt",
+        "stderr": "proof/proof-build-5ad42375afb8/head/stderr.txt",
+        "reason": "completed"
+      }
+    ],
+    "result": "head_passed",
+    "reason": "HEAD build proof passed: completed"
+  }
+]
