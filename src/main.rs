@@ -4697,24 +4697,24 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         args.review.out.join("running-summary.md"),
         &preliminary_summary,
     )?;
-    let gate_outcome = match write_review_artifacts(
-        &args.review.root,
-        &args.review.out,
-        &config,
-        &diff,
-        &box_state,
-        &plan,
-        Some(&revision_ref),
-        &preliminary_summary,
+    let gate_outcome = match write_review_artifacts(ReviewArtifactInput {
+        root: &args.review.root,
+        out: &args.review.out,
+        config: &config,
+        diff: &diff,
+        box_state: &box_state,
+        plan: &plan,
+        revision: Some(&revision_ref),
+        running_summary: &preliminary_summary,
         pr_thread_context,
-        &args,
-        &event_log,
-        &run_started,
-        &mut run_loop_tracker,
-        run_started.elapsed(),
+        args: &args,
+        event_log: &event_log,
+        run_started: &run_started,
+        run_loop_tracker: &mut run_loop_tracker,
+        elapsed: run_started.elapsed(),
         late_phase,
-        Some(&proof_task_ledger),
-    ) {
+        proof_task_ledger: Some(&proof_task_ledger),
+    }) {
         Ok(gate_outcome) => gate_outcome,
         Err(error) => {
             if let Err(write_error) = sensor_task_ledger.write_artifacts(&args.review.out) {
@@ -5256,28 +5256,44 @@ fn start_initial_proof_after_late_sensors(
     Ok((proof_loop, late_sensor_phase))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "tracked in policy/allow.toml#clippy-too-many-arguments-artifact-writers"
-)]
-fn write_review_artifacts(
-    root: &Path,
-    out: &Path,
-    config: &Config,
-    diff: &DiffContext,
-    box_state: &BoxState,
-    plan: &Plan,
-    revision: Option<&RevisionRef>,
-    running_summary: &str,
+struct ReviewArtifactInput<'a> {
+    root: &'a Path,
+    out: &'a Path,
+    config: &'a Config,
+    diff: &'a DiffContext,
+    box_state: &'a BoxState,
+    plan: &'a Plan,
+    revision: Option<&'a RevisionRef>,
+    running_summary: &'a str,
     pr_thread_context: PrThreadContext,
-    args: &RunArgs,
-    event_log: &EventLog,
-    run_started: &Instant,
-    run_loop_tracker: &mut RunLoopTracker,
+    args: &'a RunArgs,
+    event_log: &'a EventLog,
+    run_started: &'a Instant,
+    run_loop_tracker: &'a mut RunLoopTracker,
     elapsed: Duration,
     late_phase: Option<LateSensorPhase>,
-    proof_task_ledger: Option<&ProofTaskLedger>,
-) -> Result<GateOutcome> {
+    proof_task_ledger: Option<&'a ProofTaskLedger>,
+}
+
+fn write_review_artifacts(input: ReviewArtifactInput<'_>) -> Result<GateOutcome> {
+    let ReviewArtifactInput {
+        root,
+        out,
+        config,
+        diff,
+        box_state,
+        plan,
+        revision,
+        running_summary,
+        pr_thread_context,
+        args,
+        event_log,
+        run_started,
+        run_loop_tracker,
+        elapsed,
+        late_phase,
+        proof_task_ledger,
+    } = input;
     let review_dir = out.join("review");
     fs::create_dir_all(&review_dir)?;
     // Order 8 (#678): cross-lane message queue — the lossless working-memory
@@ -6950,7 +6966,10 @@ fn load_previous_quality_backfill(
 
 #[cfg(test)]
 mod tests {
-    use crate::{CommandProcessObservation, InternalAuditClassification, ProofExecutionPhase};
+    use crate::{
+        CommandProcessObservation, InternalAuditClassification, ProofExecutionPhase,
+        ReviewArtifactInput,
+    };
     use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::io::{BufRead, BufReader, Write as _};
@@ -16415,24 +16434,24 @@ required_proof_unprooven = true
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
 
-        let gate_outcome = write_review_artifacts(
-            temp.path(),
-            &out,
-            &config,
-            &diff,
-            &test_box_state(),
-            &plan,
-            None,
-            "running summary",
-            test_pr_thread_context(),
-            &args,
-            &event_log,
-            &run_started,
-            &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
-            None,
-            None,
-        )?;
+        let gate_outcome = write_review_artifacts(ReviewArtifactInput {
+            root: temp.path(),
+            out: &out,
+            config: &config,
+            diff: &diff,
+            box_state: &test_box_state(),
+            plan: &plan,
+            revision: None,
+            running_summary: "running summary",
+            pr_thread_context: test_pr_thread_context(),
+            args: &args,
+            event_log: &event_log,
+            run_started: &run_started,
+            run_loop_tracker: &mut run_loop_tracker,
+            elapsed: std::time::Duration::from_secs(5),
+            late_phase: None,
+            proof_task_ledger: None,
+        })?;
 
         let written: serde_json::Value =
             serde_json::from_slice(&fs::read(out.join("review/gate_outcome.json"))?)?;
@@ -16640,24 +16659,24 @@ required_proof_unprooven = true
             &run_started,
             LateSensorWork::new(vec![late_sensor], None),
         )?;
-        let gate_outcome = write_review_artifacts(
-            temp.path(),
-            &out,
-            &config,
-            &diff,
-            &test_box_state(),
-            &plan,
-            None,
-            "running summary",
-            test_pr_thread_context(),
-            &args,
-            &event_log,
-            &run_started,
-            &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
-            Some(late_phase),
-            None,
-        )?;
+        let gate_outcome = write_review_artifacts(ReviewArtifactInput {
+            root: temp.path(),
+            out: &out,
+            config: &config,
+            diff: &diff,
+            box_state: &test_box_state(),
+            plan: &plan,
+            revision: None,
+            running_summary: "running summary",
+            pr_thread_context: test_pr_thread_context(),
+            args: &args,
+            event_log: &event_log,
+            run_started: &run_started,
+            run_loop_tracker: &mut run_loop_tracker,
+            elapsed: std::time::Duration::from_secs(5),
+            late_phase: Some(late_phase),
+            proof_task_ledger: None,
+        })?;
 
         // The late receipt landed before the gate evaluated, and the missing
         // late required sensor reddens the intelligent-ci gate.
@@ -19245,24 +19264,24 @@ index 1111111..2222222 100644
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
 
-        write_review_artifacts(
-            temp.path(),
-            &out,
-            &config,
-            &diff,
-            &test_box_state(),
-            &plan,
-            None,
-            "running summary",
-            test_pr_thread_context(),
-            &args,
-            &event_log,
-            &run_started,
-            &mut run_loop_tracker,
-            std::time::Duration::from_secs(73),
-            None,
-            None,
-        )?;
+        write_review_artifacts(ReviewArtifactInput {
+            root: temp.path(),
+            out: &out,
+            config: &config,
+            diff: &diff,
+            box_state: &test_box_state(),
+            plan: &plan,
+            revision: None,
+            running_summary: "running summary",
+            pr_thread_context: test_pr_thread_context(),
+            args: &args,
+            event_log: &event_log,
+            run_started: &run_started,
+            run_loop_tracker: &mut run_loop_tracker,
+            elapsed: std::time::Duration::from_secs(73),
+            late_phase: None,
+            proof_task_ledger: None,
+        })?;
 
         let artifact_body = fs::read_to_string(out.join("review/review.md"))?;
         let metrics: serde_json::Value =
@@ -19316,24 +19335,24 @@ index 1111111..2222222 100644
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
 
-        let gate_outcome = write_review_artifacts(
-            temp.path(),
-            &out,
-            &config,
-            &diff,
-            &test_box_state(),
-            &plan,
-            None,
-            "running summary",
-            test_pr_thread_context(),
-            &args,
-            &event_log,
-            &run_started,
-            &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
-            None,
-            None,
-        )?;
+        let gate_outcome = write_review_artifacts(ReviewArtifactInput {
+            root: temp.path(),
+            out: &out,
+            config: &config,
+            diff: &diff,
+            box_state: &test_box_state(),
+            plan: &plan,
+            revision: None,
+            running_summary: "running summary",
+            pr_thread_context: test_pr_thread_context(),
+            args: &args,
+            event_log: &event_log,
+            run_started: &run_started,
+            run_loop_tracker: &mut run_loop_tracker,
+            elapsed: std::time::Duration::from_secs(5),
+            late_phase: None,
+            proof_task_ledger: None,
+        })?;
 
         assert_eq!(gate_outcome.conclusion, "inconclusive");
         assert!(!out.join("review/github-review.json").exists());
@@ -19392,24 +19411,24 @@ index 1111111..2222222 100644
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
 
-        write_review_artifacts(
-            temp.path(),
-            &out,
-            &config,
-            &diff,
-            &test_box_state(),
-            &plan,
-            None,
-            "running summary",
-            test_pr_thread_context(),
-            &args,
-            &event_log,
-            &run_started,
-            &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
-            None,
-            None,
-        )?;
+        write_review_artifacts(ReviewArtifactInput {
+            root: temp.path(),
+            out: &out,
+            config: &config,
+            diff: &diff,
+            box_state: &test_box_state(),
+            plan: &plan,
+            revision: None,
+            running_summary: "running summary",
+            pr_thread_context: test_pr_thread_context(),
+            args: &args,
+            event_log: &event_log,
+            run_started: &run_started,
+            run_loop_tracker: &mut run_loop_tracker,
+            elapsed: std::time::Duration::from_secs(5),
+            late_phase: None,
+            proof_task_ledger: None,
+        })?;
 
         assert!(!out.join("review/github-review.json").exists());
         let skip: serde_json::Value =
