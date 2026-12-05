@@ -4,6 +4,9 @@
 
 use crate::*;
 
+mod bounded_io;
+pub(crate) use bounded_io::read_prefix_with_probe;
+
 pub(crate) fn render_ledger_context(
     root: &Path,
     config: &Config,
@@ -111,16 +114,11 @@ fn capture_bounded_local_text(
     max_bytes: usize,
     regular_file: bool,
 ) -> std::io::Result<BoundedText> {
-    use std::io::Read as _;
-
     let (mut buffer, count) = if regular_file {
-        // A regular-file ceiling limits reads, rather than requesting an
-        // allocation. Retain one-byte lookahead, including usize::MAX caps.
-        let read_limit = u64::try_from(max_bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_add(1);
-        let mut buffer = Vec::new();
-        let count = reader.take(read_limit).read_to_end(&mut buffer)?;
+        // Regular files tolerate reading through EOF up to the probe ceiling.
+        let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let buffer = read_prefix_with_probe(reader, limit)?;
+        let count = buffer.len();
         (buffer, count)
     } else {
         // Keep the original single read for streams (or unknown file type).

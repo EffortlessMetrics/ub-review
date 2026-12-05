@@ -12,7 +12,7 @@ use crate::revision_identity::{CommitTree, ReviewSemantics, RevisionIdentity};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -175,9 +175,7 @@ fn read_trusted_changed_files(path: &Path) -> Result<Vec<String>> {
 
 fn read_bounded_utf8(path: &Path, max_bytes: u64, label: &str) -> Result<String> {
     let file = fs::File::open(path).with_context(|| format!("open {label} {}", path.display()))?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1)
-        .read_to_end(&mut bytes)
+    let bytes = crate::receipt_builders::read_prefix_with_probe(file, max_bytes)
         .with_context(|| format!("read {label} {}", path.display()))?;
     if bytes.len() as u64 > max_bytes {
         bail!("{label} exceeds the {max_bytes}-byte admission limit");
