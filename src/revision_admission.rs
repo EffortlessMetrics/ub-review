@@ -277,8 +277,19 @@ pub(crate) fn reviewed_verifier_presence(
 ) -> Result<VerifierPresence> {
     let mut entry = |path: &str| query(["ls-tree", "--full-tree", treeish, "--", path]);
     let verifier = crate::BUN_ARTIFACT_VERIFIER;
-    if !entry(verifier)?.is_empty() {
-        return Ok(VerifierPresence::Present);
+    let leaf = entry(verifier)?;
+    if !leaf.is_empty() {
+        let mut fields = leaf.split_ascii_whitespace();
+        return Ok(
+            if matches!(
+                (fields.next(), fields.next()),
+                (Some("100644" | "100755"), Some("blob"))
+            ) {
+                VerifierPresence::Present
+            } else {
+                VerifierPresence::Indeterminate
+            },
+        );
     }
     // ls-tree does not descend through symlinks or gitlinks. An empty leaf
     // lookup is inconclusive across either boundary. Inspect individual

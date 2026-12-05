@@ -335,9 +335,37 @@ fn linked_verifier_directory_is_reported_as_missing_evidence() -> Result<()> {
 
     let bin = env!("CARGO_BIN_EXE_ub-review");
     run(&repo, bin, &["init", "--profile", "gh-runner"])?;
-    let out = temp.path().join("packet");
+    assert_inherited_verifier_indeterminate(&repo, bin, &temp.path().join("packet"))
+}
+
+#[test]
+fn verifier_filename_that_is_a_directory_is_missing_evidence() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    write_file(
+        &repo.join("scripts/verify-bun-review-artifacts.py/README.txt"),
+        "inert documentation, not a verifier script\n",
+    )?;
+    run(&repo, "git", &["add", "scripts"])?;
     run(
         &repo,
+        "git",
+        &["commit", "-m", "Add inert verifier-named directory"],
+    )?;
+    let bin = env!("CARGO_BIN_EXE_ub-review");
+    run(&repo, bin, &["init", "--profile", "gh-runner"])?;
+    assert_inherited_verifier_indeterminate(&repo, bin, &temp.path().join("packet"))
+}
+
+fn assert_inherited_verifier_indeterminate(
+    repo: &std::path::Path,
+    bin: &str,
+    out: &std::path::Path,
+) -> Result<()> {
+    run(
+        repo,
         bin,
         &[
             "run",
@@ -351,7 +379,7 @@ fn linked_verifier_directory_is_reported_as_missing_evidence() -> Result<()> {
             "--posting",
             "artifact-only",
             "--out",
-            path_str(&out)?,
+            path_str(out)?,
         ],
     )?;
     let receipt: serde_json::Value = serde_json::from_slice(&fs::read(

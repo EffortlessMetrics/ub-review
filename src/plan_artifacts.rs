@@ -75,8 +75,7 @@ pub(crate) fn prepare_plan(
     Ok((config, diff, box_state, plan, revision))
 }
 
-pub(crate) const VERIFIER_INDETERMINATE_REASON: &str =
-    "repository verifier availability is indeterminate: the reviewed path crosses a tracked link";
+pub(crate) const VERIFIER_INDETERMINATE_REASON: &str = "repository verifier availability is indeterminate: the reviewed verifier is not a regular file or its path crosses a tracked link";
 
 /// An explicitly configured or selected verifier owns its normal execution
 /// result, including a missing-script failure. Only infer applicability for
