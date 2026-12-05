@@ -61,6 +61,16 @@ const PLAN: &[(&str, Shape)] = &[
     ),
 ];
 
+pub(super) fn review_projection_paths() -> impl Iterator<Item = &'static str> {
+    PLAN.iter().map(|(path, _)| *path).chain([
+        ADMISSION,
+        EVENTS,
+        SNAPSHOT,
+        REVIEW_PROOF,
+        "review/resource_leases.json",
+    ])
+}
+
 fn load(
     packet: &mut PacketInput,
     path: &str,
@@ -124,7 +134,7 @@ fn proof_rows(rows: &[Value]) -> usize {
         })
         .count()
 }
-fn sensor_paths(root: &Path) -> Result<Vec<String>, PacketError> {
+pub(super) fn sensor_paths(root: &Path) -> Result<Vec<String>, PacketError> {
     let dir = root.join(SENSORS);
     match dir.symlink_metadata() {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}

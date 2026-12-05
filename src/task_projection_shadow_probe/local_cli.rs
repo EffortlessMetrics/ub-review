@@ -81,7 +81,13 @@ pub(crate) fn dispatch() -> Option<u8> {
     let mut args = env::args_os().skip(1);
     let command = args.next()?;
     let command = command.to_str()?;
-    if !matches!(command, "__local-shadow-report" | "__local-shadow-compare") {
+    if !matches!(
+        command,
+        "__local-shadow-report"
+            | "__local-shadow-compare"
+            | "__local-shadow-observe-attempt"
+            | "__local-shadow-snapshot"
+    ) {
         return None;
     }
     let rest: Vec<_> = args.collect();
@@ -101,6 +107,17 @@ pub(crate) fn dispatch() -> Option<u8> {
         }
         ("__local-shadow-compare", [packet, py_exit, py_file, rs_exit, rs_file]) => {
             compare(Path::new(packet), py_exit, py_file, rs_exit, rs_file)
+        }
+        ("__local-shadow-snapshot", [packet]) => {
+            super::attempt_custody::snapshot(Path::new(packet), io::stdout().lock())
+        }
+        ("__local-shadow-observe-attempt", [expected, captures, packet]) => {
+            super::attempt_custody::observe(
+                Path::new(expected),
+                Path::new(captures),
+                Path::new(packet),
+                io::stdout().lock(),
+            )
         }
         _ => return Some(2),
     };

@@ -82,6 +82,11 @@ fn bind_review(packet: &mut PacketInput) -> Result<RevisionRef, PacketError> {
     Ok(claimed)
 }
 
+fn admission_revision(packet: &std::path::Path) -> Option<RevisionRef> {
+    let mut packet = PacketInput::new(packet).ok()?;
+    bind_review(&mut packet).ok()
+}
+
 #[cfg(test)]
 fn bind_worker(packet: &mut PacketInput) -> Result<RevisionRef, PacketError> {
     let proof: ProofReceipt = decode(packet, WORKER_PROOF)?;
@@ -269,6 +274,7 @@ mod report_output;
 mod route_lease;
 mod sensor_compare;
 
+mod attempt_custody;
 mod transition_receipt;
 
 #[cfg(feature = "local-task-projection-proof")]
