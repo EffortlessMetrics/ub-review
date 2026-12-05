@@ -574,7 +574,7 @@ fn retained_hosted_packet_comparison() -> anyhow::Result<()> {
                 "ub-review.task_projection_migration_receipt.v1"
             );
             assert_eq!(
-                receipt["comparison"], "match",
+                receipt["comparison"], "match_unavailable_input",
                 "retained {run} {n} {mode:?}"
             );
             passed &= native == python;

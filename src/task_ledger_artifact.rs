@@ -264,7 +264,7 @@ pub(crate) fn verified_task_ledger_tasks(
 /// Shadow-report mapping after bounded strict-JSON intake. Compare the cache
 /// against independent replay without deserializing supplied task rows into
 /// trusted TaskSnapshots. The installed verifier remains unchanged.
-#[cfg(any(test, feature = "local-task-projection-proof"))]
+#[cfg(feature = "local-task-projection-proof")]
 pub(crate) fn shadow_replay_task_ledger(
     events: &[u8],
     snapshot_bytes: &[u8],

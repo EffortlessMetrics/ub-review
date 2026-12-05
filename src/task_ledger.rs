@@ -81,7 +81,7 @@ impl TaskConsumer {
     }
 
     /// The recorded consumer requirement; shadow reconciliation does not infer it.
-    #[cfg(any(test, feature = "local-task-projection-proof"))]
+    #[cfg(feature = "local-task-projection-proof")]
     pub(crate) fn requirement(&self) -> TaskRequirement {
         self.requirement
     }

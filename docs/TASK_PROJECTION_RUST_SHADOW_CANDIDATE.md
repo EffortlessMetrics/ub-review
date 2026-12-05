@@ -14,6 +14,6 @@ Tests requiring independently prepared packets are explicit ignored tests. When 
 ## Transition boundary
 
 - Only typed, revision-bound, bounded packet inputs feed the current producer. The local candidate rejects unsupported combinations instead of minting missing evidence.
-- A parity result compares separately captured canonical bytes and producer exit codes. Even exact agreement on a contradiction is shadow evidence, not a gate pass. A missing or invalid candidate is unavailable, not a match.
+- A parity result compares separately captured canonical bytes and producer exit codes. Even exact agreement on a contradiction is shadow evidence, not a gate pass. The local comparator labels matching reports with unavailable inputs separately. A missing, abbreviated or invalid candidate is unavailable, not a match. Caller-supplied captures do not prove fresh process execution.
 - A future transition should keep the incumbent Python write independent and reuse the source-built candidate from that same workflow attempt, with separate non-blocking comparison and output. Avoid a second build or a second Python invocation.
 - Native Windows, the exact hosted workflow attempt and policy disposition remain separate evidence requirements. Do not interpret an expired exception as proof of a migration.
