@@ -17,6 +17,7 @@ members = [".", "xtask"]
 resolver = "3"
 
 [dependencies]
+tempfile = { version = "3.12", optional = true }
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
@@ -49,6 +50,9 @@ todo = "deny"
 unimplemented = "deny"
 unreachable = "deny"
 dbg_macro = "deny"
+
+[features]
+local-task-projection-proof = ["dep:tempfile"]
 
 [[bin]]
 name = "ub-review"

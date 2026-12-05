@@ -79,6 +79,12 @@ impl TaskConsumer {
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
+
+    /// The recorded consumer requirement; shadow reconciliation does not infer it.
+    #[cfg(any(test, feature = "local-task-projection-proof"))]
+    pub(crate) fn requirement(&self) -> TaskRequirement {
+        self.requirement
+    }
 }
 
 /// Injected monotonic time in milliseconds from a caller-owned epoch.
@@ -129,13 +135,13 @@ impl ResourceReservation {
     }
 
     /// Return the reserved resource class.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "local-task-projection-proof"))]
     pub(crate) const fn class(&self) -> TaskResourceClass {
         self.class
     }
 
     /// Return the reserved unit count.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "local-task-projection-proof"))]
     pub(crate) const fn units(&self) -> u64 {
         self.units
     }

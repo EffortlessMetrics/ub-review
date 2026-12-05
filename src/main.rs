@@ -68,6 +68,8 @@ mod compiler_reconciliation;
 mod sensor_task_ledger;
 mod task_ledger;
 mod task_ledger_artifact;
+#[cfg(feature = "local-task-projection-proof")]
+mod task_projection_shadow_probe;
 pub(crate) use compiler_reconciliation::*;
 pub(crate) use sensor_task_ledger::*;
 mod review_topics;
@@ -195,6 +197,10 @@ const DEFAULT_FOLLOW_UP_PACKET_DEADLINE_SEC: u64 = 300;
 const PRIOR_RESOLVED_CANDIDATES_ARTIFACT: &str = "review/prior_resolved_candidates.json";
 
 fn main() -> Result<()> {
+    #[cfg(feature = "local-task-projection-proof")]
+    if let Some(code) = task_projection_shadow_probe::local_cli() {
+        std::process::exit(i32::from(code));
+    }
     let cli = Cli::parse();
     match cli.command {
         Command::Init(args) => cmd_init(args),

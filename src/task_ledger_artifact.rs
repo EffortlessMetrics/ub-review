@@ -224,6 +224,17 @@ pub(crate) fn verify_task_ledger_artifacts(
     snapshot_json: &[u8],
     admitted_revision: &RevisionRef,
 ) -> Result<()> {
+    verified_task_ledger_tasks(events_ndjson, snapshot_json, admitted_revision).map(drop)
+}
+
+/// Return owned task rows from deterministic replay, not from the supplied snapshot.
+/// Callers must bound the packet bytes before invoking this verifier. A verified
+/// ledger is an input to shadow reconciliation, not execution authorization.
+pub(crate) fn verified_task_ledger_tasks(
+    events_ndjson: &[u8],
+    snapshot_json: &[u8],
+    admitted_revision: &RevisionRef,
+) -> Result<Vec<TaskSnapshot>> {
     admitted_revision
         .validate()
         .context("[missing_strong_binding] admitted revision is invalid")?;
@@ -247,7 +258,76 @@ pub(crate) fn verify_task_ledger_artifacts(
         snapshot_json == canonical_json_line(&recomputed)?,
         "[forged_snapshot] snapshot bytes are not canonical replay output"
     );
-    Ok(())
+    Ok(recomputed.tasks)
+}
+
+/// Shadow-report mapping after bounded strict-JSON intake. Compare the cache
+/// against independent replay without deserializing supplied task rows into
+/// trusted TaskSnapshots. The installed verifier remains unchanged.
+#[cfg(any(test, feature = "local-task-projection-proof"))]
+pub(crate) fn shadow_replay_task_ledger(
+    events: &[u8],
+    snapshot_bytes: &[u8],
+    supplied: &serde_json::Value,
+    admitted: &RevisionRef,
+) -> std::result::Result<Vec<TaskSnapshot>, &'static str> {
+    admitted.validate().map_err(|_| "missing_strong_binding")?;
+    let recomputed = replay_event_stream(events, admitted).map_err(|err| {
+        let text = err.to_string();
+        [
+            ("[truncated_event_stream]", "truncated_event_stream"),
+            ("[event_order]", "event_order"),
+            ("[source_digest_mismatch]", "source_digest_mismatch"),
+            ("[stale_revision]", "stale_revision"),
+            ("[unsupported_schema]", "unsupported_schema"),
+            ("[missing_strong_binding]", "missing_strong_binding"),
+            ("[unreleased_resources]", "unreleased_resources"),
+            ("[invalid_transition]", "invalid_transition"),
+            (
+                "[invalid_resource_accounting]",
+                "invalid_resource_accounting",
+            ),
+        ]
+        .into_iter()
+        .find(|(tag, _)| text.starts_with(tag))
+        .map_or("ledger_integrity", |(_, code)| code)
+    })?;
+    let object = supplied.as_object().ok_or("unsupported_schema")?;
+    let fields = [
+        "schema",
+        "revision",
+        "event_count",
+        "source_digest",
+        "tasks",
+    ];
+    if object.len() != fields.len()
+        || !fields.iter().all(|field| object.contains_key(*field))
+        || supplied["schema"] != TASK_LEDGER_SNAPSHOT_SCHEMA
+    {
+        return Err("unsupported_schema");
+    }
+    let value = &supplied["revision"];
+    if value.is_null() {
+        return Err("missing_strong_binding");
+    }
+    if !value.is_object() {
+        return Err("ledger_integrity");
+    }
+    let expected = serde_json::to_value(admitted).map_err(|_| "ledger_integrity")?;
+    if value["digest"] != expected["digest"] {
+        return Err("stale_revision");
+    }
+    if value["semantics"] != expected["semantics"] {
+        return Err("semantics_mismatch");
+    }
+    if value["reviewed_commit"] != expected["reviewed_commit"] {
+        return Err("stale_revision");
+    }
+    let canonical = canonical_json_line(&recomputed).map_err(|_| "ledger_integrity")?;
+    if snapshot_bytes != canonical {
+        return Err("forged_snapshot");
+    }
+    Ok(recomputed.tasks)
 }
 
 /// Encode without replay so corruption tests can exercise the verifier.
@@ -658,6 +738,96 @@ mod tests {
             "snapshot golden changed: {}",
             sha256_hex(&first.snapshot_json)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn verified_rows_match_canonical_terminal_task_inventory() -> Result<()> {
+        let admitted = revision('a');
+        let mut inputs = completed_inputs(&admitted, "review/proof_receipts.json#cargo-test")?;
+        let declined = TaskId::parse("a-declined")?;
+        inputs.extend([
+            input(
+                &declined,
+                TaskEvent::Proposed {
+                    revision: admitted.clone(),
+                    source: TaskSource::Worker,
+                    limits: TaskExecutionLimits::new(1_000)?,
+                },
+            ),
+            input(
+                &declined,
+                TaskEvent::TerminallyDeclined {
+                    at: MonotonicInstant::from_millis(45),
+                    disposition: TaskNonExecutionDisposition::Refused,
+                    reason: "not selected by policy".to_owned(),
+                    existing_receipt: None,
+                },
+            ),
+        ]);
+        let artifacts = build_task_ledger_artifacts(&admitted, &inputs)?;
+        let committed: TaskLedgerSnapshotArtifact =
+            serde_json::from_slice(&artifacts.snapshot_json)?;
+        let tasks = verified_task_ledger_tasks(
+            &artifacts.events_ndjson,
+            &artifacts.snapshot_json,
+            &admitted,
+        )?;
+        ensure!(tasks == committed.tasks);
+        let [first, second] = tasks.as_slice() else {
+            bail!("expected the two terminal rows");
+        };
+        ensure!(matches!(first.state, TaskState::TerminallyDeclined(_)));
+        ensure!(matches!(second.state, TaskState::ResourcesReleased(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_rows_refuse_unbound_or_noncanonical_inputs() -> Result<()> {
+        let admitted = revision('a');
+        let inputs = completed_inputs(&admitted, "review/proof_receipts.json#cargo-test")?;
+        let valid = build_task_ledger_artifacts(&admitted, &inputs)?;
+        error_contains(
+            verified_task_ledger_tasks(&valid.events_ndjson, &valid.snapshot_json, &revision('b'))
+                .map(drop),
+            "[stale_revision]",
+        )?;
+        let duplicate_sequence = std::str::from_utf8(&valid.events_ndjson)?.replacen(
+            "\"sequence\":0",
+            "\"sequence\":0,\"sequence\":0",
+            1,
+        );
+        ensure!(duplicate_sequence.as_bytes() != valid.events_ndjson);
+        error_contains(
+            verified_task_ledger_tasks(
+                duplicate_sequence.as_bytes(),
+                &valid.snapshot_json,
+                &admitted,
+            )
+            .map(drop),
+            "bytes are not canonical",
+        )?;
+        let mut forged: TaskLedgerSnapshotArtifact = serde_json::from_slice(&valid.snapshot_json)?;
+        forged.tasks.clear();
+        error_contains(
+            verified_task_ledger_tasks(
+                &valid.events_ndjson,
+                &canonical_json_line(&forged)?,
+                &admitted,
+            )
+            .map(drop),
+            "[forged_snapshot]",
+        )?;
+        let snapshot: TaskLedgerSnapshotArtifact = serde_json::from_slice(&valid.snapshot_json)?;
+        error_contains(
+            verified_task_ledger_tasks(
+                &valid.events_ndjson,
+                &serde_json::to_vec_pretty(&snapshot)?,
+                &admitted,
+            )
+            .map(drop),
+            "snapshot bytes are not canonical",
+        )?;
         Ok(())
     }
 
