@@ -69,6 +69,10 @@ inputs:
     description: 'Cargo target directory used only to build UB Review in source mode. Relative paths resolve from the calling workspace. Cache this directory for dependency reuse; it does not change the reviewed repository''s sensor/proof target. Falls back to CARGO_TARGET_DIR, then the temporary source directory.'
     default: ''
     required: false
+  source-task-projection-shadow-handoff:
+    description: 'Optional private runner-temp directory for a local-source TaskLedger shadow trial. Unset keeps the existing build. The caller owns the fresh directory and the observation remains non-gating.'
+    default: ''
+    required: false
   release-asset:
     description: GitHub release asset name for the Linux x64 ub-review archive.
     default: ub-review-x86_64-unknown-linux-gnu.tar.gz
@@ -321,6 +325,7 @@ runs:
         UB_REVIEW_INSTALL_MODE: ${{ inputs['install-mode'] }}
         UB_REVIEW_BINARY_PATH: ${{ inputs['binary-path'] }}
         UB_REVIEW_SOURCE_TARGET_DIR: ${{ inputs['source-target-dir'] }}
+        UB_REVIEW_TASK_PROJECTION_SHADOW_HANDOFF: ${{ inputs['source-task-projection-shadow-handoff'] }}
         UB_REVIEW_RELEASE_VERSION: ${{ inputs['release-version'] }}
         UB_REVIEW_RELEASE_ASSET: ${{ inputs['release-asset'] }}
         UB_REVIEW_ACTION_REPOSITORY: ${{ github.action_repository }}
@@ -366,11 +371,54 @@ runs:
           workdir="${RUNNER_TEMP:-/tmp}/ub-review-action-src"
           rm -rf "$workdir"
           mkdir -p "$workdir"
-          # A local `uses: ./` includes the restored repository cache. Copy
-          # source/configuration, not build output or Git metadata (which can
-          # contain checkout credentials). Keep .cargo and Cargo.lock intact.
-          tar -C "$GITHUB_ACTION_PATH" --exclude='./target' --exclude='./.git' -cf - . |
-            tar -C "$workdir" -xf -
+          # An observing workflow supplies a fresh, private runner directory.
+          # The default/remote source install keeps its exact existing build.
+          local shadow_dir="${UB_REVIEW_TASK_PROJECTION_SHADOW_HANDOFF:-}"
+          local runner_root="" shadow_checkout="" workspace_root="" action_root="" shadow_id=""
+          local -a shadow_features=()
+          if [[ -n "$shadow_dir" && "$mode" == "source" && "${RUNNER_OS:-}" == "Linux" ]]; then
+            runner_root="$(realpath -e -- "${RUNNER_TEMP:-}" 2>/dev/null || true)"
+            workspace_root="$(realpath -e -- "${GITHUB_WORKSPACE:-}" 2>/dev/null || true)"
+            action_root="$(realpath -e -- "$GITHUB_ACTION_PATH" 2>/dev/null || true)"
+            if [[ -n "$action_root" && "$workspace_root" == "$action_root" ]]; then
+              shadow_checkout="$(git -C "$action_root" rev-parse --verify HEAD 2>/dev/null || true)"
+            fi
+            shadow_id="${shadow_dir##*/}"
+            if [[ -n "$runner_root" && "${shadow_dir%/*}" == "$runner_root" &&
+                  "$shadow_id" =~ ^ub-review-shadow\.[A-Za-z0-9_-]{6,64}$ && -d "$shadow_dir" &&
+                  "$(realpath -e -- "$shadow_dir" 2>/dev/null || true)" == "$shadow_dir" &&
+                  ! -e "$shadow_dir/source-build.json" && ! -L "$shadow_dir/source-build.json" &&
+                  "$shadow_checkout" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ &&
+                  "$shadow_checkout" == "${GITHUB_SHA:-}" &&
+                  "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,17}$ &&
+                  "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]{0,8}$ ]] &&
+                git -C "$action_root" show "$shadow_checkout:Cargo.toml" |
+                  grep -Eq '^local-task-projection-proof[[:space:]]*='; then
+              shadow_features=(--features local-task-projection-proof)
+            else
+              echo "::warning::Task projection shadow checkout or attempt directory unavailable; keeping the ordinary source build"
+            fi
+          fi
+
+          if [[ "${#shadow_features[@]}" -gt 0 ]]; then
+            # HEAD alone is not the workspace's content. Build the nominated
+            # trial from the selected commit, not dirty or untracked files.
+            if ! git -C "$action_root" archive --format=tar "$shadow_checkout" |
+                tar -C "$workdir" -xf - ||
+                [[ ! -f "$workdir/Cargo.toml" || -L "$workdir/Cargo.toml" ||
+                   ! -f "$workdir/Cargo.lock" || -L "$workdir/Cargo.lock" ]]; then
+              echo "::warning::Task projection shadow source archive unavailable; keeping the ordinary source build"
+              shadow_features=()
+              rm -rf "$workdir"
+              mkdir -p "$workdir"
+            fi
+          fi
+          if [[ "${#shadow_features[@]}" -eq 0 ]]; then
+            # Preserve the existing copy behavior everywhere outside a trial.
+            # Exclude build output and Git metadata (which may hold credentials).
+            tar -C "$GITHUB_ACTION_PATH" --exclude='./target' --exclude='./.git' -cf - . |
+              tar -C "$workdir" -xf -
+          fi
 
           # Preserve the legacy CARGO_TARGET_DIR fallback, but do not export
           # the bootstrap-only override into later review/proof commands.
@@ -398,7 +446,16 @@ runs:
           fi
 
           echo "::group::Build ub-review from action source"
-          cargo build --manifest-path "$workdir/Cargo.toml" --locked --release --target-dir "$cargo_target_dir"
+          if [[ "${#shadow_features[@]}" -gt 0 ]]; then
+            # Cargo resolves .cargo/config from its working directory. Do
+            # not let checkout-local, uncopied config steer the trial.
+            (
+              cd -- "$workdir"
+              cargo build --manifest-path "$workdir/Cargo.toml" --locked --release --target-dir "$cargo_target_dir" "${shadow_features[@]}"
+            )
+          else
+            cargo build --manifest-path "$workdir/Cargo.toml" --locked --release --target-dir "$cargo_target_dir"
+          fi
           echo "::endgroup::"
 
           if [[ ! -f "$bin" || -L "$bin" || ! -x "$bin" ]]; then
@@ -407,6 +464,24 @@ runs:
           fi
           echo "source-dir=$workdir" >> "$GITHUB_OUTPUT"
           echo "bin=$bin" >> "$GITHUB_OUTPUT"
+          if [[ "${#shadow_features[@]}" -gt 0 ]]; then
+            # The receipt survives a later gate failure without depending on
+            # composite step outputs. Only the completed regular build may emit it.
+            (
+              umask 077
+              physical_bin="$(realpath -e -- "$bin")" || exit 1
+              [[ "$physical_bin" == "$bin" && "$physical_bin" == "$runner_root/"* &&
+                 "$physical_bin" =~ ^[-A-Za-z0-9_./\ ]+$ ]] || exit 1
+              hash_line="$(sha256sum -- "$physical_bin")" || exit 1
+              bin_sha="${hash_line%% *}"
+              [[ "$bin_sha" =~ ^[0-9a-f]{64}$ ]] || exit 1
+              marker_tmp="$(mktemp "$shadow_dir/.source-build.XXXXXX")" || exit 1
+              trap 'rm -f -- "$marker_tmp"' EXIT
+              printf '{"schema":"ub-review.shadow_source_build.v1","run_id":%s,"attempt":%s,"handoff_id":"%s","source_material":"git_archive","checkout_oid":"%s","binary_path":"%s","binary_sha256":"%s"}\n' \
+                "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$shadow_id" "$shadow_checkout" "$physical_bin" "$bin_sha" >"$marker_tmp" &&
+                ln -T -- "$marker_tmp" "$shadow_dir/source-build.json"
+            ) || echo "::warning::Task projection shadow source receipt unavailable; continuing with the built runner"
+          fi
         }
 
         normalize_release_version() {
