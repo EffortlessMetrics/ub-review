@@ -253,6 +253,18 @@ An optional policy command keeps its `Configured` source across rounds.
 An unrequested diff test retains its `Impact` source even if a later
 round admits it.
 
+When another lane requests a command that already ran on this revision,
+the final planner, portfolio and receipt retain both request IDs. The
+broker reuses the execution and its original lease. A later Required
+consumer can add a planner obligation. Only a matching repository policy
+can make the command mandatory for the gate.
+
+The preliminary orchestrator sees only the evidence available before
+follow-up dispatch. For a ledger-backed packet the verifier matches each
+command to its task, revision and receipt or non-execution record. Both
+sides of a comparison must agree on the broker phase. Older packets
+without either ledger file use the receipt route for this check.
+
 ## Verification
 
 The contract above is test-pinned by the proof module's test suite. The load-bearing tests:

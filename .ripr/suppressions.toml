@@ -51186,3 +51186,17 @@ kind = "exposure_gap"
 finding_id = "probe:tests_archive_advisory_run.rs:return_value:44a1a065"
 owner = "ub-review/core"
 reason = "reachable_unrevealed static-path gap on PR #1654; probe Ok(()): No assertion found on related tests. Reached by campaign_oracle_rejects_wrong_result_and_delivery_rewrite, fixture_identity_and_diff_fail_closed_on_real_git_errors, gate_plane_oracle_requires_exact_plane_and_rejects_drift. Re-verify after any edit to tests/archive_advisory_run.rs."
+
+# Late proof consumers, #928 and #976. Verified on Linux with Rust 1.95.0.
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_main.rs:field_construction:d5576813"
+owner = "ub-review/core"
+scope = "src/main.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "RIPR 0.10.0 observation_unverified for ProofPlannerArtifactContext.out when republishing after orchestrator follow-up. Tree 088a3225e9a5aba841cce71b3facf949eaaec076. The native orchestrator_follow_up_duplicates_reuse_settled_test_and_build test checks the current packet, both request IDs and absence of misplaced plans. Replacing out with root (patch SHA-256 46dba5d34dc9ab9a) or &review_dir (194005fe290ce525) compiled and failed the corresponding path assertion, exit 101 each. Pristine and restored passed. Recheck on any change to this writer, fixture or analyzer."

@@ -85,7 +85,6 @@ fn select_initial_impact(
                 ProofPortfolioInput {
                     test_tasks: std::slice::from_ref(task),
                     build_tasks: &[],
-                    proof_requests: &[],
                     ..input
                 },
                 prior_files,
@@ -155,8 +154,11 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         &diff.head,
     );
     let runtime = current_portfolio_runtime(profile, box_state, run_started)?;
-    let tasks = focused_test_candidates_from_diff(diff, &[], Some(impact));
+    let mut tasks = focused_test_candidates_from_diff(diff, &[], Some(impact));
     let catalog = prior_proof_test_catalog(diff, seeded_requests, impact);
+    bind_diff_test_owners(&mut tasks, &catalog);
+    // The Required pass already published its own entries and decisions.
+    tasks.retain(|task| !task.required);
     let mut pending = Vec::new();
     let mut covered = Vec::new();
     for task in &tasks {
@@ -238,7 +240,7 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         ProofPortfolioInput {
             test_tasks: &selection.test_tasks,
             build_tasks: &[],
-            proof_requests: &[],
+            proof_requests: seeded_requests,
             proof_receipts: &receipts,
             head: &diff.head,
             budget: final_budget,
@@ -259,7 +261,7 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         final_budget,
         &tasks,
         &[],
-        &[],
+        seeded_requests,
         final_selection,
     )?;
     Ok(result)
@@ -670,6 +672,19 @@ pub(crate) fn prior_proof_test_catalog(
     // when both address the same test target.
     catalog.extend(focused_test_candidates_from_requests(requests));
     catalog
+}
+
+/// Keep this pass's admission set. For an exact match, use the approved
+/// command timeout, consumers and priority from the full request catalog.
+fn bind_diff_test_owners(tasks: &mut [FocusedTestTask], catalog: &[FocusedTestTask]) {
+    for task in tasks {
+        if let Some(owner) = catalog
+            .iter()
+            .find(|prior| prior.id == task.id && !prior.request_ids.is_empty())
+        {
+            task.clone_from(owner);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1373,6 +1388,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
     diff: &DiffContext,
     profile: &Profile,
     proof_requests: &[ProofRequest],
+    prior_request_count: usize,
     existing_receipts: &[ProofReceipt],
     existing_leases: &[ResourceLease],
     args: &RunArgs,
@@ -1384,14 +1400,19 @@ pub(crate) fn run_follow_up_proof_broker_v0(
     let total_budget = proof_budget(profile)?;
     let budget =
         settled_focused_proof_budget(total_budget, existing_leases, existing_receipts, &diff.head);
-    // As in the request phase: diff-derived Cargo candidates belong to the
-    // initial diff broker; follow-up re-plans requested work only.
-    let mut test_candidates = focused_test_candidates_from_diff(diff, &[], None);
-    merge_focused_test_candidates(
-        &mut test_candidates,
-        focused_test_candidates_from_requests(proof_requests),
-    );
-    let build_candidates = focused_build_candidates_from_requests(proof_requests);
+    // Only fresh requests and changed Bun tests enter this pass. Resolve
+    // their consumers against the full set, including prior policy requests.
+    let new_requests = proof_requests
+        .get(prior_request_count..)
+        .context("prior proof request count exceeds the combined request list")?;
+    let mut test_candidates = focused_test_candidates_from_diff(diff, new_requests, None);
+    bind_diff_test_owners(&mut test_candidates, prior_catalog);
+    let mut build_candidates = focused_build_candidates_from_requests(proof_requests);
+    build_candidates.retain(|task| {
+        new_requests
+            .iter()
+            .any(|request| task.request_ids.contains(&request.id))
+    });
     let mut catalog = prior_catalog.to_vec();
     merge_focused_test_candidates(&mut catalog, test_candidates.clone());
     let (budget, prior_files) =
@@ -1484,7 +1505,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
     // Even without new requests, settlement may have made room to run
     // another diff test. Refresh just those receipts, so freed time cannot
     // mark an undispatched candidate as selected after the final pass.
-    let replan_portfolio = should_replan_follow_up_portfolio(out, proof_requests);
+    let replan_portfolio = should_replan_follow_up_portfolio(out, new_requests);
     if !replan_portfolio {
         let completed = current_head_receipt_ids(&result.proof_receipts, &diff.head);
         test_candidates.retain(|task| completed.contains(&task.id));
@@ -1520,11 +1541,11 @@ fn should_replan_follow_up_portfolio(out: &Path, proof_requests: &[ProofRequest]
 }
 
 /// Read view of a previously written portfolio artifact for run-wide
-/// merging (#4271 round 2). Unknown fields are ignored and every retained
+/// merging (#4271 round 2). Top-level fields round-trip and each indexed
 /// field defaults, so a foreign or partial file degrades to empty. `head`
 /// guards against merging stale decisions from another run that reused the
 /// output directory (round 2b): a head mismatch starts a new portfolio.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 struct ProofPortfolioDiskView {
     #[serde(default)]
     head: String,
@@ -1534,6 +1555,58 @@ struct ProofPortfolioDiskView {
     selected_task_ids: Vec<String>,
     #[serde(default)]
     decisions: Vec<ProofPortfolioDecision>,
+    #[serde(flatten)]
+    metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// A model can ask only for tasks that have already finished. That needs
+/// no broker execution, but the planner now has additional consumers.
+/// Extend exact current-head identities in planner order. Leave dispatch,
+/// prices, receipts and obligations from other passes intact.
+/// Returns true only when the portfolio was rewritten.
+pub(crate) fn refresh_portfolio_consumers(
+    review_dir: &Path,
+    head: &str,
+    tasks: &[ProofTaskArtifact],
+    requests: &[ProofRequest],
+) -> Result<bool> {
+    let path = review_dir.join("proof_portfolio.json");
+    if tasks.is_empty() || !path.exists() {
+        return Ok(false);
+    }
+    let mut view: ProofPortfolioDiskView = serde_json::from_slice(&fs::read(&path)?)?;
+    if view.head != head {
+        return Ok(false);
+    }
+    let request_by_id = requests
+        .iter()
+        .map(|request| (request.id.as_str(), request))
+        .collect::<BTreeMap<_, _>>();
+    let mut changed = false;
+    let candidates = view
+        .candidate_tasks
+        .iter_mut()
+        .map(|row| (&row.id, &mut row.request_ids, &mut row.required));
+    let decisions = view
+        .decisions
+        .iter_mut()
+        .map(|row| (&row.task_id, &mut row.request_ids, &mut row.required));
+    for (id, ids, required) in candidates.chain(decisions) {
+        if let Some(task) = tasks.iter().find(|task| &task.id == id)
+            && *ids != task.request_ids
+            && ids.iter().all(|request| task.request_ids.contains(request))
+        {
+            ids.clone_from(&task.request_ids);
+            // Match a broker replan. Required planner consumers affect
+            // advisory accounting, while the gate still checks policy lanes.
+            *required |= portfolio_required(ids, &request_by_id);
+            changed = true;
+        }
+    }
+    if changed {
+        fs::write(path, serde_json::to_vec_pretty(&view)?)?;
+    }
+    Ok(changed)
 }
 
 /// Merge portfolio entries by task identity: fresh entries supersede
@@ -1804,6 +1877,11 @@ pub(crate) fn attach_request_metadata_to_focused_receipts(
         .into_iter()
         .filter(|task| !task.request_ids.is_empty())
         .map(|task| (task.id, (task.requested_by, task.request_ids)))
+        .chain(
+            focused_build_candidates_from_requests(proof_requests)
+                .into_iter()
+                .map(|task| (task.id, (task.requested_by, task.request_ids))),
+        )
         .collect::<BTreeMap<_, _>>();
     for receipt in proof_receipts {
         let Some((requested_by, request_ids)) = request_metadata.get(&receipt.id) else {
@@ -2899,6 +2977,108 @@ mod tests {
     }
 
     #[test]
+    fn refresh_portfolio_consumers_preserves_scope_and_reports_io_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let review_dir = dir.path();
+        let path = review_dir.join("proof_portfolio.json");
+        let policy = proof_request("seed", true);
+        let duplicate = ProofRequest {
+            id: "late".to_owned(),
+            required: false,
+            ..policy.clone()
+        };
+        let requests = [duplicate, policy];
+        let output = build_proof_planner_output(&test_diff(), &Profile::default(), &requests)?;
+        let tasks = &output.proof_tasks;
+        assert_eq!(tasks.len(), 1);
+        let task = &tasks[0];
+        assert_eq!(task.request_ids, ["late", "seed"]);
+        assert!(matches!(
+            refresh_portfolio_consumers(review_dir, "HEAD", tasks, &requests),
+            Ok(false)
+        ));
+        assert_eq!(fs::read_dir(review_dir)?.count(), 0);
+        assert!(!path.exists());
+        let original = serde_json::json!({
+            "head": "HEAD",
+            "candidate_tasks": [{
+                "id": task.id, "kind": "focused-red-green", "required": true,
+                "estimated_cost_sec": 60, "request_ids": ["seed"]
+            }],
+            "decisions": [{
+                "task_id": task.id, "kind": "focused-red-green", "required": true,
+                "estimated_cost_sec": 60, "request_ids": ["seed"],
+                "status": "answered_by_existing_receipt", "reason": "already run",
+                "receipt_ids": [task.id]
+            }],
+            "selected_task_ids": [], "remaining_seconds": 377,
+            "future": {"label": "preserve extra fields"}
+        });
+        let bytes = serde_json::to_vec(&original)?;
+        fs::write(&path, &bytes)?;
+        assert!(!refresh_portfolio_consumers(
+            review_dir, "other", tasks, &requests
+        )?);
+        assert!(!refresh_portfolio_consumers(
+            review_dir,
+            "HEAD",
+            &[],
+            &requests
+        )?);
+        assert_eq!(fs::read(&path)?, bytes);
+
+        let old = fs::metadata(&path)?.permissions();
+        let mut locked = old.clone();
+        locked.set_readonly(true);
+        fs::set_permissions(&path, locked)?;
+        // Elevated accounts can still write to a read-only file.
+        if fs::OpenOptions::new().write(true).open(&path).is_err() {
+            let error = refresh_portfolio_consumers(review_dir, "HEAD", tasks, &requests)
+                .err()
+                .context("denied portfolio update")?;
+            assert!(error.is::<std::io::Error>());
+            assert_eq!(fs::read(&path)?, bytes);
+        }
+        fs::set_permissions(&path, old)?;
+        assert!(refresh_portfolio_consumers(
+            review_dir, "HEAD", tasks, &requests
+        )?);
+        assert!(!refresh_portfolio_consumers(
+            review_dir, "HEAD", tasks, &requests
+        )?);
+        let read =
+            || -> Result<serde_json::Value> { Ok(serde_json::from_slice(&fs::read(&path)?)?) };
+        let mut expected = original;
+        for key in ["candidate_tasks", "decisions"] {
+            expected[key][0]["request_ids"] = serde_json::json!(["late", "seed"]);
+        }
+        assert_eq!(read()?, expected);
+        let mut narrower = task.clone();
+        narrower.request_ids = vec!["late".to_owned()];
+        assert!(!refresh_portfolio_consumers(
+            review_dir,
+            "HEAD",
+            &[narrower],
+            &requests
+        )?);
+        assert_eq!(read()?, expected);
+
+        fs::write(&path, b"{")?;
+        let error = refresh_portfolio_consumers(review_dir, "HEAD", tasks, &requests)
+            .err()
+            .context("malformed portfolio")?;
+        assert!(error.is::<serde_json::Error>());
+        assert_eq!(fs::read(&path)?, b"{");
+        let other = tempfile::tempdir()?;
+        fs::create_dir(other.path().join("proof_portfolio.json"))?;
+        let error = refresh_portfolio_consumers(other.path(), "HEAD", tasks, &requests)
+            .err()
+            .context("unreadable portfolio")?;
+        assert!(error.is::<std::io::Error>());
+        Ok(())
+    }
+
+    #[test]
     fn initial_impact_preserves_required_slots_time_and_deadlines() {
         let mut head = focused_test_task("impact", Vec::new(), 100);
         head.mode = FocusedProofMode::HeadOnly;
@@ -2947,6 +3127,32 @@ mod tests {
             select(2, 600, 400, true, 1).decisions[0].status,
             "declined_for_box_capacity"
         );
+
+        // The deadline can defer the configured comparison but must not
+        // lose its request or report that its open consumer was superseded.
+        let mut optional = proof_request("optional", false);
+        optional.lane = REQUIRED_PROOF_POLICY_LANE.to_owned();
+        optional.requested_by = vec![optional.lane.clone()];
+        let requests = [policy, optional];
+        let tasks = focused_test_candidates_from_requests(&requests);
+        let result = select_initial_impact(
+            ProofPortfolioInput {
+                test_tasks: &tasks,
+                build_tasks: &builds,
+                proof_requests: &requests,
+                proof_receipts: &[],
+                head: "head",
+                budget: proof_budget_for_test(2, 600),
+                runtime: portfolio_runtime_for_test(400, 4, Some(8192), Some(20000)),
+            },
+            &BTreeSet::new(),
+        );
+        assert_eq!(result.decisions.len(), 1);
+        let decision = &result.decisions[0];
+        assert_eq!(decision.status, "declined_for_higher_value_proof");
+        assert_eq!(decision.request_ids, ["optional"]);
+        assert_eq!(decision.estimated_cost_sec, 60);
+        assert!(decision.reason.contains("remaining hard deadline"));
     }
 
     #[test]
@@ -3852,7 +4058,7 @@ mod tests {
         profile.budgets.proof_max_focused_tests = 1;
         profile.budgets.proof_command_timeout_sec = 60;
         profile.budgets.proof_total_timeout_sec = 120;
-        let args = test_run_args(out.clone());
+        let mut args = test_run_args(out.clone());
         let box_state = BoxState {
             cpus: 4,
             free_mem_mb: Some(8_192),
@@ -3861,25 +4067,63 @@ mod tests {
             github_actions: false,
         };
         let diff = test_diff();
-        let result = run_follow_up_proof_broker_v0(
-            temp.path(),
-            &out,
-            &diff,
-            &profile,
-            &[],
-            &[],
-            &[],
-            &args,
-            &box_state,
-            &Instant::now(),
-            &[],
-            None,
-        )?;
-
+        let requests = [proof_request("prior", true), proof_request("fresh", false)];
+        let catalog = focused_test_candidates_from_requests(&requests);
+        args.dry_run = true;
+        let run = |prior_request_count| {
+            run_follow_up_proof_broker_v0(
+                temp.path(),
+                &out,
+                &diff,
+                &profile,
+                &requests,
+                prior_request_count,
+                &[],
+                &[],
+                &args,
+                &box_state,
+                &Instant::now(),
+                &catalog,
+                None,
+            )
+        };
+        let error = run(requests.len() + 1)
+            .err()
+            .context("invalid request boundary accepted")?;
+        assert!(error.to_string().contains("prior proof request count"));
+        let result = run(requests.len())?;
         assert_eq!(result.proof_receipts.len(), 0);
         assert_eq!(result.resource_leases.len(), 0);
         assert_eq!(fs::read(&portfolio_path)?, original);
+
+        let result = run(1)?;
+        assert_eq!(result.proof_receipts.len(), 1);
+        assert_eq!(result.proof_receipts[0].request_ids, ["fresh"]);
+        assert_eq!(result.resource_leases[0].timeout_sec, 60);
         Ok(())
+    }
+
+    #[test]
+    fn bind_diff_test_owners_matches_only_the_exact_policy_target() {
+        let mut diff = test_diff();
+        diff.changed_files = vec![
+            "tests/owned.test.ts".to_owned(),
+            "tests/plain.test.ts".to_owned(),
+        ];
+        let mut owner = proof_request("owned", true);
+        owner.timeout_sec = 19;
+        let requests = [owner, proof_request("unrelated", false)];
+        let mut catalog = focused_test_candidates_from_diff(&diff, &[], None);
+        catalog.extend(focused_test_candidates_from_requests(&requests));
+        let mut tasks = focused_test_candidates_from_diff(&diff, &[], None);
+        bind_diff_test_owners(&mut tasks, &catalog);
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].request_ids, ["owned"]);
+        assert_eq!(tasks[0].timeout_sec, Some(19));
+        assert!(tasks[0].required);
+        assert!(tasks[1].request_ids.is_empty());
+        assert_eq!(tasks[1].timeout_sec, None);
+        assert!(!tasks[1].required);
     }
 
     /// #4271 round 2: a follow-up-only portfolio write must not erase the
