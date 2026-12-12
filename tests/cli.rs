@@ -6871,6 +6871,13 @@ path = "src/lib.rs"
     assert!(out.join("review/github-review-skip.json").exists());
     let pr_body = fs::read_to_string(out.join("review/review.md"))?;
     assert!(!pr_body.contains(raw_lane_content));
+    assert!(
+        !pr_body.contains("No blocking finding") && !pr_body.contains("refuter path"),
+        "A degraded lane receipt cannot establish a gate verdict or a refutation:\n{pr_body}"
+    );
+    assert!(pr_body.contains("no actionable inline or summary-only findings"));
+    assert!(pr_body.contains("review/gate_outcome.json"));
+    assert!(pr_body.contains("Refuted observations in the review compiler input: `0`"));
     Ok(())
 }
 

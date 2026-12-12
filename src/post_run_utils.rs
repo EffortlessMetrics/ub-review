@@ -72,68 +72,84 @@ pub(crate) fn render_model_status_sections(text: &mut String, out: &Path) {
 
     let missing_or_failed = model_status_evidence_issues(&review);
     text.push_str("\n## Missing or failed model evidence\n\n");
-    if missing_or_failed.is_empty() {
+    if review.model_mode == "off" {
+        text.push_str("- Model review was disabled and was not performed.\n");
+    }
+    if missing_or_failed.is_empty() && review.model_mode != "off" {
         text.push_str("- No planned model evidence is currently missing or failed.\n");
-    } else {
-        for item in missing_or_failed {
-            text.push_str(&format!("- {}\n", escape_md(&item)));
-        }
+    }
+    for item in missing_or_failed {
+        text.push_str(&format!("- {}\n", escape_md(&item)));
     }
 }
 
 pub(crate) fn model_status_evidence_issues(review: &ReviewSummaryReceipt) -> Vec<String> {
-    let mut issues = Vec::new();
-    for receipt in &review.provider_preflights {
-        if is_model_evidence_issue(&receipt.status) {
-            issues.push(format!(
-                "Provider preflight `{}` model `{}` endpoint `{}`: `{}` - {}",
-                receipt.provider,
-                receipt.model,
-                receipt.endpoint_kind,
-                receipt.status,
-                receipt.reason
-            ));
-        }
-    }
+    // These are the same typed preflight rows the producer adds to its combined issue list.
+    let mut represented = Vec::new();
+    append_preflight_evidence_issues(&review.provider_preflights, &mut represented);
+    let mut issues: Vec<_> = represented
+        .iter()
+        .map(preflight_evidence_description)
+        .collect();
     for receipt in &review.model_lanes {
-        if is_model_receipt_evidence_issue(receipt) {
-            issues.push(format!(
-                "Lane `{}` via `{}` model `{}` endpoint `{}`: `{}` - {}",
-                receipt.lane,
-                receipt.provider,
-                receipt.model,
-                receipt.endpoint_kind,
-                receipt.status,
-                receipt.reason
-            ));
+        if legacy_disabled_lane(review, &receipt.lane, &receipt.status, &receipt.reason) {
+            represented.push(model_issue_from_receipt(receipt));
+        } else if is_model_receipt_evidence_issue(receipt) {
+            let issue = model_issue_from_receipt(receipt);
+            issues.push(lane_evidence_description(&issue));
+            represented.push(issue);
         }
     }
     for receipt in &review.missing_or_failed_model_evidence {
-        let issue = if receipt.lane == "provider-preflight" {
-            format!(
-                "Provider preflight `{}` model `{}` endpoint `{}`: `{}` - {}",
-                receipt.provider,
-                receipt.model,
-                receipt.endpoint_kind,
-                receipt.status,
-                receipt.reason
-            )
-        } else {
-            format!(
-                "Lane `{}` via `{}` model `{}` endpoint `{}`: `{}` - {}",
-                receipt.lane,
-                receipt.provider,
-                receipt.model,
-                receipt.endpoint_kind,
-                receipt.status,
-                receipt.reason
-            )
-        };
+        if represented.contains(receipt) {
+            continue;
+        }
+        // Preserve the old fallback for standalone disabled lane issues. An orphan
+        // bearing the historical preflight marker has ambiguous provenance; retain it.
+        if receipt.lane != "provider-preflight"
+            && legacy_disabled_lane(review, &receipt.lane, &receipt.status, &receipt.reason)
+        {
+            continue;
+        }
+        let issue = lane_evidence_description(receipt);
         if !issues.contains(&issue) {
             issues.push(issue);
         }
     }
     issues
+}
+
+fn preflight_evidence_description(receipt: &ModelEvidenceIssue) -> String {
+    format!(
+        "Provider preflight `{}` model `{}` endpoint `{}`: `{}` - {}",
+        receipt.provider, receipt.model, receipt.endpoint_kind, receipt.status, receipt.reason
+    )
+}
+
+fn lane_evidence_description(receipt: &ModelEvidenceIssue) -> String {
+    format!(
+        "Lane `{}` via `{}` model `{}` endpoint `{}`: `{}` - {}",
+        receipt.lane,
+        receipt.provider,
+        receipt.model,
+        receipt.endpoint_kind,
+        receipt.status,
+        receipt.reason
+    )
+}
+
+// Old packets duplicated disabled diagnostics in the explicit evidence-issue list.
+// Only omit that exact legacy row when the run explicitly selected Off.
+fn legacy_disabled_lane(
+    review: &ReviewSummaryReceipt,
+    lane: &str,
+    status: &str,
+    reason: &str,
+) -> bool {
+    review.model_mode == "off"
+        && !lane.trim().is_empty()
+        && status == "skipped"
+        && reason == "model-mode off"
 }
 
 pub(crate) fn read_review_summary_receipt(out: &Path) -> Result<ReviewSummaryReceipt> {
@@ -334,4 +350,40 @@ pub(crate) fn env_flag(name: &str) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_status_evidence_issues_preserve_colliding_lane_and_preflight_failures() -> Result<()> {
+        // The name of a real lane can also be the historical preflight marker.
+        let issue = serde_json::json!({
+            "lane": "provider-preflight",
+            "provider": "fixture",
+            "model": "fixture-model",
+            "endpoint_kind": "openai-chat",
+            "status": "failed",
+            "reason": "unavailable",
+        });
+        let review: ReviewSummaryReceipt = serde_json::from_value(serde_json::json!({
+            "model_mode": "auto",
+            "provider_preflights": [issue],
+            "model_lanes": [issue],
+            "missing_or_failed_model_evidence": [issue, issue],
+        }))?;
+        let preflight = preflight_evidence_description(&review.missing_or_failed_model_evidence[0]);
+        let lane = lane_evidence_description(&review.missing_or_failed_model_evidence[1]);
+        assert_eq!(
+            preflight,
+            "Provider preflight `fixture` model `fixture-model` endpoint `openai-chat`: `failed` - unavailable"
+        );
+        assert_eq!(
+            lane,
+            "Lane `provider-preflight` via `fixture` model `fixture-model` endpoint `openai-chat`: `failed` - unavailable"
+        );
+        assert_eq!(model_status_evidence_issues(&review), [preflight, lane]);
+        Ok(())
+    }
 }

@@ -1,0 +1,23 @@
+[
+  {
+    "attempt": "A",
+    "opt_level": 0,
+    "snapshot_sha256": "601f5919921b9135cf21149f49257a880c4546f99df4ff557b6ef21365ada0a9",
+    "receipts_sha256": "022ad67520b179476a1ca19955f79e8e52e97bb819997c0dfc4eb6001200cc79",
+    "mode_line_sha256": "bb643d325715ec012d40f86849af9850b166ba46022c75993833bc010b45e36f"
+  },
+  {
+    "attempt": "B",
+    "opt_level": 0,
+    "snapshot_sha256": "060288ba9b3994767daa079a403a9965e9bb55d758501724d4a988bba10899e6",
+    "receipts_sha256": "00d46f453e811a2452bb5a986212b3190e1acb1b62651348f671838f9611ef64",
+    "mode_line_sha256": "bb643d325715ec012d40f86849af9850b166ba46022c75993833bc010b45e36f"
+  },
+  {
+    "attempt": "C",
+    "opt_level": 2,
+    "snapshot_sha256": "a14217e53a695bb088038806fc47d6f25de2039738aa456b8cb62bed152e1960",
+    "receipts_sha256": "9a9d7baefec8da766c25fc2dbf2a8c9aabf8068bcdb59d22c2cdaf5af5639a21",
+    "mode_line_sha256": "576b0de232e6c42ec7a1c818b2727f813c278673119fe5f7620b3a4af7ce1762"
+  }
+]
