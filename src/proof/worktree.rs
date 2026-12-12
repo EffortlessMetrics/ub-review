@@ -71,12 +71,12 @@ pub(crate) fn prepare_base_plus_tests_worktree(
         }
     }
 
-    let add_args = vec![
-        "worktree".to_owned(),
-        "add".to_owned(),
-        "--detach".to_owned(),
-        worktree.to_string_lossy().to_string(),
-        diff.base.clone(),
+    let add_args = [
+        "worktree".as_ref(),
+        "add".as_ref(),
+        "--detach".as_ref(),
+        worktree.as_os_str(),
+        diff.base.as_ref(),
     ];
     git_text_owned(root, &add_args).with_context(|| {
         format!(
@@ -94,10 +94,10 @@ pub(crate) fn prepare_base_plus_tests_worktree(
         fs::write(&patch_path, &selection.patch)
             .with_context(|| format!("write {}", patch_path.display()))?;
 
-        let apply_args = vec![
-            "apply".to_owned(),
-            "--whitespace=nowarn".to_owned(),
-            patch_path.to_string_lossy().to_string(),
+        let apply_args = [
+            "apply".as_ref(),
+            "--whitespace=nowarn".as_ref(),
+            patch_path.as_os_str(),
         ];
         if let Err(error) = git_text_owned(&worktree, &apply_args)
             .with_context(|| format!("apply test-only patch in {}", worktree.display()))
@@ -529,12 +529,11 @@ fn is_base_plus_tests_whole_file_path(path: &str) -> bool {
 }
 
 pub(crate) fn cleanup_base_plus_tests_worktree(root: &Path, worktree: &Path) -> Result<()> {
-    let worktree_arg = worktree.to_string_lossy().to_string();
-    let remove_args = vec![
-        "worktree".to_owned(),
-        "remove".to_owned(),
-        "--force".to_owned(),
-        worktree_arg,
+    let remove_args = [
+        "worktree".as_ref(),
+        "remove".as_ref(),
+        "--force".as_ref(),
+        worktree.as_os_str(),
     ];
     let _ = git_text_owned(root, &remove_args);
     if worktree.exists() {
@@ -843,6 +842,27 @@ mod tests {
                 ("test/js/write.test.ts", "whole-file"),
             ]
         );
+
+        // Check the linked checkout, independently of the patch text and
+        // the CLI fixture's simulated test runner.
+        let packet = tempfile::tempdir()?;
+        let out = packet.path();
+        #[cfg(unix)]
+        let out = {
+            use std::os::unix::ffi::OsStrExt;
+            &out.join(std::ffi::OsStr::from_bytes(b"packet-\xff"))
+        };
+        let worktree = prepare_base_plus_tests_worktree(repo.path(), out, &diff)?;
+        assert_eq!(
+            fs::read(worktree.join("test/js/write.test.ts"))?,
+            fs::read(repo.path().join("test/js/write.test.ts"))?
+        );
+        assert_eq!(
+            fs::read_to_string(worktree.join("src/native.c"))?,
+            "int f(void) { return 1; }\n"
+        );
+        cleanup_base_plus_tests_worktree(repo.path(), &worktree)?;
+        assert!(!worktree.exists());
         Ok(())
     }
 
