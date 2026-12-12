@@ -3151,10 +3151,40 @@ fn ci_job_timestamps_preserve_offsets_and_subsecond_precision() -> Result<()> {
         OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)?,
         artifacts.inventory.generated_at
     );
-    for invalid in ["2026-01-01T00:00:00", "2026-02-29T00:00:00Z"] {
-        wire["started_at"] = serde_json::json!(invalid);
-        assert!(serde_json::from_value::<CiApiJob>(wire.clone()).is_err());
+    let mut edited = inventory;
+    edited["generated_at"] = serde_json::json!("2026-01-01X00:00:00Z");
+    assert!(
+        serde_json::from_value::<CiInventoryArtifact>(edited.clone()).is_err(),
+        "accepted a malformed generated_at"
+    );
+    edited["generated_at"] = serde_json::json!("1969-12-31T19:00:00-05:00");
+    let decoded = serde_json::from_value::<CiInventoryArtifact>(edited)?;
+    assert_eq!(decoded.generated_at, OffsetDateTime::UNIX_EPOCH);
+    assert_eq!(decoded.generated_at.offset(), time::UtcOffset::UTC);
+    for field in ["started_at", "completed_at"] {
+        for invalid in [
+            "2026-01-01T00:00:00",
+            "2026-02-29T00:00:00Z",
+            "2026-01-01X00:00:00Z",
+            "2026-01-01000:00:00Z",
+        ] {
+            let mut bad = wire.clone();
+            bad[field] = serde_json::json!(invalid);
+            assert!(
+                serde_json::from_value::<CiApiJob>(bad).is_err(),
+                "accepted {field} = {invalid}"
+            );
+        }
     }
+    wire["started_at"] = serde_json::json!("2025-12-31 18:00:00.750-06:00");
+    wire["completed_at"] = serde_json::json!("2026-01-01t00:00:00.750z");
+    let same = serde_json::from_value::<CiApiJob>(wire)?;
+    assert_eq!(
+        same.started_at.context("absent start")?,
+        same.completed_at.context("absent end")?
+    );
+    let missing = serde_json::from_value::<CiApiJob>(serde_json::json!({"started_at": null}))?;
+    assert!(missing.started_at.is_none() && missing.completed_at.is_none());
     Ok(())
 }
 

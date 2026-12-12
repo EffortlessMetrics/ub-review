@@ -28,7 +28,7 @@ pub(crate) struct CrossLaneMessage {
     pub(crate) schema: String,
     /// Monotonic sequence number (drives ordering/replay, not wall-clock).
     pub(crate) seq: u64,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::utc_timestamp")]
     pub(crate) ts: OffsetDateTime,
     pub(crate) kind: CrossLaneMessageKind,
     /// Originating thread/lane/actor ("tests-oracle", "reporter", "proof-broker").
@@ -172,6 +172,16 @@ mod tests {
             OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)?,
             m0.ts
         );
+        let mut edited = row;
+        edited["ts"] = serde_json::json!("2026-01-01X00:00:00Z");
+        assert!(
+            serde_json::from_value::<CrossLaneMessage>(edited.clone()).is_err(),
+            "accepted a malformed ts"
+        );
+        edited["ts"] = serde_json::json!("1969-12-31T19:00:00-05:00");
+        let decoded = serde_json::from_value::<CrossLaneMessage>(edited)?;
+        assert_eq!(decoded.ts, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(decoded.ts.offset(), time::UtcOffset::UTC);
         assert_eq!(m0.kind, CrossLaneMessageKind::LaneReport);
         assert_eq!(m0.from, "tests-oracle");
         assert_eq!(m0.to, "reporter");

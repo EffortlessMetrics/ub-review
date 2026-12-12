@@ -100,9 +100,9 @@ pub(crate) struct CiApiJob {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) conclusion: Option<String>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::utc_timestamp::optional")]
     pub(crate) started_at: Option<OffsetDateTime>,
-    #[serde(default, with = "time::serde::rfc3339::option")]
+    #[serde(default, deserialize_with = "crate::utc_timestamp::optional")]
     pub(crate) completed_at: Option<OffsetDateTime>,
 }
 
@@ -172,7 +172,7 @@ pub(crate) struct CiInventoryJob {
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct CiInventoryArtifact {
     pub(crate) schema: String,
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(with = "crate::utc_timestamp")]
     pub(crate) generated_at: OffsetDateTime,
     pub(crate) repo: String,
     pub(crate) window_days: u32,

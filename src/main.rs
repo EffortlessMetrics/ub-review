@@ -107,6 +107,7 @@ pub(crate) use lane_packets::*;
 mod lane_threads;
 pub(crate) use lane_threads::*;
 mod cross_lane_messages;
+mod utc_timestamp;
 pub(crate) use cross_lane_messages::*;
 mod reporter;
 pub(crate) use reporter::*;
@@ -3674,7 +3675,7 @@ struct RefuterDecision {
 
 #[derive(Serialize)]
 struct Event<'a, T> {
-    #[serde(with = "time::serde::rfc3339")]
+    #[serde(serialize_with = "crate::utc_timestamp::serialize")]
     ts: OffsetDateTime,
     kind: &'a str,
     payload: T,

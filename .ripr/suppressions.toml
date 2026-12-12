@@ -2,6 +2,8 @@ schema_version = 1
 
 # UTC receipt and policy date conversion. Control tree e008b397d2585fef1650ee66a16cca01f981f629.
 # Linux, Rust 1.95.0. Recheck after changes to these producers, tests or RIPR.
+# Decoder controls below use revised source tree 5b71ad060f89813ca8f04a309bb06d0a120c8b43.
+# Each restores the permissive time::serde::rfc3339 decoder on just the named field.
 
 [[suppressions]]
 kind = "exposure_gap"
@@ -14,7 +16,7 @@ review_by = "2026-12-19"
 expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "no_static_path"
-reason = "RIPR 0.10.0. The absolute-root analysis cannot connect CiApiJob.started_at to the offset fixture. Removing its RFC 3339 option decoder rejects the start before the 119-second median can be observed. Control file SHA-256 7d9f6dcc940632eb compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Restored run passed."
+reason = "RIPR 0.10.0 misses the absolute-root path from CiApiJob.started_at to its wire reader. The permissive decoder accepted 2026-01-01X00:00:00Z. Control file SHA-256 9c2b7c8c7516e214 compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Original and restored runs passed."
 
 [[suppressions]]
 kind = "exposure_gap"
@@ -27,7 +29,7 @@ review_by = "2026-12-19"
 expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "no_static_path"
-reason = "RIPR 0.10.0. The absolute-root analysis cannot connect CiApiJob.started_at to the offset fixture. Removing its RFC 3339 option decoder rejects the start before the 119-second median can be observed. Control file SHA-256 7d9f6dcc940632eb compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Restored run passed."
+reason = "RIPR 0.10.0 misses the absolute-root path from CiApiJob.started_at to its wire reader. The permissive decoder accepted 2026-01-01X00:00:00Z. Control file SHA-256 9c2b7c8c7516e214 compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Original and restored runs passed."
 
 [[suppressions]]
 kind = "exposure_gap"
@@ -40,7 +42,7 @@ review_by = "2026-12-19"
 expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "no_static_path"
-reason = "RIPR 0.10.0. The absolute-root analysis misses the completed_at decoder. Removing it fails the fractional end-time fixture. The same test rejects impossible dates and a missing zone. Control file SHA-256 8cd0c5f7a3b1c646 compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Restored run passed."
+reason = "RIPR 0.10.0 misses the absolute-root path from CiApiJob.completed_at to its wire reader. The permissive decoder accepted 2026-01-01X00:00:00Z. Control file SHA-256 195b0c5e6876984a compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Original and restored runs passed."
 
 [[suppressions]]
 kind = "exposure_gap"
@@ -53,7 +55,7 @@ review_by = "2026-12-19"
 expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "no_static_path"
-reason = "RIPR 0.10.0. The absolute-root analysis misses the completed_at decoder. Removing it fails the fractional end-time fixture. The same test rejects impossible dates and a missing zone. Control file SHA-256 8cd0c5f7a3b1c646 compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Restored run passed."
+reason = "RIPR 0.10.0 misses the absolute-root path from CiApiJob.completed_at to its wire reader. The permissive decoder accepted 2026-01-01X00:00:00Z. Control file SHA-256 195b0c5e6876984a compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Original and restored runs passed."
 
 [[suppressions]]
 kind = "exposure_gap"
@@ -66,7 +68,7 @@ review_by = "2026-12-19"
 expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "no_static_path"
-reason = "RIPR 0.10.0. CiInventoryArtifact.generated_at is observed via JSON. Dropping the RFC 3339 serializer breaks the UTC string and round-trip assertion despite the missing absolute-root path. Control file SHA-256 90ae1b74285886ff compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Restored run passed."
+reason = "RIPR 0.10.0 misses the absolute-root path from CiInventoryArtifact.generated_at to its wire reader. The permissive decoder accepted 2026-01-01X00:00:00Z. Control file SHA-256 72f0cd29eb03eff9 compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Original and restored runs passed."
 
 [[suppressions]]
 kind = "exposure_gap"
@@ -79,7 +81,7 @@ review_by = "2026-12-19"
 expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "no_static_path"
-reason = "RIPR 0.10.0. CiInventoryArtifact.generated_at is observed via JSON. Dropping the RFC 3339 serializer breaks the UTC string and round-trip assertion despite the missing absolute-root path. Control file SHA-256 90ae1b74285886ff compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Restored run passed."
+reason = "RIPR 0.10.0 misses the absolute-root path from CiInventoryArtifact.generated_at to its wire reader. The permissive decoder accepted 2026-01-01X00:00:00Z. Control file SHA-256 72f0cd29eb03eff9 compiled and failed ci_job_timestamps_preserve_offsets_and_subsecond_precision (exit 101). Original and restored runs passed."
 
 [[suppressions]]
 kind = "exposure_gap"
@@ -144,7 +146,7 @@ review_by = "2026-12-19"
 expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "no_static_path"
-reason = "RIPR 0.10.0. The absolute-root path misses the cross-lane NDJSON check. Removing the RFC 3339 rule for ts breaks the UTC string assertion in the message log round trip. Control file SHA-256 4f1daa05a7ebc904 compiled and failed message_log_appends_monotonic_sequence (exit 101). Restored run passed."
+reason = "RIPR 0.10.0 misses the absolute-root path from CrossLaneMessage.ts to its wire reader. The permissive decoder accepted 2026-01-01X00:00:00Z. Control file SHA-256 4c8105187722ff79 compiled and failed message_log_appends_monotonic_sequence (exit 101). Original and restored runs passed."
 
 [[suppressions]]
 kind = "exposure_gap"
@@ -157,7 +159,7 @@ review_by = "2026-12-19"
 expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "no_static_path"
-reason = "RIPR 0.10.0. The absolute-root path misses the cross-lane NDJSON check. Removing the RFC 3339 rule for ts breaks the UTC string assertion in the message log round trip. Control file SHA-256 4f1daa05a7ebc904 compiled and failed message_log_appends_monotonic_sequence (exit 101). Restored run passed."
+reason = "RIPR 0.10.0 misses the absolute-root path from CrossLaneMessage.ts to its wire reader. The permissive decoder accepted 2026-01-01X00:00:00Z. Control file SHA-256 4c8105187722ff79 compiled and failed message_log_appends_monotonic_sequence (exit 101). Original and restored runs passed."
 
 [[suppressions]]
 kind = "exposure_gap"
