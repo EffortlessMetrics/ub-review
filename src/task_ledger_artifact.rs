@@ -527,6 +527,9 @@ fn domain_digest(domain: &[u8], payload: &[u8]) -> String {
 }
 
 #[cfg(test)]
+mod history_membership_fixture;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::task_ledger::{

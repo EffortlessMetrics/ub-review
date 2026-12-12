@@ -51,22 +51,32 @@ pub(crate) fn render_review_body(
     ));
     text.push_str(&format!("- Inline comments: `{}`\n", inline_comments.len()));
     text.push_str("\n## Decision\n\n");
-    text.push_str(&format!(
-        "- {}\n",
-        review_decision(
-            missing_or_failed_sensor_evidence,
-            missing_or_failed_model_evidence,
-            inline_comments,
-            summary_only_findings
-        )
-    ));
-
-    if !has_actionable_review_finding(inline_comments, summary_only_findings) {
-        text.push_str("\n## No blocking finding after checking\n\n");
-        text.push_str("- Shared diff packet, changed-file list, diff flags, sensor receipts, model lane receipts, and Bun lane packet prompts.\n");
-        text.push_str(
-            "- Inline-comment guardrails found no validated candidate comments to post.\n",
-        );
+    let disabled = matches!(audience, ReviewBodyAudience::Artifact(ModelMode::Off));
+    let usable = !disabled
+        && model_lanes
+            .iter()
+            .any(model_lane_is_usable_for_terminal_state);
+    let has_findings = has_actionable_review_finding(inline_comments, summary_only_findings);
+    if !usable {
+        let reason = if disabled {
+            "Model review was disabled and was not performed."
+        } else {
+            "No usable model lane output was available."
+        };
+        text.push_str(&format!(
+            "- {reason} See the gate outcome for deterministic findings and Required evidence.\n"
+        ));
+    }
+    if has_findings || usable {
+        text.push_str(&format!(
+            "- {}\n",
+            review_decision(
+                missing_or_failed_sensor_evidence,
+                missing_or_failed_model_evidence,
+                inline_comments,
+                summary_only_findings
+            )
+        ));
     }
 
     text.push_str("\n## Confirmed findings\n\n");
@@ -104,10 +114,16 @@ pub(crate) fn render_review_body(
     }
 
     text.push_str("\n## Failed objections\n\n");
-    if has_actionable_review_finding(inline_comments, summary_only_findings) {
-        text.push_str("- Refuter and diff-line guardrails kept uncertain, duplicate, low-confidence, and off-diff objections out of inline comments.\n");
+    if !usable {
+        text.push_str("- No usable model lane output supports a failed objection.\n");
     } else {
-        text.push_str("- Strongest failed objection: a model or sensor may have found a real issue, but no blocker/high/medium candidate survived the bounded lane run, diff-line validation, and refuter path.\n");
+        let refuted = observations
+            .iter()
+            .filter(|item| item.status == "refuted")
+            .count();
+        text.push_str(&format!(
+            "- Refuted observations in the review compiler input: `{refuted}`.\n"
+        ));
     }
     text.push_str("- Missing evidence is not a failed objection; it is listed separately below.\n");
 
@@ -137,8 +153,17 @@ pub(crate) fn render_review_body(
         }
     }
 
+    let incomplete_proofs = proof_receipts
+        .iter()
+        .filter(|receipt| {
+            receipt.result == "head_failed" || proof_receipt_is_missing_evidence(receipt)
+        })
+        .collect::<Vec<_>>();
     text.push_str("\n## Missing or failed evidence\n\n");
-    if missing_or_failed_sensor_evidence.is_empty() && missing_or_failed_model_evidence.is_empty() {
+    if missing_or_failed_sensor_evidence.is_empty()
+        && missing_or_failed_model_evidence.is_empty()
+        && incomplete_proofs.is_empty()
+    {
         text.push_str("- None recorded.\n");
     } else {
         for issue in missing_or_failed_sensor_evidence {
@@ -160,6 +185,32 @@ pub(crate) fn render_review_body(
                 escape_md(&issue.reason)
             ));
         }
+    }
+
+    for receipt in incomplete_proofs {
+        let revision = receipt.revision.as_ref().map_or_else(
+            || {
+                format!(
+                    "revision unrecorded; legacy base `{}`, head `{}`",
+                    init_markdown_inline_code(&receipt.base),
+                    init_markdown_inline_code(&receipt.head),
+                )
+            },
+            |revision| {
+                format!(
+                    "revision `{}`; `{}` commit `{}`",
+                    init_markdown_inline_code(&revision.digest),
+                    init_markdown_inline_code(&revision.semantics),
+                    init_markdown_inline_code(&revision.reviewed_commit),
+                )
+            },
+        );
+        text.push_str(&format!(
+            "- Recorded proof result `{}`: `review/proof_receipts.json#{}`; {}.\n",
+            escape_md(&init_markdown_inline_code(&receipt.result)),
+            escape_md(&init_markdown_inline_code(&receipt.id)),
+            escape_md(&revision),
+        ));
     }
 
     if audience.include_successful_lane_table() {
