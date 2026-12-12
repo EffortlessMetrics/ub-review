@@ -36,10 +36,9 @@ pub(super) fn read(root: &Path, base: &str, head: &str) -> Result<(Vec<String>, 
 
 fn requires_endpoint_diff(root: &Path, base: &str, head: &str) -> Result<bool> {
     let merge_base = git_output(root, &["merge-base", "--", base, head])?;
-    match merge_base.status.code() {
-        Some(0) => return Ok(false),
-        Some(1) => return Ok(true), // unrelated commit histories
-        _ => {}
+    // Exit 1 means unrelated commits. Other failures can indicate non-commits.
+    if let Some(code @ (0 | 1)) = merge_base.status.code() {
+        return Ok(code == 1);
     }
     // A tree paired with another tree or a commit has no merge base.
     // Invalid revisions must still report the original comparison failure.
