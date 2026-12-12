@@ -5280,6 +5280,13 @@ fn write_review_artifacts(
 ) -> Result<GateOutcome> {
     let review_dir = out.join("review");
     fs::create_dir_all(&review_dir)?;
+    // Broker passes merge decisions within this run. A symbolic head such
+    // as HEAD cannot distinguish a previous invocation in the same output.
+    if let Err(error) = fs::remove_file(review_dir.join("proof_portfolio.json"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error).context("clear previous proof portfolio");
+    }
     // Order 8 (#678): cross-lane message queue — the lossless working-memory
     // surface the reporter (Order 9) reads from. Sibling to the event log.
     let message_log = MessageLog::open(&review_dir.join("messages.ndjson"))?;
@@ -5607,6 +5614,7 @@ fn write_review_artifacts(
             args,
             box_state,
             run_started,
+            &seeded_proof_requests,
             impact_plan_ref,
             proof_task_ledger,
         )?;
