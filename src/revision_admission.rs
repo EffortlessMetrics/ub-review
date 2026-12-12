@@ -9,7 +9,7 @@
 
 use crate::plan_build::{git_lines, git_text};
 use crate::revision_identity::{CommitTree, ReviewSemantics, RevisionIdentity};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{ErrorKind, Read};
@@ -527,22 +527,22 @@ impl RevisionAdmission {
         if parsed.canonical_form() != self.identity_canonical {
             bail!("revision admission canonical form is not normalized");
         }
-        if self.semantics != expected.semantics
-            || self.reviewed_commit_oid != expected.reviewed_commit
-        {
-            bail!(
-                "revision admission semantics or reviewed commit disagree with canonical identity"
+        ensure!(
+            self.semantics == expected.semantics,
+            "revision admission semantics disagree with canonical identity"
+        );
+        ensure!(
+            self.reviewed_commit_oid == expected.reviewed_commit,
+            "revision admission reviewed commit disagrees with canonical identity"
+        );
+        // Legacy candidate admissions can omit the redundant head label.
+        if let Some(head) = self.pr_head_commit.as_deref() {
+            ensure!(
+                head == parsed.candidate_head_commit(),
+                "revision admission PR head disagrees with canonical identity"
             );
-        }
-        match self.pr_head_commit.as_deref() {
-            Some(head) if head != parsed.candidate_head_commit() => {
-                bail!("revision admission PR head disagrees with canonical identity")
-            }
-            None if self.semantics == ReviewSemantics::MergeResult.as_str() => {
-                bail!("merge-result admission requires the PR head")
-            }
-            // Legacy candidate-head admissions can omit the redundant PR label.
-            _ => {}
+        } else if self.semantics == ReviewSemantics::MergeResult.as_str() {
+            bail!("merge-result admission requires the PR head");
         }
         Ok(parsed)
     }
@@ -1449,23 +1449,45 @@ mod tests {
             &files_vec(),
             &sample_patch(),
         )?;
-        admission.validate()?;
-        let mut accepted = Vec::new();
-        for (field, value) in [
-            ("semantics", serde_json::json!("candidate_head")),
-            ("reviewed_commit_oid", serde_json::json!(head)),
-            ("pr_head_commit", serde_json::json!(merge)),
-            ("pr_head_commit", serde_json::Value::Null),
-            ("identity_digest", serde_json::json!("a".repeat(64))),
+        let identity = admission.validate()?;
+        assert_eq!(identity.candidate_head_commit(), head);
+        assert_eq!(identity.revision_ref().reviewed_commit, merge);
+        for (field, value, diagnostic) in [
+            (
+                "semantics",
+                serde_json::json!("candidate_head"),
+                "semantics disagree",
+            ),
+            (
+                "reviewed_commit_oid",
+                serde_json::json!(head),
+                "reviewed commit disagrees",
+            ),
+            (
+                "pr_head_commit",
+                serde_json::json!(merge),
+                "PR head disagrees",
+            ),
+            (
+                "pr_head_commit",
+                serde_json::Value::Null,
+                "requires the PR head",
+            ),
+            (
+                "identity_digest",
+                serde_json::json!("a".repeat(64)),
+                "digest does not match",
+            ),
         ] {
             let mut wire = serde_json::to_value(&admission)?;
             wire[field] = value;
             let changed: RevisionAdmission = serde_json::from_value(wire)?;
-            if changed.validate().is_ok() {
-                accepted.push(field);
-            }
+            let error = changed
+                .validate()
+                .err()
+                .with_context(|| format!("accepted changed {field}"))?;
+            assert!(error.to_string().contains(diagnostic), "{field}: {error}");
         }
-        assert!(accepted.is_empty(), "accepted altered fields: {accepted:?}");
         Ok(())
     }
 
