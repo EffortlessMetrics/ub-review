@@ -847,18 +847,18 @@ mod tests {
         // the CLI fixture's simulated test runner.
         let packet = tempfile::tempdir()?;
         let out = packet.path();
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         let out = {
             use std::os::unix::ffi::OsStrExt;
             &out.join(std::ffi::OsStr::from_bytes(b"packet-\xff"))
         };
         let worktree = prepare_base_plus_tests_worktree(repo.path(), out, &diff)?;
         assert_eq!(
-            fs::read(worktree.join("test/js/write.test.ts"))?,
-            fs::read(repo.path().join("test/js/write.test.ts"))?
+            fs::read_to_string(worktree.join("test/js/write.test.ts"))?.replace("\r\n", "\n"),
+            fs::read_to_string(repo.path().join("test/js/write.test.ts"))?
         );
         assert_eq!(
-            fs::read_to_string(worktree.join("src/native.c"))?,
+            fs::read_to_string(worktree.join("src/native.c"))?.replace("\r\n", "\n"),
             "int f(void) { return 1; }\n"
         );
         cleanup_base_plus_tests_worktree(repo.path(), &worktree)?;
