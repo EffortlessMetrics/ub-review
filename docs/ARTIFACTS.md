@@ -127,10 +127,15 @@ target/ub-review/
 
 Use a separate `--out` directory for each concurrent run. When reusing an
 output directory, `run` replaces the generated Markdown packets in `lanes/`
-with the current selection, including an empty selection. Keep personal
-notes elsewhere. A symlink at the lane directory or a packet path, or
-Markdown the writer cannot recognize, stops the refresh before it removes
-any packets. Use a fresh `--out` directory to keep the prior review.
+with the current selection, including an empty selection. Non-Markdown files
+are left alone. Each packet has a SHA-256 checksum in an HTML comment before
+the closing instructions. This detects edits between runs. It does not
+authenticate the author.
+
+Use a fresh `--out` directory to keep a prior review, including packets
+from versions without checksums. If a packet was edited, lacks a checksum
+or is a symlink, the next run stops before replacing the plan.
+A symlink at the lane directory also stops the run.
 
 Start with:
 
