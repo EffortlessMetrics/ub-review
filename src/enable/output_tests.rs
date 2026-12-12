@@ -254,6 +254,19 @@ fn enable_refuses_existing_action_under_neutral_workflow_name_before_resolving()
             "      - {{\n          uses: {pinned_action},\n          name: Review\n        }}\n"
         ),
         format!("      - {{ name: '[Review]',\n          uses: '{pinned_action}'\n        }}\n"),
+        format!("      - {{ name: 'Build, [Review]',\n        uses: {pinned_action}\n      }}\n"),
+        format!(
+            "      - {{ name: \"Review, {{docs}}\",\n        uses: {pinned_action}\n      }}\n"
+        ),
+        format!(
+            "      - {{ name: Demo, # note: [ignore], run: 'draft\n        uses: {pinned_action}\n      }}\n"
+        ),
+        format!(
+            "      - {{ name: 'Build''s, [Review]',\n        uses: {pinned_action}\n      }}\n"
+        ),
+        format!(
+            "      - {{ name: \"Build\\\", [Review]\",\n        uses: {pinned_action}\n      }}\n"
+        ),
         format!("      - name: Review\n        'uses' : {pinned_action}\n"),
         format!("      - &review_step\n          uses: {pinned_action}\n"),
         format!("      - &step # note: 'draft\n        uses: {pinned_action}\n"),
@@ -320,6 +333,18 @@ fn enable_permits_unrelated_workflow_with_action_mentions() -> Result<()> {
           uses: {pinned_action}
           # done'
         }}
+      - {{ name: Demo, run: 'echo
+          uses: {pinned_action}
+          # done' }}
+      - {{ name: \"Build\\\" # demo\", run: 'echo
+          uses: {pinned_action}
+          # done' }}
+      - {{ name: 'Build, Demo', run: 'echo ''quoted''
+          uses: {pinned_action}
+          # done' }}
+      - {{ name: \"Demo\", run: \"echo \\\"quoted\\\"
+          uses: {pinned_action}
+          # done\" }}
       - uses: EffortlessMetrics/ub-review-extra@v1
       - uses: *review_ref
       - uses: &other_ref other/ub-review@v2
