@@ -47,15 +47,18 @@ model-lane proof requests ─┴─▶ planner ─▶ broker ─▶ receipts ─
 
 ## Broker entry points
 
-Four entry points (`src/proof/broker.rs`), run in this order within a single
-`ub-review run`:
+Both model modes enter `run_seeded_proof_stream_v0` in
+`src/proof/broker.rs` after joining late sensors. The broker starts with a
+fresh portfolio even when a prior invocation used the same output directory
+and symbolic head. Later passes merge only this run's evidence.
 
-| Function | When | Loop label |
+| Loop label | Entry point and timing | Ledger consumer |
 |---|---|---|
-| `run_initial_diff_proof_broker_v0` (`broker.rs:15`) | First pass — focused tests discovered directly from the diff (changed `.test.*` files). | `initial-diff-broker` |
-| `run_seeded_proof_stream_v0` (`broker.rs:41`) | Auto-mode orchestrator — wraps the initial pass and, if seeded requests remain unreceipted, calls the request broker. | (orchestrator) |
-| `run_request_proof_broker_v0` (`broker.rs:112`) | Model-request pass — drains unreceipted tasks from model-lane / policy proof requests. | `model-request-broker` |
-| `run_follow_up_proof_broker_v0` (`broker.rs:168`) | Follow-up pass — runs after the orchestrator's follow-up phase produces new proof requests. | `follow-up-broker` |
+| `seeded-required-broker` | `run_request_proof_broker_v0` admits configured Required work, replanning while receipts make progress. | `proof-phase:seeded-required` |
+| `initial-diff-broker` | `run_initial_diff_proof_broker_v0` considers changed Bun tests and Cargo impact targets. | `proof-phase:initial-impact` |
+| `seeded-request-broker` | `run_request_proof_broker_v0` considers remaining configured requests. | `proof-phase:seeded-request` |
+| `model-request-broker` | `run_request_proof_broker_v0` considers outstanding requests after the model wave. | `proof-phase:model-request` |
+| `follow-up-broker` | `run_follow_up_proof_broker_v0` considers requests from the orchestrator follow-up. | `proof-phase:follow-up` |
 
 Each later pass receives the prior pass's `proof_receipts` and `resource_leases`
 so consumed budget is subtracted; exhaustion is sticky across passes.
@@ -78,12 +81,17 @@ a concurrency primitive. The broker is a sequential loop over tasks.
 `command.rs:65-80`) refuses to run unless `lease.status == "granted"` AND
 `lease.consumer == receipt_id` — a command cannot borrow another task's lease.
 
+When a seeded Required Cargo red/green comparison has already run the exact
+optional impact test at HEAD, the impact decision links to that receipt. The
+original task keeps its lease and both command results. An earlier HEAD-only
+impact receipt cannot discharge a subsequent Required base comparison.
+
 **Status vocabulary** (string-typed):
 
 | Status | Meaning | Budget effect |
 |---|---|---|
 | `granted` | Leased; command may run. | Subtracts from remaining budget. |
-| `absent` | Profile opts out of the whole proof class (`limits.tests == 0` / `limits.builds == 0`). | **Blocks** further budget (`focused_proof_lease_blocks_budget`, `budget.rs:97`). |
+| `absent` | Profile opts out of the whole proof class (`limits.tests == 0` / `limits.builds == 0`). | Consumes no shared slots, files, or time. The disabled class still yields `skipped_profile`. |
 | `exhausted` | Runtime time/count budget used up. | **Blocks** further budget. |
 | `skipped_profile` | `args.dry_run` set; broker did not execute. | Ignored (non-blocking). |
 
@@ -170,6 +178,12 @@ ProofLeaseBudget { cpu, memory_mb, disk_mb, network, scratch }
 count < max, file-set < max_files (or file already in set), and
 `estimated + next_timeout * command_count <= max_total_seconds`.
 
+When multiple requests share a focused build or test command, admission uses
+the longest timeout among its repository-required requests, capped by the
+profile. Without a repository-required owner it uses the longest timeout
+across all requests. A red/green comparison reserves twice that timeout
+and consumes one task slot. All request IDs stay on the receipt.
+
 **Validation that rejects malformed budgets when focused proof is enabled**
 (`budget.rs:14-26, 37-56`): zero `per_command_timeout_sec` or
 `max_total_seconds` while `max_focused_tests > 0` bails; zero
@@ -251,7 +265,7 @@ The contract above is test-pinned by the proof module's test suite. The load-bea
 - **Budget**: `proof_budget_comes_from_runtime_profile_budgets` (`budget.rs:134`),
   `remaining_focused_proof_budget_subtracts_granted_focused_leases` (`budget.rs:367`),
   `remaining_focused_proof_budget_zeroes_after_exhausted_focused_lease` (`budget.rs:384`),
-  `remaining_focused_proof_budget_zeroes_after_absent_focused_lease` (`budget.rs:397`),
+  `absent_workers_leave_shared_budget_for_granted_work` (`budget.rs`),
   `invalid_enabled_proof_budget_is_rejected` (`budget.rs:158`).
 - **Edge cases**: see the table above (each row cites its pinning test).
 - **End-to-end**: `run_executes_focused_proof_and_writes_receipts` (integration,

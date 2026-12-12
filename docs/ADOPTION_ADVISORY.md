@@ -90,9 +90,12 @@ containment. Use disposable runners and inspect size before expanding a pilot.
 ## 2. Evaluation config
 
 This example assumes the target Rust repository has no
-`scripts/verify-bun-review-artifacts.py`. The default profile can try to run
-that repository-local script and record Python exit 2 when it is absent.
-If your repository supplies the script, omit the example's
+`scripts/verify-bun-review-artifacts.py`. A fresh `gh-runner` starter checks
+the reviewed Git tree and skips the verifier when the script is absent.
+A tracked link in the path or a non-regular file leaves missing evidence.
+Older binaries and explicit tool selections can still try to run a missing
+script and record Python exit 2. The example disables this sensor explicitly
+for compatibility. If your repository supplies the script, omit the example's
 `[tools.artifact-verifier]` table. An explicit `--config` selects one file.
 Carry any existing verifier policy into that file because the CLI does not
 merge it with `.ub-review.toml`.

@@ -455,6 +455,8 @@ pub(crate) struct ToolPolicy {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ToolPolicyProvided {
+    /// Distinguishes a repository tool table (even an empty one) from a built-in.
+    pub(crate) table: bool,
     pub(crate) id: bool,
     pub(crate) command: bool,
     pub(crate) class: bool,
@@ -506,6 +508,7 @@ impl<'de> Deserialize<'de> for ToolPolicy {
         let input = ToolPolicyInput::deserialize(deserializer)?;
         let defaults = ToolPolicy::default();
         let provided = ToolPolicyProvided {
+            table: true,
             id: input.id.is_some(),
             command: input.command.is_some(),
             class: input.class.is_some(),

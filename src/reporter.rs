@@ -388,9 +388,15 @@ fn is_reporter_payload(text: &str) -> bool {
     let text = decoded.as_deref().unwrap_or(text).trim();
     if text.contains("```")
         || text.starts_with('{')
-        || text
-            .strip_prefix('[')
-            .is_some_and(|tail| tail.trim_start().starts_with(['"', '\'', '\\']))
+        // Check the boundary before an array separately from its first
+        // element. Pretty-printed or truncated arrays can span lines.
+        || text.match_indices('[').any(|(index, _)| {
+            let before = text[..index].trim_end_matches([' ', '\t']);
+            let starts_record = before.is_empty()
+                || before.ends_with(['\r', '\n', '.', '!', '?'])
+                || before.strip_suffix(':').is_some_and(|key| !key.trim_end().ends_with(['"', '\'']));
+            starts_record && text[index + 1..].trim_start().starts_with(['"', '\'', '\\', '{', '['])
+        })
         || matches!(serde_json::from_str(text), Ok(serde_json::Value::Array(_)))
     {
         return true;
@@ -407,7 +413,9 @@ fn private_reporter_member(before_colon: &str) -> bool {
     let Some((_, name)) = before_colon
         .trim_end()
         .strip_suffix(['"', '\''])
-        .and_then(|prefix| prefix.rsplit_once(['"', '\'']))
+        // A fragment can retain the escape before its closing quote even
+        // when the enclosing JSON string is missing or truncated.
+        .and_then(|prefix| prefix.trim_end_matches('\\').rsplit_once(['"', '\'']))
     else {
         return false;
     };
@@ -949,6 +957,65 @@ mod tests {
     }
 
     #[test]
+    fn reporter_fallback_reaches_public_payload_only_for_editorial_prose() -> Result<()> {
+        let editorial = r#"The list ["a", "b"] loses its last element."#;
+        let mut prepared = Vec::new();
+        for content in [
+            r#"Output follows. \"proposed_follow_ups\": [\"private question\"]"#,
+            r#"\"internal_audit\": \"private route"#,
+            "Output follows.\n  [\"private question\"]",
+            "Output follows. [\"private question\"]",
+            "Output follows.\n[\"private sample",
+            r#"Output: [{"claim":"private objection","reason":"private evidence"}]"#,
+            r#"[{"claim":"private objection"#,
+            "Output follows.\n[\n  \"private question\"\n]",
+            "Output:\n[\n  {\"claim\":\"private objection\",\"reason\":\"private evidence\"}\n]",
+            "[\n  \"private question",
+            editorial,
+        ] {
+            let temp = tempfile::tempdir()?;
+            let conclusion = parse_reporter_conclusion(content, "cid", "tid");
+            write_reporter_thread(temp.path(), &conclusion, "head-a")?;
+            let resolution = resolve_reporter_turn(temp.path(), "head-a");
+            let ReporterTurnResolution::Current(turn) = &resolution else {
+                anyhow::bail!("missing reporter turn");
+            };
+            assert_eq!(turn.distillation, content);
+            assert_eq!(turn.verdict, ReporterVerdict::None);
+
+            // With no other findings, the reporter alone can trigger publication.
+            let surface = crate::compile_review_surface(crate::ReviewCompilerInput {
+                shared_context_id: "context",
+                review_body_policy: &crate::ReviewBodyPolicy::default(),
+                run_pass: crate::RunPass::Manual,
+                post_review_on: &[],
+                args: &crate::tests::test_run_args(temp.path().to_owned()),
+                plan: &crate::tests::test_plan(Vec::new()),
+                diff: &crate::tests::test_diff(),
+                model_lanes: &[],
+                missing_or_failed_sensor_evidence: &[],
+                missing_or_failed_model_evidence: &[],
+                inline_comments: &[],
+                summary_only_findings: &[],
+                observations: &[],
+                proof_receipts: &[],
+                final_follow_up_tasks: 0,
+                suggested_issues: &[],
+                reporter_distillation: resolution.public_distillation(),
+            })?;
+            let payload = crate::github_review_post_payload(&surface.github_review)?;
+            assert!(payload.comments.is_empty());
+            if surface.should_prepare_github_review {
+                prepared.push(payload.body);
+            } else {
+                assert!(payload.body.is_empty());
+            }
+        }
+        assert_eq!(prepared, [format!("## Reporter summary\n\n{editorial}")]);
+        Ok(())
+    }
+
+    #[test]
     fn reporter_prose_survives_without_exporting_sibling_fields() -> Result<()> {
         let editorial = "The reader drops the last record.";
         let quoted = r#""A short review""#;
@@ -958,6 +1025,10 @@ mod tests {
             (editorial, editorial),
             (quoted, quoted),
             (example, example),
+            (
+                r#"The decoder rejects {"tail":["foo"]} without a newline."#,
+                r#"The decoder rejects {"tail":["foo"]} without a newline."#,
+            ),
             (field_reference, field_reference),
             (
                 r#"{"distillation":"The reader drops the last record.","internal_audit":{"surfaces_checked":["private route"]}}"#,
