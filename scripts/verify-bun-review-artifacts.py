@@ -9760,7 +9760,14 @@ class _RiprProjectionReader:
         finding = self._value()
         if not isinstance(finding, dict):
             return None  # Preserve a malformed entry for the shape check.
-        return {key: finding.get(key) for key in ("id", "classification")}
+        # Keep the location, never the large expression or evidence maps.
+        probe = finding.get("probe")
+        return {
+            "id": finding.get("id"),
+            "classification": finding.get("classification"),
+            "probe": {key: probe.get(key) for key in ("file", "line")}
+            if isinstance(probe, dict) else None,
+        }
 
     def read(self) -> dict:
         result = {}
@@ -9993,7 +10000,7 @@ def require_ripr_exposure_gap_details(
     raw_summary = raw_stdout.get("summary")
     if not isinstance(raw_findings, list) or not isinstance(raw_summary, dict):
         fail("preserved RIPR stdout is missing findings or summary")
-    if raw_summary.get("findings") != len(raw_findings):
+    if type(raw_summary.get("findings")) is not int or raw_summary["findings"] != len(raw_findings):
         fail("preserved RIPR stdout summary.findings does not match findings length")
     raw_total = detail.get("total_raw_findings")
     total = detail.get("total_raw_gap_findings")
@@ -10013,6 +10020,9 @@ def require_ripr_exposure_gap_details(
     if len(entries) != total:
         fail("exposure-gaps.json entries length does not match total_raw_gap_findings")
     raw_gap_ids = []
+    raw_ids: set[str] = set()
+    pinned_gaps = []
+    gap_classes = {"weakly_exposed", "reachable_unrevealed", "no_static_path"}
     for index, finding in enumerate(raw_findings):
         if not isinstance(finding, dict):
             fail(f"preserved RIPR stdout finding {index + 1} is not an object")
@@ -10020,8 +10030,28 @@ def require_ripr_exposure_gap_details(
         classification = require_string(
             finding, f"raw finding {index + 1}", "classification", nonempty=True
         )
-        if classification in {"weakly_exposed", "reachable_unrevealed", "no_static_path"}:
+        if classification in gap_classes:
             raw_gap_ids.append(finding_id)
+        # The separate source-comparison format has its own reconciliation.
+        if source_comparison:
+            continue
+        label = f"raw finding {index + 1}"
+        if finding_id in raw_ids:
+            fail(f"{label} duplicates finding id {finding_id!r}")
+        raw_ids.add(finding_id)
+        if classification not in gap_classes and classification not in {
+            "exposed", "infection_unknown", "propagation_unknown", "static_unknown"
+        }:
+            fail(f"{label} has unsupported classification {classification!r}")
+        probe = finding.get("probe")
+        if not isinstance(probe, dict):
+            fail(f"{label} missing probe")
+        path = require_string(probe, f"{label}.probe", "file", nonempty=True)
+        line = probe.get("line")
+        if type(line) is not int or not 0 < line < (1 << 64):
+            fail(f"{label} has invalid probe.line")
+        if classification in gap_classes:
+            pinned_gaps.append((finding_id, classification, path, line))
     if len(raw_findings) != raw_total:
         fail("exposure-gaps.json total_raw_findings does not match preserved RIPR stdout")
     if len(raw_gap_ids) != total:
@@ -10059,12 +10089,16 @@ def require_ripr_exposure_gap_details(
         )
         if exposure_gap_class != entry.get("classification"):
             fail(f"{label} exposure_gap_class does not match classification")
-        if exposure_gap_class not in {
-            "weakly_exposed",
-            "reachable_unrevealed",
-            "no_static_path",
-        }:
+        if exposure_gap_class not in gap_classes:
             fail(f"{label} has non-gap classification {exposure_gap_class!r}")
+        if not source_comparison and (
+            (finding_id, exposure_gap_class, entry["path"], start_line) != pinned_gaps[index]
+            or end_line != start_line
+            or entry.get("file", entry["path"]) != entry["path"]
+            or type(entry.get("line", start_line)) is not int
+            or entry.get("line", start_line) != start_line
+        ):
+            fail(f"{label} disagrees with raw finding identity, classification or location")
         for forbidden in ["suppression_state", "threshold_contribution"]:
             if forbidden in entry:
                 fail(f"{label} must not infer policy field {forbidden}")
@@ -12478,6 +12512,7 @@ def self_test_ripr_projection_reader() -> None:
     finding = {
         "id": 'probe:λ, } ] " \\ 🦀',
         "classification": "weakly_exposed",
+        "probe": {"file": "src/λ.rs", "line": 8, "expression": "discard"},
         "evidence": [{"nested": [None, True, False, -1.25e-34, "X" * 200]}],
     }
     report = {
@@ -12496,7 +12531,12 @@ def self_test_ripr_projection_reader() -> None:
         expected = json.loads(text)
         if isinstance(expected.get("findings"), list):
             expected["findings"] = [
-                {"id": item.get("id"), "classification": item.get("classification")}
+                {
+                    "id": item.get("id"),
+                    "classification": item.get("classification"),
+                    "probe": {"file": item["probe"]["file"], "line": item["probe"]["line"]}
+                    if item.get("probe") else None,
+                }
                 if isinstance(item, dict) else None
                 for item in expected["findings"]
             ]
@@ -12613,6 +12653,70 @@ def self_test_ripr_exposure_gap_contract() -> None:
             "total_raw_gap_findings": gap_total,
             "entries": entries,
         }
+
+    # Preserve the totals while changing just one piece of the raw finding.
+    # A non-gap must satisfy the same input contract as a projected gap.
+    for index, change, message in [
+        (1, {"id": "exposed:1"}, "duplicates finding id"),
+        (1, {"classification": "pending"}, "unsupported classification"),
+        (1, {"probe": None}, "missing probe"),
+        (1, {"probe": {"file": "  ", "line": 1}}, "probe.file is empty"),
+        (1, {"probe": {"file": "src/x.rs", "line": True}}, "invalid probe.line"),
+        (1, {"probe": {"file": "src/x.rs", "line": 0}}, "invalid probe.line"),
+        (1, {"probe": {"file": "src/x.rs", "line": 1 << 64}}, "invalid probe.line"),
+        (0, {"classification": "weakly_exposed"}, "disagrees with raw finding"),
+        (0, {"probe": {"file": "src/y.rs", "line": 1}}, "disagrees with raw finding"),
+        (0, {"probe": {"file": "src/x.rs", "line": 2}}, "disagrees with raw finding"),
+    ]:
+        root = write_root(badge(0, 1, 3), raw_detail(3, 1))
+        path = root / "sensors/ripr/exposure-gaps.ripr.stdout"
+        raw = load_json(path)
+        raw["findings"][index].update(change)
+        write_self_test_json(path, raw)
+        expect_self_test_failure(
+            f"RIPR rejects raw finding drift {change!r}", message,
+            lambda root=root: require_ripr_exposure_gap_details(root),
+        )
+
+    for count in (True, 1.0):
+        root = write_root(badge(0, 0, 1), raw_detail(1, 0))
+        path = root / "sensors/ripr/exposure-gaps.ripr.stdout"
+        raw = load_json(path)
+        raw["summary"]["findings"] = count
+        write_self_test_json(path, raw)
+        expect_self_test_failure(
+            "RIPR requires an integer summary count", "summary.findings",
+            lambda root=root: require_ripr_exposure_gap_details(root),
+        )
+
+    for change in (
+        {"file": "src/other.rs"}, {"line": True}, {"line": 2},
+        {"range": {"start_line": 1, "end_line": 2}},
+    ):
+        detail = raw_detail(1, 1)
+        root = write_root(badge(0, 1, 1), detail)
+        detail["entries"][0].update(change)
+        write_self_test_json(root / "sensors/ripr/exposure-gaps.json", detail)
+        expect_self_test_failure(
+            f"RIPR rejects projected location drift {change!r}", "disagrees with raw finding",
+            lambda root=root: require_ripr_exposure_gap_details(root),
+        )
+
+    root = write_root(badge(0, 2, 5), raw_detail(5, 2))
+    path = root / "sensors/ripr/exposure-gaps.ripr.stdout"
+    raw = load_json(path)
+    for row, classification in zip(
+        raw["findings"][2:], ["infection_unknown", "propagation_unknown", "static_unknown"]
+    ):
+        row["classification"] = classification
+    write_self_test_json(path, raw)
+    require_ripr_exposure_gap_details(root)
+    raw["findings"].reverse()
+    write_self_test_json(path, raw)
+    expect_self_test_failure(
+        "RIPR preserves projected gap order", "disagrees with raw finding",
+        lambda: require_ripr_exposure_gap_details(root),
+    )
 
     mixed_badge = badge(2, 1, 4)
     mixed_detail = raw_detail(4, 3)

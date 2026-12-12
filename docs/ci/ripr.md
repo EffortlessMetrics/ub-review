@@ -91,6 +91,12 @@ run. Reject the artifact if the run `headSha` does not equal the reviewed
 commit; the verifier validates the receipt schema and complete raw-ID join but
 cannot infer which commit a manually selected download represented.
 
+For pinned RIPR 0.10.0 packets, the verifier checks every raw finding,
+including non-gaps, for a unique ID, a known classification, a nonempty
+probe path and a positive line number. The gap entries must preserve the
+raw gap order, IDs, classifications and locations. The badge remains the
+authority for suppressed and unsuppressed totals.
+
 ## Source compatibility comparison (not promotion)
 
 The packet verifier has a separate, explicit comparison mode for the native
