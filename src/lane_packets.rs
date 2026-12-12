@@ -701,6 +701,82 @@ pub(crate) fn parse_lcov_count(value: &str) -> u64 {
     value.trim().parse().unwrap_or_default()
 }
 
+/// Validate the entire packet directory before changing any entry. A previous
+/// preview may already have replaced resolved-plan.json, so use the packet's
+/// own ID, encoded basename and generated instructions to recognize it.
+fn previous_lane_packets(
+    entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
+) -> Result<Vec<PathBuf>> {
+    let mut previous = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !entry.file_name().as_encoded_bytes().ends_with(b".md") {
+            continue;
+        }
+        let conflict = || {
+            format!(
+                "unrecognized lane packet {}. Use a fresh --out directory",
+                path.display()
+            )
+        };
+        if !entry.file_type()?.is_file() {
+            bail!("{}", conflict());
+        }
+        let text = fs::read_to_string(&path).with_context(conflict)?;
+        let (id, _) = text
+            .strip_prefix("# Lane: `")
+            .and_then(|body| body.split_once("`\n\nModel: `"))
+            .with_context(conflict)?;
+        let name = format!("{}.md", sanitize_artifact_name(id));
+        if entry.file_name() != name.as_str() || !text.ends_with(&lane_packet_instructions(id)) {
+            bail!("{}", conflict());
+        }
+        previous.push(path);
+    }
+    Ok(previous)
+}
+
+#[cfg(test)]
+mod packet_inventory_tests {
+    use super::*;
+
+    #[test]
+    fn previous_lane_packets_preserves_entry_errors_and_checks_every_basename() -> Result<()> {
+        let entry = Err(io::Error::other("incomplete directory listing"));
+        assert_eq!(
+            previous_lane_packets([entry]).map_err(|err| err.to_string()),
+            Err("incomplete directory listing".to_owned())
+        );
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let path = dir.join("demo.md");
+        fs::write(dir.join("notes.txt"), b"unrelated")?;
+        assert!(previous_lane_packets(fs::read_dir(dir)?)?.is_empty());
+        let header = "# Lane: `demo`\n\nModel: `model`\n";
+        fs::write(
+            &path,
+            format!("{header}{}", lane_packet_instructions("demo")),
+        )?;
+        assert_eq!(
+            previous_lane_packets(fs::read_dir(dir)?)?.as_slice(),
+            std::slice::from_ref(&path)
+        );
+        fs::write(
+            &path,
+            format!("{header}{}", lane_packet_instructions("different")),
+        )?;
+        assert!(previous_lane_packets(fs::read_dir(dir)?).is_err());
+        Ok(())
+    }
+}
+
+fn lane_packet_instructions(id: &str) -> String {
+    format!(
+        "\n\n## Required output shape\n\nStart inline comments for this lane with `[{id}]`. When no actionable finding or material proof question remains, return empty public arrays. Use `proof_intents` for material proof questions. Record checked surfaces, rejected hypotheses, and uncertainty that does not warrant proof only in `internal_audit`. Do not infer safety from missing or failed sensor receipts.\n"
+    )
+}
+
 pub(crate) fn write_lane_packets(
     out: &Path,
     diff: &DiffContext,
@@ -718,9 +794,19 @@ pub(crate) fn write_lane_packets(
         .filter(|sensor| sensor.run && matches!(sensor.phase, SensorPhase::Late))
         .map(|sensor| sensor.id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
+    use io::Write as _;
     let lane_dir = out.join("lanes");
-    fs::create_dir_all(&lane_dir)
-        .with_context(|| format!("create lane packet directory {}", lane_dir.display()))?;
+    if let Err(error) = fs::create_dir(&lane_dir)
+        && (error.kind() != io::ErrorKind::AlreadyExists
+            || !fs::symlink_metadata(&lane_dir)?.is_dir())
+    {
+        return Err(error)
+            .with_context(|| format!("create lane packet directory {}", lane_dir.display()));
+    }
+    for packet in previous_lane_packets(fs::read_dir(&lane_dir)?)? {
+        fs::remove_file(&packet)
+            .with_context(|| format!("replace lane packet {}", packet.display()))?;
+    }
     for lane in lanes {
         let mut text = String::new();
         text.push_str(&format!("# Lane: `{}`\n\n", lane.id));
@@ -764,13 +850,10 @@ pub(crate) fn write_lane_packets(
         text.push_str(&render_pr_thread_context(pr_thread_context));
         text.push_str("\n## Review posture\n\n");
         text.push_str(review_posture_for_diff_class(diff.diff_class));
-        text.push_str("\n\n## Required output shape\n\n");
-        text.push_str(&format!(
-            "Start inline comments for this lane with `[{}]`. When no actionable finding or material proof question remains, return empty public arrays. Use `proof_intents` for material proof questions. Record checked surfaces, rejected hypotheses, and uncertainty that does not warrant proof only in `internal_audit`. Do not infer safety from missing or failed sensor receipts.\n",
-            lane.id
-        ));
+        text.push_str(&lane_packet_instructions(&lane.id));
         let packet_path = lane_dir.join(format!("{}.md", sanitize_artifact_name(&lane.id)));
-        fs::write(&packet_path, text)
+        File::create_new(&packet_path)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
             .with_context(|| format!("write lane packet {}", packet_path.display()))?;
         event_log.append("lane_packet_written", serde_json::json!({"lane": lane.id}))?;
     }

@@ -8028,6 +8028,123 @@ mod tests {
     }
 
     #[test]
+    fn lane_packets_reuse_tracks_the_current_selection_and_preserves_neighbors() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let out = temp.path();
+        let log = EventLog::open(&out.join("events.ndjson"))?;
+        let emit = |lanes: &[LanePlan]| {
+            super::write_lane_packets(
+                out,
+                &test_diff(),
+                &test_plan(vec![]),
+                lanes,
+                &test_pr_thread_context(),
+                &log,
+            )
+        };
+        let dir = out.join("lanes");
+        let roles = [
+            super::lanes::model_lane("tests", "Test", &[], "test focus"),
+            super::lanes::model_lane("a/b", "Custom", &[], "custom focus"),
+        ];
+        emit(&roles)?;
+        let first = dir.join("tests.md");
+        let second = dir.join("a~2Fb.md");
+        assert_eq!(super::lane_packet_count(out), 2);
+        assert!(second.is_file());
+        fs::write(dir.join("notes.txt"), b"keep")?;
+        let prior = out.join("prior");
+        fs::hard_link(&first, &prior)?;
+        let original = fs::read(&prior)?;
+        let mut selected = roles[0].clone();
+        selected.focus = "new focus".to_owned();
+        emit(&[selected])?;
+        assert!(!second.exists());
+        assert_eq!(super::lane_packet_count(out), 1);
+        assert!(fs::read_to_string(&first)?.contains("new focus"));
+        assert_eq!(fs::read(&prior)?, original);
+        emit(&[])?;
+        assert_eq!(super::lane_packet_count(out), 0);
+        assert!(!first.exists());
+        assert_eq!(fs::read(dir.join("notes.txt"))?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn lane_packets_reject_unowned_markdown_before_mutating_the_directory() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let out = temp.path();
+        let log = EventLog::open(&out.join("events.ndjson"))?;
+        let emit = |lanes: &[LanePlan]| {
+            super::write_lane_packets(
+                out,
+                &test_diff(),
+                &test_plan(vec![]),
+                lanes,
+                &test_pr_thread_context(),
+                &log,
+            )
+        };
+        let role = super::lanes::model_lane("first", "Test", &[], "read");
+        emit(&[role])?;
+        let dir = out.join("lanes");
+        let packet = dir.join("first.md");
+        let original = fs::read(&packet)?;
+        let notes = dir.join("notes.md");
+        for data in [
+            b"# Lane: `notes`\n\nModel: `my notes`\n".as_slice(),
+            original.as_slice(),
+        ] {
+            fs::write(&notes, data)?;
+            let error = emit(&[])
+                .err()
+                .context("unrelated or renamed Markdown must block reuse")?;
+            assert!(error.to_string().contains("notes.md"));
+            assert_eq!(fs::read(&notes)?, data);
+            assert_eq!(fs::read(&packet)?, original);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lane_packets_refuse_symlinks_to_a_directory_or_packet() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir()?;
+        let out = temp.path();
+        let log = EventLog::open(&out.join("events.ndjson"))?;
+        let emit = || {
+            let lane = super::lanes::model_lane("tests", "Test", &[], "read");
+            super::write_lane_packets(
+                out,
+                &test_diff(),
+                &test_plan(vec![]),
+                &[lane],
+                &test_pr_thread_context(),
+                &log,
+            )
+        };
+        let lane_dir = out.join("lanes");
+        let other = out.join("other");
+        fs::create_dir(&other)?;
+        symlink(&other, &lane_dir)?;
+        assert!(fs::metadata(&lane_dir)?.is_dir());
+        assert!(!fs::symlink_metadata(&lane_dir)?.is_dir());
+        let refusal = emit().err().context("symlinked lane directory accepted")?;
+        assert!(refusal.to_string().contains("create lane packet directory"));
+        assert!(!other.join("tests.md").exists());
+        fs::remove_file(&lane_dir)?;
+        fs::create_dir(&lane_dir)?;
+        let outside = other.join("real.md");
+        fs::write(&outside, b"private")?;
+        symlink(&outside, lane_dir.join("tests.md"))?;
+        assert!(emit().is_err());
+        assert_eq!(fs::read(&outside)?, b"private");
+        assert!(lane_dir.join("tests.md").is_symlink());
+        Ok(())
+    }
+
+    #[test]
     fn lane_packet_write_reports_unwritable_lane_directory() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let out = temp.path().join("out");
