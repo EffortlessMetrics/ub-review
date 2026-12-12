@@ -49357,6 +49357,102 @@ expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "weakly_exposed"
 
+# Complete NDJSON lines, source tree 87a208b9da7be4b3a8597c48dd07bab3a1f8f9d2.
+# Absolute and relative roots produce the same 43 IDs. Four field declarations
+# differ in classification. The other probes describe one removed return and
+# the test sink's required flush stub. Recheck when the writer or RIPR changes.
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_cross_lane_messages.rs:field_construction:957d125a"
+owner = "ub-review/core"
+scope = "src/cross_lane_messages.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "NDJSON, RIPR 0.10.0 attribution (ripr#1453). Removed the unused MessageLog.path field and dead accessor. No executable path remains for this declaration. Opening a different file fails message_log_appends_monotonic_sequence when it reads the requested path."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_main.rs:return_value:fa899939"
+owner = "ub-review/core"
+scope = "src/main.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "NDJSON, RIPR 0.10.0 attribution (ripr#1453). Deleted EventLog success return. The shared writer now returns the I/O result directly. Swallowing it fails proof_join_propagates_late_phase_and_event_log_failure and proof_brokers_do_not_dispatch_if_phase_start_cannot_be_recorded."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_ndjson.rs:field_construction:aa87490e"
+owner = "ub-review/core"
+scope = "src/ndjson.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "NDJSON, RIPR 0.10.0 attribution (ripr#1453). Test Sink limit field declaration. Removing the write cap fails complete_lines_handle_short_writes_and_zero_progress on the expected number of calls."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_ndjson.rs:field_construction:6e5ece0d"
+owner = "ub-review/core"
+scope = "src/ndjson.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "NDJSON, RIPR 0.10.0 attribution (ripr#1453). Test Sink calls field declaration. Removing the increment fails complete_lines_handle_short_writes_and_zero_progress on the first record."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_ndjson.rs:field_construction:084cd504"
+owner = "ub-review/core"
+scope = "src/ndjson.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "NDJSON, RIPR 0.10.0 attribution (ripr#1453). Test Sink data field declaration. Dropping the bytes fails complete_lines_handle_short_writes_and_zero_progress on the exact escaped UTF-8 content."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_ndjson.rs:call_deletion:c50fabba"
+owner = "ub-review/core"
+scope = "src/ndjson.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "NDJSON, RIPR 0.10.0 attribution (ripr#1453). Required Write::flush stub on the in-memory test sink. The caller appends without flushing and sync is a separate operation. Replacing write_all with one write fails complete_lines_handle_short_writes_and_zero_progress."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_ndjson.rs:return_value:7aa33d34"
+owner = "ub-review/core"
+scope = "src/ndjson.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "NDJSON, RIPR 0.10.0 attribution (ripr#1453). Successful no-op flush return on the test sink. There is no buffered output or production call to this method. Splitting framing into two writes fails complete_lines_handle_short_writes_and_zero_progress on the one-call assertion."
+
 [[suppressions]]
 kind = "exposure_gap"
 finding_id = "probe:src_proof_task_ledger.rs:field_construction:72f3f8dd"
