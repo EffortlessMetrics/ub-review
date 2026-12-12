@@ -6872,7 +6872,11 @@ fn model_off_required_red_green_covers_only_the_optional_impact_head() -> Result
 }
 
 #[cfg(unix)]
-fn run_four_slot_build_fixture(dir: &Path, required: bool) -> Result<std::path::PathBuf> {
+fn run_four_slot_build_fixture(
+    dir: &Path,
+    required: bool,
+    provider_url: Option<&str>,
+) -> Result<std::path::PathBuf> {
     let repo = dir.join("repo");
     write_file(
         &repo.join("Cargo.toml"),
@@ -6913,6 +6917,9 @@ fn run_four_slot_build_fixture(dir: &Path, required: bool) -> Result<std::path::
         ),
         ("doc", "cargo doc --workspace --no-deps --locked", 600),
     ] {
+        if provider_url.is_some() && id == "doc" {
+            continue;
+        }
         config_text.push_str(&format!("\n[[proof.required]]\nid = \"{id}\"\nlanguages = [\"rust\"]\ndiff_classes = [\"source-general\"]\ncommand = \"{command}\"\nreason = \"Configured fixture build\"\ncost = \"focused-build\"\ntimeout_sec = {timeout}\nrequired = {required}\n"));
     }
     write_file(&config, &config_text)?;
@@ -6936,6 +6943,11 @@ fi
     let log = dir.join("cargo.log");
     write_fake_tool_config(&fake_bin, "cargo", &[("log", path_str(&log)?)])?;
     let out = dir.join("packet");
+    let mut env = vec![("PATH", path.as_str())];
+    if let Some(url) = provider_url {
+        env.push(("UB_REVIEW_MINIMAX_API_KEY", "dummy-fixture"));
+        env.push(("UB_REVIEW_MINIMAX_API_URL", url));
+    }
     run_with_env(
         dir,
         env!("CARGO_BIN_EXE_ub-review"),
@@ -6955,11 +6967,27 @@ fi
             "intelligent-ci",
             "--no-github-summary",
             "--model-mode",
-            "off",
+            if provider_url.is_some() {
+                "auto"
+            } else {
+                "off"
+            },
+            "--provider-policy",
+            "minimax-only",
+            "--minimax-provider-kind",
+            "openai",
+            "--lanes",
+            "tests-red-green",
+            "--model-concurrency",
+            "1",
+            "--max-model-calls",
+            "1",
+            "--model-timeout-sec",
+            "10",
             "--tools",
             "cargo-allow",
         ],
-        &[("PATH", path.as_str())],
+        &env,
     )?;
     Ok(out)
 }
@@ -6969,6 +6997,7 @@ fi
 fn broker_portfolio_write_error_stops_the_next_phase() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     for stage in [
+        "seeded-required-broker",
         "initial-diff-broker",
         "seeded-request-broker",
         "model-request-broker",
@@ -6976,7 +7005,28 @@ fn broker_portfolio_write_error_stops_the_next_phase() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         write_file(&dir.join("fail-stage"), stage)?;
-        let result = run_four_slot_build_fixture(dir, false);
+        let result = if stage == "model-request-broker" {
+            // Supply the last build through a local model response so a real
+            // model phase must propagate its portfolio write error.
+            let content = serde_json::json!({
+                "summary": null, "observations": [], "candidate_findings": [],
+                "summary_only_findings": [], "failed_objections": [],
+                "proof_requests": [{
+                    "command": "cargo doc --workspace --no-deps --locked",
+                    "cost": "focused-build", "timeout_sec": 600, "required": false,
+                    "reason": "Check the documented API"
+                }]
+            });
+            let (url, provider) = spawn_fake_openai_provider_with_contents(vec![
+                fake_openai_lane_content(),
+                content.to_string(),
+            ])?;
+            let result = run_four_slot_build_fixture(dir, false, Some(&url));
+            assert_eq!(join_fake_provider(provider)?.len(), 2);
+            result
+        } else {
+            run_four_slot_build_fixture(dir, stage == "seeded-required-broker", None)
+        };
         let out = dir.join("packet");
         assert!(out.join("review/proof_portfolio.json").is_dir(), "{stage}");
         let events = event_records(&out.join("events.ndjson"))?;
@@ -7002,11 +7052,75 @@ fn broker_portfolio_write_error_stops_the_next_phase() -> Result<()> {
 }
 
 #[test]
+fn model_off_optional_comparisons_settle_before_the_four_slot_cap() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = root.join("repo");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname=\"probe\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\npath=\"src/probe.rs\"\n",
+    )?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version=4\n[[package]]\nname=\"probe\"\nversion=\"0.1.0\"\n",
+    )?;
+    let mut source = String::from("include!(\"lib.rs\");\n");
+    let mut policy = String::from(
+        "review_profile=\"bun-ub-v0\"\nprofile=\"gh-runner-full\"\n[repo]\nkind=\"rust\"\nledger=\"\"\nbase=\"HEAD~1\"\nhead=\"HEAD\"\n",
+    );
+    for name in ["one", "two", "three", "four", "five"] {
+        source.push_str(&format!(
+            "#[test] fn {name}() {{ assert_eq!(answer(), 42); }}\n"
+        ));
+        policy.push_str(&format!("\n[[proof.required]]\nid=\"{name}\"\nlanguages=[\"rust\"]\ndiff_classes=[\"all\"]\ncommand=\"cargo test --locked {name}\"\nreason=\"Optional comparison\"\ncost=\"focused-test\"\ntimeout_sec=600\nrequired=false\n"));
+    }
+    write_file(&repo.join("src/probe.rs"), &source)?;
+    init_minimal_repo(&repo)?;
+    let config = root.join("config.toml");
+    write_file(&config, &policy)?;
+    run_impact_fixture_with_config(root, &config)?;
+    let review = root.join("packet/review");
+    let receipts = read_json(&review.join("proof_receipts.json"))?;
+    let leases = read_json(&review.join("resource_leases.json"))?;
+    // Each comparison reserves 1200 of 1800 seconds. All four need separate rounds.
+    let receipts = receipts.as_array().context("missing receipts")?;
+    let leases = leases.as_array().context("missing leases")?;
+    assert_eq!(receipts.len(), 4);
+    assert_eq!(leases.len(), 4);
+    for (receipt, lease) in receipts.iter().zip(leases) {
+        assert_eq!(receipt["result"], "discriminating");
+        assert_eq!(lease["consumer"], receipt["id"]);
+        assert_eq!(lease["status"], "granted");
+        assert_eq!(lease["timeout_sec"], 1200);
+    }
+    let portfolio = read_json(&review.join("proof_portfolio.json"))?;
+    assert!(json_array_field(&portfolio, "selected_task_ids")?.is_empty());
+    let decisions = json_array_field(&portfolio, "decisions")?;
+    assert_eq!(decisions.len(), 5);
+    assert_eq!(
+        decisions
+            .iter()
+            .filter(|row| row["status"] == "deferred_by_safe_wind_down"
+                && row["receipt_ids"] == serde_json::json!([]))
+            .count(),
+        1
+    );
+    let scheduler = read_json(&review.join("scheduler.json"))?;
+    assert!(
+        !json_array_field(&scheduler, "phases")?
+            .iter()
+            .any(|row| row["stage"] == "model-request-broker")
+    );
+    Ok(())
+}
+
+#[test]
 #[cfg(unix)]
 fn model_off_late_optional_build_keeps_its_configured_source() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
-    let out = run_four_slot_build_fixture(temp.path(), false)?;
+    let out = run_four_slot_build_fixture(temp.path(), false, None)?;
     let receipts: Vec<serde_json::Value> =
         serde_json::from_slice(&fs::read(out.join("review/proof_receipts.json"))?)?;
     // Impact consumes part of the 1800s budget. Two 600s builds fit, then
@@ -7015,12 +7129,8 @@ fn model_off_late_optional_build_keeps_its_configured_source() -> Result<()> {
     assert_eq!(receipts[0]["kind"], "focused-head");
     let ledger = read_json(&out.join("review/task_ledger_snapshot.json"))?;
     let tasks = json_array_field(&ledger, "tasks")?;
-    let expected = [
-        "proof-phase:seeded-request",
-        "proof-phase:seeded-request",
-        "proof-phase:model-request",
-    ];
-    for (receipt, phase) in receipts[1..].iter().zip(expected) {
+    let phase = "proof-phase:seeded-request";
+    for receipt in &receipts[1..] {
         assert_eq!(receipt["kind"], "focused-build");
         assert_eq!(receipt["result"], "head_passed");
         let id = format!("proof-command-{}-head", json_str_field(receipt, "id")?);
@@ -7035,6 +7145,11 @@ fn model_off_late_optional_build_keeps_its_configured_source() -> Result<()> {
                 .any(|consumer| consumer["id"] == phase && consumer["requirement"] == "Optional")
         );
         assert_eq!(task["source"], "Configured", "{phase}");
+        assert!(
+            !consumers
+                .iter()
+                .any(|consumer| consumer["id"] == "proof-phase:model-request")
+        );
     }
     Ok(())
 }
@@ -7044,7 +7159,7 @@ fn model_off_late_optional_build_keeps_its_configured_source() -> Result<()> {
 fn model_off_required_builds_precede_optional_impact_with_four_slots() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
-    let out = run_four_slot_build_fixture(temp.path(), true)?;
+    let out = run_four_slot_build_fixture(temp.path(), true, None)?;
     let receipts: Vec<serde_json::Value> =
         serde_json::from_slice(&fs::read(out.join("review/proof_receipts.json"))?)?;
     assert!(receipts.len() >= 3);

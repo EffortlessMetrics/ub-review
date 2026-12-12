@@ -56,8 +56,8 @@ and symbolic head. Later passes merge only this run's evidence.
 |---|---|---|
 | `seeded-required-broker` | `run_request_proof_broker_v0` admits configured Required work, replanning while receipts make progress. | `proof-phase:seeded-required` |
 | `initial-diff-broker` | `run_initial_diff_proof_broker_v0` considers changed Bun tests and Cargo impact targets. | `proof-phase:initial-impact` |
-| `seeded-request-broker` | `run_request_proof_broker_v0` considers remaining configured requests. | `proof-phase:seeded-request` |
-| `model-request-broker` | `run_request_proof_broker_v0` considers outstanding requests after the model wave. | `proof-phase:model-request` |
+| `seeded-request-broker` | `run_request_proof_broker_v0` considers remaining configured requests. With the model off it repeats while new receipts release capacity. | `proof-phase:seeded-request` |
+| `model-request-broker` | `run_request_proof_broker_v0` considers outstanding requests after the model wave in auto mode. | `proof-phase:model-request` |
 | `follow-up-broker` | `run_follow_up_proof_broker_v0` considers requests from the orchestrator follow-up. | `proof-phase:follow-up` |
 
 Each later pass receives the prior pass's `proof_receipts` and `resource_leases`
@@ -246,9 +246,12 @@ All schema constants in `src/artifacts.rs:48-68`. Written by
 | Proof request group | `ub-review.proof_request_group.v1` | `review/proof_request_groups.json` | `id, command, cost, timeout_sec, required, status, requested_by[], request_ids[], duplicate_count` |
 | Receipt route | `ub-review.receipt_route.v1` | `review/receipt_routes.json` (+ `.ndjson`) | `id, receipt_id, phase ∈ {initial-diff-receipt, model-request-receipt, follow-up-receipt}, receipt_kind, result, status, consumers[], lease_ids[], source_artifacts[]` |
 
-Receipt-route phases pin which broker pass produced each receipt
-(`receipt_routes_capture_initial_model_and_follow_up_consumers`,
-`planner.rs:1397`).
+The v1 receipt route groups configured and model requests under
+`model-request-receipt`, including when the model is off. The scheduler
+stage and the TaskLedger phase consumer identify the execution pass.
+An optional policy command keeps its `Configured` source across rounds.
+An unrequested diff test retains its `Impact` source even if a later
+round admits it.
 
 ## Verification
 
