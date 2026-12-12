@@ -515,6 +515,24 @@ pub(crate) fn focused_build_candidates_from_requests(
         };
         merge_focused_build_task(&mut tasks, task);
     }
+    // A longer optional request for the same command must not price a
+    // repository-required build out of admission. Keep all consumers on the
+    // task and retain the existing maximum when no required policy owns it.
+    let policy_timeouts: BTreeMap<_, _> = proof_requests
+        .iter()
+        .filter(|request| request.status == "requested" && proof_request_is_gate_required(request))
+        .map(|request| (request.id.as_str(), request.timeout_sec))
+        .collect();
+    for task in &mut tasks {
+        if let Some(&timeout) = task
+            .request_ids
+            .iter()
+            .filter_map(|id| policy_timeouts.get(id.as_str()))
+            .max()
+        {
+            task.timeout_sec = timeout;
+        }
+    }
     tasks
 }
 
@@ -829,6 +847,48 @@ fn strip_matching_quotes(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_build_reserves_the_longest_repository_required_timeout() {
+        let command = "cargo check --workspace --all-targets --locked";
+        let request = |lane: &str, required, timeout, index| {
+            build_proof_request(
+                lane,
+                vec![lane.to_owned()],
+                command,
+                "shared build",
+                "",
+                Some("focused-build"),
+                Some(timeout),
+                required,
+                index,
+            )
+        };
+        let mut requests = vec![
+            request(REQUIRED_PROOF_POLICY_LANE, false, 3, 0),
+            request(REQUIRED_PROOF_POLICY_LANE, false, 11, 1),
+            request("model-lane", true, 12, 2),
+        ];
+        for (expected, extra) in [(12, None), (8, Some(8)), (10, Some(10))] {
+            if let Some(timeout) = extra {
+                requests.push(request(
+                    REQUIRED_PROOF_POLICY_LANE,
+                    true,
+                    timeout,
+                    requests.len(),
+                ));
+            }
+            let v2 = requests.iter().map(proof_request_to_v2).collect::<Vec<_>>();
+            for tasks in [
+                focused_build_candidates_from_requests(&requests),
+                focused_build_candidates_from_v2(&v2),
+            ] {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].timeout_sec, expected);
+                assert_eq!(tasks[0].request_ids.len(), requests.len());
+            }
+        }
+    }
 
     #[test]
     fn mixed_unselectable_tests_require_a_whole_file_candidate() {
