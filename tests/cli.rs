@@ -6137,6 +6137,10 @@ required = true
         let receipts = read_json(&dir.join("proof_receipts.json"))?;
         let rows = receipts.as_array().context("proof receipts")?;
         assert_eq!(rows.len(), if case == "builds" { 3 } else { 2 });
+        let gate = read_json(&dir.join("gate_outcome.json"))?;
+        let leases = read_json(&dir.join("resource_leases.json"))?;
+        let grants = leases.as_array().context("proof leases")?;
+        assert_eq!(grants.len(), rows.len());
         let decisions = json_array_field(&portfolio, "decisions")?;
         assert_eq!(decisions.len(), rows.len() + usize::from(case == "spare"));
         assert!(json_array_field(&portfolio, "selected_task_ids")?.is_empty());
@@ -6149,16 +6153,43 @@ required = true
             assert_eq!(decision["status"], "answered_by_existing_receipt");
             assert_eq!(decision["receipt_ids"], serde_json::json!([receipt["id"]]));
             assert!(receipt["revision"]["digest"].is_string());
+            assert_eq!(receipt["revision"], gate["revision"]);
+            let grant = grants
+                .iter()
+                .find(|lease| lease["consumer"] == receipt["id"])
+                .context("missing proof grant")?;
+            assert_eq!(grant["status"], "granted");
+            assert_eq!(grant["revision"], gate["revision"]);
+        }
+        if case != "builds" {
+            // Required builds now run before impact. Only the multi-test
+            // cases rely on a follow-up to run the second comparison.
+            let ledger = read_json(&dir.join("task_ledger_snapshot.json"))?;
+            let id = format!("proof-command-{}-head", json_str_field(&rows[1], "id")?);
+            let task = json_array_field(&ledger, "tasks")?
+                .iter()
+                .find(|row| row["id"] == id)
+                .context("missing late command")?;
+            assert!(
+                json_array_field(task, "consumers")?
+                    .iter()
+                    .any(|consumer| consumer["id"] == "proof-phase:follow-up")
+            );
+        }
+        if case == "spare" {
+            let untouched = decisions
+                .iter()
+                .find(|row| rows.iter().all(|receipt| row["task_id"] != receipt["id"]))
+                .context("missing untouched comparison")?;
+            assert_eq!(untouched["status"], "declined_for_higher_value_proof");
+            assert!(json_array_field(untouched, "receipt_ids")?.is_empty());
         }
         assert_eq!(portfolio["budget_seconds"], portfolio["remaining_seconds"]);
         let review = read_json(&dir.join("review.json"))?;
         let compiler = read_json(&dir.join("final_compiler_input.json"))?;
         assert_eq!(compiler["proof_receipts"], receipts);
         assert_eq!(review["proof_receipts"], receipts);
-        assert_eq!(
-            review["resource_leases"],
-            read_json(&dir.join("resource_leases.json"))?
-        );
+        assert_eq!(review["resource_leases"], leases);
     }
     Ok(())
 }
@@ -6618,6 +6649,651 @@ test("no-finalizer toBuffer keeps caller memory alive", () => {
 }
 
 #[test]
+#[cfg(unix)]
+fn configured_builds_keep_their_capacity_before_cargo_impact() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = root.join("repo");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"proof-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(&repo.join("Cargo.lock"), "version = 4\n")?;
+    let mut targets = Vec::new();
+    for name in ["one", "two", "three"] {
+        let path = repo.join(format!("tests/{name}.rs"));
+        write_file(&path, "#[test] fn smoke() {}\n")?;
+        targets.push(serde_json::json!({"name": name, "kind": ["test"], "src_path": path}));
+    }
+    init_minimal_repo(&repo)?;
+    let config = root.join("config.toml");
+    let commands = [
+        ("policy", "cargo xtask policy-check", 300),
+        (
+            "check",
+            "cargo check --workspace --all-targets --locked",
+            600,
+        ),
+        ("doc", "cargo doc --workspace --no-deps --locked", 600),
+    ];
+    let fake_bin = root.join("fake-bin");
+    write_fake_cargo(&fake_bin)?;
+    let metadata = serde_json::json!({"workspace_root": repo, "workspace_members": ["proof-fixture"], "packages": [{"name":"proof-fixture", "manifest_path":repo.join("Cargo.toml"), "targets":targets, "dependencies":[]}], "resolve":{"nodes":[]}});
+    write_file(&fake_bin.join("metadata.json"), &metadata.to_string())?;
+    let fake_cargo = fake_bin.join("cargo");
+    let original = fs::read_to_string(&fake_cargo)?;
+    write_executable_fixture(&fake_cargo, &original.replacen("#!/bin/sh\n", "#!/bin/sh\nif [ \"$1\" = metadata ]; then cat \"$(dirname \"$0\")/metadata.json\"; exit 0; fi\n", 1))?;
+    let path = prepend_to_path(&fake_bin)?;
+    // Reuse the output so prior HEAD receipts cannot satisfy new declines.
+    let out = root.join("packet");
+    // Settling three quick Required builds leaves one of the four slots
+    // for impact. With one build, only two 600s impacts fit after charging it.
+    for (required, executed) in [(0, 3), (3, 1), (1, 2)] {
+        let mut policy = String::from(
+            "review_profile = \"bun-ub-v0\"\nprofile = \"gh-runner-full\"\n[repo]\nkind = \"rust\"\nledger = \"\"\nbase = \"HEAD~1\"\nhead = \"HEAD\"\n",
+        );
+        for (id, command, timeout) in &commands[..required] {
+            policy.push_str(&format!("\n[[proof.required]]\nid = \"{id}\"\nlanguages = [\"rust\"]\ndiff_classes = [\"all\"]\ncommand = \"{command}\"\nreason = \"Configured build\"\ncost = \"focused-build\"\ntimeout_sec = {timeout}\nrequired = true\n"));
+        }
+        write_file(&config, &policy)?;
+        run_with_env(
+            root,
+            env!("CARGO_BIN_EXE_ub-review"),
+            &[
+                "run",
+                "--config",
+                path_str(&config)?,
+                "--root",
+                path_str(&repo)?,
+                "--base",
+                "HEAD~1",
+                "--head",
+                "HEAD",
+                "--out",
+                path_str(&out)?,
+                "--mode",
+                "intelligent-ci",
+                "--no-github-summary",
+                "--model-mode",
+                "off",
+                "--tools",
+                "cargo-allow",
+            ],
+            &[("PATH", path.as_str())],
+        )?;
+        let review = out.join("review");
+        let gate = read_json(&review.join("gate_outcome.json"))?;
+        assert_eq!(gate["required_proof"]["matched"], required);
+        assert_eq!(gate["required_proof"]["passed"], required);
+        let receipts: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(review.join("proof_receipts.json"))?)?;
+        assert_eq!(receipts.len(), required + executed);
+        for &(_, command, _) in &commands[..required] {
+            assert!(
+                receipts[..required]
+                    .iter()
+                    .any(|row| row["kind"] == "focused-build"
+                        && row["commands"][0]["command"] == command
+                        && row["result"] == "head_passed")
+            );
+        }
+        let portfolio = read_json(&review.join("proof_portfolio.json"))?;
+        let decisions = json_array_field(&portfolio, "decisions")?;
+        assert_eq!(decisions.len(), 3 + required);
+        assert_eq!(
+            decisions
+                .iter()
+                .filter(|row| row["kind"] == "focused-head"
+                    && row["status"] == "declined_for_higher_value_proof"
+                    && row["required"] == false
+                    && row["receipt_ids"] == serde_json::json!([]))
+                .count(),
+            3 - executed
+        );
+        assert!(json_array_field(&portfolio, "selected_task_ids")?.is_empty());
+        assert_eq!(
+            receipts
+                .iter()
+                .filter(|receipt| receipt["kind"] == "focused-head")
+                .count(),
+            executed
+        );
+        assert!(decisions.iter().all(|row| row["status"] != "selected"));
+    }
+    Ok(())
+}
+
+// Use real Cargo and a marker in the test process so receipt deduplication
+// alone cannot hide a duplicate execution.
+fn run_required_impact_fixture(
+    dir: &Path,
+    profile: &str,
+    required_command: &str,
+    cost: &str,
+) -> Result<()> {
+    let repo = dir.join("repo");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\n",
+    )?;
+    write_file(
+        &repo.join("tests/smoke.rs"),
+        &format!(
+            r#"#[test]
+fn smoke() -> std::io::Result<()> {{
+    use std::io::Write;
+    let answer = impact_fixture::answer();
+    let mut log = std::fs::OpenOptions::new().append(true).create(true).open({:?})?;
+    writeln!(log, "{{answer}}")?;
+    assert_eq!(answer, 42);
+    Ok(())
+}}"#,
+            dir.join("test-processes")
+        ),
+    )?;
+    init_minimal_repo(&repo)?;
+    let config = dir.join("config.toml");
+    write_file(
+        &config,
+        &format!(
+            r#"
+review_profile = "bun-ub-v0"
+profile = "{profile}"
+[repo]
+kind = "rust"
+ledger = ""
+base = "HEAD~1"
+head = "HEAD"
+[[proof.required]]
+id = "required"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "{required_command}"
+reason = "Required fixture command"
+cost = "{cost}"
+timeout_sec = 60
+required = true
+"#
+        ),
+    )?;
+    run_impact_fixture_with_config(dir, &config)
+}
+
+fn run_impact_fixture_with_config(dir: &Path, config: &Path) -> Result<()> {
+    let repo = dir.join("repo");
+    run(
+        dir,
+        env!("CARGO_BIN_EXE_ub-review"),
+        &[
+            "run",
+            "--config",
+            path_str(config)?,
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&dir.join("packet"))?,
+            "--mode",
+            "intelligent-ci",
+            "--no-github-summary",
+            "--model-mode",
+            "off",
+            "--tools",
+            "cargo-allow",
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn reused_symbolic_head_starts_a_new_proof_portfolio() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    run_required_impact_fixture(
+        root,
+        "gh-runner-full",
+        "cargo check --workspace --locked",
+        "focused-build",
+    )?;
+    let repo = root.join("repo");
+    let config = root.join("config.toml");
+    let review = root.join("packet/review");
+    let original = fs::read_to_string(&config)?;
+    let gate = read_json(&review.join("gate_outcome.json"))?;
+    assert_eq!(gate["planner_required_proofs"]["total"], 1);
+    let old = read_json(&review.join("proof_portfolio.json"))?;
+    let old_task = json_array_field(&old, "decisions")?
+        .iter()
+        .find(|row| row["required"] == true)
+        .context("missing original Required decision")?;
+    let id = json_str_field(old_task, "task_id")?;
+    assert_eq!(old_task["receipt_ids"][0], id);
+
+    write_file(
+        &repo.join("src/lib.rs"),
+        "pub fn answer() -> usize { 42 }\n",
+    )?;
+    run(&repo, "git", &["commit", "-am", "next head"])?;
+    let (base_config, _) = original
+        .split_once("[[proof.required]]")
+        .context("missing proof policy")?;
+    write_file(&config, base_config)?;
+    run_impact_fixture_with_config(root, &config)?;
+    let next = read_json(&review.join("gate_outcome.json"))?;
+    assert_ne!(next["revision"]["digest"], gate["revision"]["digest"]);
+    assert_eq!(next["planner_required_proofs"]["total"], 0);
+    assert!(!fs::read_to_string(review.join("proof_portfolio.json"))?.contains(id));
+    assert!(!fs::read_to_string(review.join("proof_receipts.json"))?.contains(id));
+
+    // The same command under optional policy is configured work, even though
+    // the previous run of that command was Required.
+    write_file(
+        &config,
+        &original.replace("required = true", "required = false"),
+    )?;
+    run_impact_fixture_with_config(root, &config)?;
+    let ledger = read_json(&review.join("task_ledger_snapshot.json"))?;
+    let command = json_array_field(&ledger, "tasks")?
+        .iter()
+        .find(|row| row["id"] == format!("proof-command-{id}-head"))
+        .context("optional configured command missing")?;
+    assert_eq!(command["source"], "Configured");
+    assert!(
+        json_array_field(command, "consumers")?
+            .iter()
+            .any(|consumer| consumer["id"] == "proof-phase:seeded-request"
+                && consumer["requirement"] == "Optional")
+    );
+    Ok(())
+}
+
+#[test]
+fn model_off_disabled_required_build_leaves_slot_for_impact() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    run_required_impact_fixture(
+        temp.path(),
+        "gh-runner-standard",
+        "cargo check --workspace --locked",
+        "focused-build",
+    )?;
+    let review = temp.path().join("packet/review");
+    let leases: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(review.join("resource_leases.json"))?)?;
+    assert!(
+        leases
+            .iter()
+            .any(|l| l["kind"] == "focused-build" && l["status"] == "absent")
+    );
+    let gate = read_json(&review.join("gate_outcome.json"))?;
+    assert_eq!(gate["required_proof"]["passed"], 0);
+    assert_eq!(gate["required_proof"]["skipped"], 1);
+    assert_eq!(
+        leases
+            .iter()
+            .filter(|l| l["kind"] == "focused-test" && l["status"] == "granted")
+            .count(),
+        1
+    );
+    assert_eq!(
+        fs::read_to_string(temp.path().join("test-processes"))?,
+        "42\n"
+    );
+    Ok(())
+}
+
+#[test]
+fn model_off_required_red_green_covers_only_the_optional_impact_head() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    run_required_impact_fixture(
+        temp.path(),
+        "gh-runner-full",
+        "cargo test --locked --package impact-fixture --test smoke",
+        "focused-test",
+    )?;
+    let review = temp.path().join("packet/review");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("test-processes"))?,
+        "42\n41\n"
+    );
+    let leases: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(review.join("resource_leases.json"))?)?;
+    let receipts: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(review.join("proof_receipts.json"))?)?;
+    assert_eq!(receipts.len(), 1);
+    let receipt = &receipts[0];
+    assert_eq!(receipt["kind"], "focused-red-green");
+    assert_eq!(receipt["result"], "discriminating");
+    assert_eq!(receipt["commands"][0]["side"], "head");
+    assert_eq!(receipt["commands"][0]["exit_code"], 0);
+    assert_eq!(receipt["commands"][1]["side"], "base-plus-tests");
+    assert_eq!(receipt["commands"][1]["status"], "failed");
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0]["consumer"], receipt["id"]);
+    assert_eq!(leases[0]["status"], "granted");
+    let portfolio = read_json(&review.join("proof_portfolio.json"))?;
+    let impact = json_array_field(&portfolio, "decisions")?
+        .iter()
+        .find(|row| row["kind"] == "focused-head" && row["required"] == false)
+        .context("missing distinct optional head decision")?;
+    assert_ne!(impact["task_id"], receipt["id"]);
+    assert_eq!(impact["status"], "satisfied_by_existing_evidence");
+    assert_eq!(impact["receipt_ids"], serde_json::json!([receipt["id"]]));
+    assert_eq!(
+        impact["reason"],
+        format!(
+            "the HEAD command already passed in Required red/green receipt {}",
+            json_str_field(receipt, "id")?
+        )
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+fn run_four_slot_build_fixture(dir: &Path, required: bool) -> Result<std::path::PathBuf> {
+    let repo = dir.join("repo");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"proof-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(&repo.join("src/lib.rs"), "pub fn value() -> u32 { 1 }\n")?;
+    write_file(&repo.join("tests/smoke.rs"), "#[test] fn smoke() {}\n")?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"proof-fixture\"\nversion = \"0.1.0\"\n",
+    )?;
+    run(&repo, "git", &["init"])?;
+    run(
+        &repo,
+        "git",
+        &["config", "user.email", "fixture@example.invalid"],
+    )?;
+    run(&repo, "git", &["config", "user.name", "Fixture"])?;
+    run(&repo, "git", &["add", "."])?;
+    run(&repo, "git", &["commit", "-m", "base"])?;
+    write_file(&repo.join("src/lib.rs"), "pub fn value() -> u32 { 2 }\n")?;
+    run(&repo, "git", &["add", "."])?;
+    run(&repo, "git", &["commit", "-m", "change"])?;
+    let config = dir.join("config.toml");
+    let mut config_text = String::from(
+        "review_profile = \"bun-ub-v0\"\nprofile = \"gh-runner-full\"\n[repo]\nkind = \"rust\"\nledger = \"\"\nbase = \"HEAD~1\"\nhead = \"HEAD\"\n",
+    );
+    for (id, command, timeout) in [
+        (
+            "policy",
+            "cargo xtask policy-check",
+            if required { 300 } else { 600 },
+        ),
+        (
+            "check",
+            "cargo check --workspace --all-targets --locked",
+            600,
+        ),
+        ("doc", "cargo doc --workspace --no-deps --locked", 600),
+    ] {
+        config_text.push_str(&format!("\n[[proof.required]]\nid = \"{id}\"\nlanguages = [\"rust\"]\ndiff_classes = [\"source-general\"]\ncommand = \"{command}\"\nreason = \"Configured fixture build\"\ncost = \"focused-build\"\ntimeout_sec = {timeout}\nrequired = {required}\n"));
+    }
+    write_file(&config, &config_text)?;
+    let fake_bin = dir.join("fake-bin");
+    write_fake_cargo(&fake_bin)?;
+    let metadata = serde_json::json!({"workspace_root": repo, "workspace_members": ["proof-fixture"], "packages": [{"name":"proof-fixture", "manifest_path":repo.join("Cargo.toml"), "targets":[{"name":"smoke", "kind":["test"], "src_path":repo.join("tests/smoke.rs")}], "dependencies":[]}], "resolve":{"nodes":[]}});
+    write_file(&fake_bin.join("metadata.json"), &metadata.to_string())?;
+    let fake_cargo = fake_bin.join("cargo");
+    let original = fs::read_to_string(&fake_cargo)?;
+    let shim = r#"#!/bin/sh
+root="$(dirname "$0")/.."
+if [ "$1" = metadata ]; then cat "$(dirname "$0")/metadata.json"; exit 0; fi
+if [ -f "$root/fail-stage" ] && grep -Fq "$(cat "$root/fail-stage")" "$root/packet/events.ndjson"; then
+    portfolio="$root/packet/review/proof_portfolio.json"
+    if [ -f "$portfolio" ]; then mv "$portfolio" "$portfolio.before-failure"; fi
+    mkdir -p "$portfolio"
+fi
+"#;
+    write_executable_fixture(&fake_cargo, &original.replacen("#!/bin/sh\n", shim, 1))?;
+    let path = prepend_to_path(&fake_bin)?;
+    let log = dir.join("cargo.log");
+    write_fake_tool_config(&fake_bin, "cargo", &[("log", path_str(&log)?)])?;
+    let out = dir.join("packet");
+    run_with_env(
+        dir,
+        env!("CARGO_BIN_EXE_ub-review"),
+        &[
+            "run",
+            "--config",
+            path_str(&config)?,
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&out)?,
+            "--mode",
+            "intelligent-ci",
+            "--no-github-summary",
+            "--model-mode",
+            "off",
+            "--tools",
+            "cargo-allow",
+        ],
+        &[("PATH", path.as_str())],
+    )?;
+    Ok(out)
+}
+
+#[test]
+#[cfg(unix)]
+fn broker_portfolio_write_error_stops_the_next_phase() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    for stage in [
+        "initial-diff-broker",
+        "seeded-request-broker",
+        "model-request-broker",
+    ] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        write_file(&dir.join("fail-stage"), stage)?;
+        let result = run_four_slot_build_fixture(dir, false);
+        let out = dir.join("packet");
+        assert!(out.join("review/proof_portfolio.json").is_dir(), "{stage}");
+        let events = event_records(&out.join("events.ndjson"))?;
+        let failed = events
+            .iter()
+            .position(|row| {
+                row["kind"] == "proof_loop_finished"
+                    && row["payload"]["stage"] == stage
+                    && row["payload"]["status"] == "failed"
+            })
+            .with_context(|| format!("missing failed {stage}"))?;
+        assert!(
+            !events[failed + 1..].iter().any(|row| {
+                row["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.ends_with("_loop_started"))
+            }),
+            "another loop started after failed {stage}"
+        );
+        assert!(result.is_err(), "the CLI lost the {stage} failure");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn model_off_late_optional_build_keeps_its_configured_source() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let out = run_four_slot_build_fixture(temp.path(), false)?;
+    let receipts: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(out.join("review/proof_receipts.json"))?)?;
+    // Impact consumes part of the 1800s budget. Two 600s builds fit, then
+    // their actual runtimes release enough time for the third on the next pass.
+    assert_eq!(receipts.len(), 4);
+    assert_eq!(receipts[0]["kind"], "focused-head");
+    let ledger = read_json(&out.join("review/task_ledger_snapshot.json"))?;
+    let tasks = json_array_field(&ledger, "tasks")?;
+    let expected = [
+        "proof-phase:seeded-request",
+        "proof-phase:seeded-request",
+        "proof-phase:model-request",
+    ];
+    for (receipt, phase) in receipts[1..].iter().zip(expected) {
+        assert_eq!(receipt["kind"], "focused-build");
+        assert_eq!(receipt["result"], "head_passed");
+        let id = format!("proof-command-{}-head", json_str_field(receipt, "id")?);
+        let task = tasks
+            .iter()
+            .find(|row| row["id"] == id)
+            .context("missing configured build in command ledger")?;
+        let consumers = json_array_field(task, "consumers")?;
+        assert!(
+            consumers
+                .iter()
+                .any(|consumer| consumer["id"] == phase && consumer["requirement"] == "Optional")
+        );
+        assert_eq!(task["source"], "Configured", "{phase}");
+    }
+    Ok(())
+}
+
+#[test]
+#[cfg(unix)]
+fn model_off_required_builds_precede_optional_impact_with_four_slots() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let out = run_four_slot_build_fixture(temp.path(), true)?;
+    let receipts: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(out.join("review/proof_receipts.json"))?)?;
+    assert!(receipts.len() >= 3);
+    assert!(receipts[..3].iter().all(|receipt| receipt["kind"] == "focused-build" && receipt["result"] == "head_passed"));
+    assert!(
+        receipts
+            .iter()
+            .skip(3)
+            .any(|receipt| receipt["kind"] == "focused-head")
+    );
+    let ledger = read_json(&out.join("review/task_ledger_snapshot.json"))?;
+    for receipt in &receipts {
+        let id = format!("proof-command-{}-head", json_str_field(receipt, "id")?);
+        let task = json_array_field(&ledger, "tasks")?
+            .iter()
+            .find(|row| row["id"] == id)
+            .context("missing command ledger task")?;
+        let (source, phase) = if receipt["kind"] == "focused-build" {
+            ("Required", "proof-phase:seeded-required")
+        } else {
+            ("Impact", "proof-phase:initial-impact")
+        };
+        assert_eq!(task["source"], source);
+        let phases = json_array_field(task, "consumers")?
+            .iter()
+            .filter_map(|consumer| consumer["id"].as_str())
+            .filter(|id| id.starts_with("proof-phase:"))
+            .collect::<Vec<_>>();
+        assert_eq!(phases, [phase]);
+    }
+    let requests: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(out.join("review/proof_requests.json"))?)?;
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["required"] == true)
+            .count(),
+        3
+    );
+    for request in requests
+        .iter()
+        .filter(|request| request["required"] == true)
+    {
+        let id = json_str_field(request, "id")?;
+        assert!(receipts[..3].iter().any(|receipt| {
+            receipt["request_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|value| value.as_str() == Some(id)))
+        }));
+    }
+    let gate: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("review/gate_outcome.json"))?)?;
+    assert!(
+        receipts[..3]
+            .iter()
+            .all(
+                |receipt| receipt["revision"]["digest"] == gate["revision"]["digest"]
+                    && receipt["revision"]["digest"].is_string()
+            )
+    );
+    assert_eq!(gate["planner_required_proofs"]["total"], 3);
+    // Current main deliberately excludes head-only receipts from planner
+    // accounting; this scheduling port does not change that policy.
+    assert_eq!(gate["planner_required_proofs"]["proven"], 0);
+    let portfolio: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("review/proof_portfolio.json"))?)?;
+    assert!(json_array_field(&portfolio, "selected_task_ids")?.is_empty());
+    assert!(
+        json_array_field(&portfolio, "decisions")?
+            .iter()
+            .all(|decision| decision["status"] != "selected")
+    );
+    let scheduler: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("review/scheduler.json"))?)?;
+    let phases = json_array_field(&scheduler, "phases")?;
+    let required = phases
+        .iter()
+        .find(|phase| phase["stage"] == "seeded-required-broker")
+        .ok_or_else(|| anyhow::anyhow!("required phase missing"))?;
+    let impact = phases
+        .iter()
+        .find(|phase| phase["stage"] == "initial-diff-broker")
+        .ok_or_else(|| anyhow::anyhow!("impact phase missing"))?;
+    assert!(required_finishes_before_impact(required, impact)?);
+    Ok(())
+}
+
+fn required_finishes_before_impact(
+    required: &serde_json::Value,
+    impact: &serde_json::Value,
+) -> Result<bool> {
+    let finished = required["finished_at_offset_ms"]
+        .as_u64()
+        .context("Required phase missing numeric finish")?;
+    let started = impact["started_at_offset_ms"]
+        .as_u64()
+        .context("impact phase missing numeric start")?;
+    Ok(finished <= started)
+}
+
+#[test]
+fn required_phase_order_requires_two_present_numeric_offsets() -> Result<()> {
+    use serde_json::json;
+    let finish = json!({"finished_at_offset_ms": 10});
+    let start = json!({"started_at_offset_ms": 10});
+    assert!(required_finishes_before_impact(&finish, &start)?);
+    assert!(!required_finishes_before_impact(
+        &finish,
+        &json!({"started_at_offset_ms": 9})
+    )?);
+    for bad in [
+        json!({}),
+        json!({"finished_at_offset_ms": "10", "started_at_offset_ms": "10"}),
+    ] {
+        assert!(required_finishes_before_impact(&bad, &start).is_err());
+        assert!(required_finishes_before_impact(&finish, &bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn model_auto_run_overlaps_seeded_required_proof_with_model_lanes() -> Result<()> {
     let _cli_subprocess_guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
@@ -6773,7 +7449,7 @@ required = true
         .ok_or_else(|| anyhow::anyhow!("scheduler phases missing"))?;
     let seeded_phase = phases
         .iter()
-        .find(|phase| phase["loop_id"] == "proof" && phase["stage"] == "seeded-request-broker")
+        .find(|phase| phase["loop_id"] == "proof" && phase["stage"] == "seeded-required-broker")
         .ok_or_else(|| anyhow::anyhow!("seeded proof phase missing"))?;
     let model_phase = phases
         .iter()

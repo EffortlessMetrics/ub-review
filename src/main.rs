@@ -5234,26 +5234,16 @@ fn lane_turn_artifact_ref(lane: &str, turn: u32) -> String {
     )
 }
 
-/// Acquire the checkout's shared Cargo target for proof execution by waiting
-/// for its late-sensor owner, then open the proof scheduler interval. Keeping
-/// this ordering in one helper makes model-on and model-off runs share the
-/// same no-overlap contract (#1257).
-fn start_initial_proof_after_late_sensors(
+/// Both model modes wait for the late sensors to release the shared Cargo
+/// target before starting the first proof command (#1257).
+fn join_late_sensors_before_proof(
     late_phase: Option<LateSensorPhase>,
     event_log: &EventLog,
     run_started: &Instant,
-) -> Result<(ActiveRunLoop, Option<RunLoopPhase>)> {
-    let late_sensor_phase = late_phase
+) -> Result<Option<RunLoopPhase>> {
+    late_phase
         .map(|phase| phase.join_phase(event_log, run_started))
-        .transpose()?;
-    let proof_loop = start_run_loop(
-        event_log,
-        run_started,
-        "proof",
-        "proof",
-        "initial-diff-broker",
-    )?;
-    Ok((proof_loop, late_sensor_phase))
+        .transpose()
 }
 
 #[expect(
@@ -5280,6 +5270,13 @@ fn write_review_artifacts(
 ) -> Result<GateOutcome> {
     let review_dir = out.join("review");
     fs::create_dir_all(&review_dir)?;
+    // Broker passes merge decisions within this run. A symbolic head such
+    // as HEAD cannot distinguish a previous invocation in the same output.
+    if let Err(error) = fs::remove_file(review_dir.join("proof_portfolio.json"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error).context("clear previous proof portfolio");
+    }
     // Order 8 (#678): cross-lane message queue — the lossless working-memory
     // surface the reporter (Order 9) reads from. Sibling to the event log.
     let message_log = MessageLog::open(&review_dir.join("messages.ndjson"))?;
@@ -5382,12 +5379,8 @@ fn write_review_artifacts(
         let proof_late_phase = late_phase.take();
         thread::scope(|scope| -> Result<()> {
             let proof_handle = scope.spawn(move || {
-                let (initial_proof_loop, late_sensor_phase) =
-                    start_initial_proof_after_late_sensors(
-                        proof_late_phase,
-                        event_log,
-                        run_started,
-                    )?;
+                let late_sensor_phase =
+                    join_late_sensors_before_proof(proof_late_phase, event_log, run_started)?;
                 let (result, proof_phases) = run_seeded_proof_stream_v0(
                     root,
                     out,
@@ -5395,7 +5388,6 @@ fn write_review_artifacts(
                     profile,
                     args,
                     &seeded_proof_requests,
-                    initial_proof_loop,
                     event_log,
                     run_started,
                     box_state,
@@ -5594,29 +5586,28 @@ fn write_review_artifacts(
             model_loop,
             "skipped_model_mode_off",
         )?;
-        let (initial_proof_loop, late_sensor_phase) =
-            start_initial_proof_after_late_sensors(late_phase.take(), event_log, run_started)?;
+        let late_sensor_phase =
+            join_late_sensors_before_proof(late_phase.take(), event_log, run_started)?;
         if let Some(phase) = late_sensor_phase {
             run_loop_tracker.record(phase);
         }
-        proof_result = run_initial_diff_proof_broker_v0(
+        let (seeded_result, proof_phases) = run_seeded_proof_stream_v0(
             root,
             out,
             diff,
             profile,
             args,
-            box_state,
+            &seeded_proof_requests,
+            event_log,
             run_started,
+            box_state,
             impact_plan_ref,
             proof_task_ledger,
         )?;
-        finish_run_loop(
-            event_log,
-            run_started,
-            run_loop_tracker,
-            initial_proof_loop,
-            "completed",
-        )?;
+        proof_result = seeded_result;
+        for phase in proof_phases {
+            run_loop_tracker.record(phase);
+        }
     }
     // #325 stream-as-it-lands join point: the late evidence phase lands here,
     // before anything downstream reads sensor state — the model-request proof
@@ -5685,39 +5676,31 @@ fn write_review_artifacts(
         &proof_result.proof_receipts,
         &diff.head,
     ) {
-        let request_proof_loop = start_run_loop(
-            event_log,
-            run_started,
-            "proof",
-            "proof",
-            "model-request-broker",
-        )?;
-        let request_proof_result = run_request_proof_broker_v0(
-            root,
-            out,
-            diff,
-            profile,
-            &proof_requests,
-            &proof_result.proof_receipts,
-            &proof_result.resource_leases,
-            args,
-            box_state,
-            run_started,
-            proof_task_ledger,
-        )?;
+        let prior_catalog = prior_proof_test_catalog(diff, &proof_requests, impact_plan_ref);
+        let request_proof_result =
+            run_model_request_proof_phase(event_log, run_started, run_loop_tracker, || {
+                run_request_proof_broker_v0(
+                    root,
+                    out,
+                    diff,
+                    profile,
+                    &proof_requests,
+                    &proof_result.proof_receipts,
+                    &proof_result.resource_leases,
+                    args,
+                    box_state,
+                    run_started,
+                    &prior_catalog,
+                    proof_task_ledger,
+                    ProofExecutionPhase::ModelRequest,
+                )
+            })?;
         proof_result
             .proof_receipts
             .extend(request_proof_result.proof_receipts);
         proof_result
             .resource_leases
             .extend(request_proof_result.resource_leases);
-        finish_run_loop(
-            event_log,
-            run_started,
-            run_loop_tracker,
-            request_proof_loop,
-            "completed",
-        )?;
     }
     // Order 9 (#678): the live reporter — the same-model coordinator. Runs
     // after the primary wave + proof broker, reads lane digests, makes one
@@ -5943,6 +5926,7 @@ fn write_review_artifacts(
     append_follow_up_proof_requests(&mut review.proof_requests, &follow_up_evidence);
     let follow_up_proof_loop =
         start_run_loop(event_log, run_started, "proof", "proof", "follow-up-broker")?;
+    let follow_up_catalog = prior_proof_test_catalog(diff, &review.proof_requests, impact_plan_ref);
     let mut follow_up_proof_result = run_follow_up_proof_broker_v0(
         root,
         out,
@@ -5954,6 +5938,7 @@ fn write_review_artifacts(
         args,
         box_state,
         run_started,
+        &follow_up_catalog,
         proof_task_ledger,
     )?;
     follow_up_proof_result.stamp_revision(revision);
@@ -16597,6 +16582,45 @@ required_proof_unprooven = true
             gate.reasons[0].receipt,
             "review/threads/reporter/thread.json"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn proof_join_propagates_late_phase_and_event_log_failure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("events.ndjson");
+        let log = std::sync::Arc::new(EventLog::open(&path)?);
+        let started = Instant::now();
+        assert!(super::join_late_sensors_before_proof(None, &log, &started)?.is_none());
+        for fail_write in [false, true] {
+            let phase = super::spawn_late_sensor_phase(
+                temp.path(),
+                temp.path(),
+                &test_plan(Vec::new()),
+                Config::default().selected_profile()?,
+                &log,
+                &started,
+                LateSensorWork::new(Vec::new(), None),
+            )?;
+            if fail_write {
+                *log.file
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("poisoned test log"))? = fs::File::open(&path)?;
+            }
+            let result = super::join_late_sensors_before_proof(Some(phase), &log, &started);
+            if fail_write {
+                let error = result.err().context("missing late phase log error")?;
+                assert!(
+                    error
+                        .downcast_ref::<serde_json::Error>()
+                        .is_some_and(|e| e.is_io())
+                );
+            } else {
+                let phase = result?.context("missing joined phase")?;
+                assert_eq!(phase.stage, "late-sensors");
+                assert_eq!(phase.status, "completed");
+            }
+        }
         Ok(())
     }
 
