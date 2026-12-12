@@ -133,6 +133,20 @@ status in `target/ub-review/sensors/artifact-verifier/ub-review-sensor-status.js
 should be `skipped` by configuration. This setting affects only the target's
 local sensor. Keep any independent workflow checks of the resulting packet.
 
+Check `target/ub-review/sensors/cargo-test/ub-review-sensor-status.json` if
+the review reports failed Cargo evidence. An advisory review can exit zero
+even when the sensor failed. Sensors run with a restricted environment. A
+rustup proxy on `PATH` can lose access to a toolchain installed under a
+custom `RUSTUP_HOME`, even when `cargo test` works in your shell.
+
+If the sensor reports that rustup cannot select a toolchain, run
+`rustup which cargo` in the checkout. When it returns the intended Cargo
+binary, prefix the review command with
+`PATH="$(dirname "$(rustup which cargo)"):$PATH"` and use a fresh output
+directory. This puts the selected toolchain binaries first for that run.
+Verify the new sensor status and check its stderr for any remaining
+dependency or test failures.
+
 The workflow's exact base/head arguments select the reviewed revision. Do not
 copy Bun-specific Required obligations or claim the generic profile replaces
 your repository's CI. Inspect the effective config and tool-selection receipts;
