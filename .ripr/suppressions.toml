@@ -1,5 +1,32 @@
 schema_version = 1
 
+# PR #1672. Pinned RIPR 0.10.0 loses the inline test path with an absolute root.
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_validate.rs:call_deletion:5d729c2b"
+owner = "ub-review/core"
+reason = "#1672, tree 9c6969cb, src/validate.rs:91 MODEL_FAILED_OBJECTION_SOURCE. This string constant is not a call. The private observation serializes its literal tag even when a finding shares its key. Absolute-root no_static_path only (ripr-swarm#3213). Changing the tag to changed-objection fails same_key_failed_objection_preserves_public_finding_payload on the serialized source. Restoring it passes all 40 controls. Recheck on source or analyzer change."
+scope = "src/validate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_validate.rs:field_construction:722c55a0"
+owner = "ub-review/core"
+reason = "#1672, tree 9c6969cb, src/validate.rs:91 MODEL_FAILED_OBJECTION_SOURCE. The declaration does not construct a field. The producer writes the literal source value and the public payload excludes the private row in both orders. Absolute-root no_static_path only (ripr-swarm#3213). Changing the tag to changed-objection fails same_key_failed_objection_preserves_public_finding_payload on the serialized source. Restoring it passes all 40 controls. Recheck on source or analyzer change."
+scope = "src/validate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+
 # PR #1401: test-helper attribution limits, calibrated on current-main adoption.
 # Raw classifications and unknowns remain visible; these are exact dispositions.
 [[suppressions]]
@@ -25,6 +52,211 @@ kind = "exposure_gap"
 finding_id = "probe:src_reporter.rs:call_deletion:7384c9b8"
 owner = "ub-review/core"
 reason = "PR #1581 local RIPR 0.10.0 ready-mode preview at f2e069e over base 47c2711: this probe identifies the deleted .unwrap_or(\"\") in parse_reporter_conclusion, not a surviving call. The replacement requires a string distillation before accepting a verdict. unstructured_json_response_survives_reporter_artifact_round_trip checks raw JSON and undecided verdict through write and resolution; isolated compiled controls restoring the empty fallback for JSON objects and assigning clear to the verdict-only fallback failed on lost text and incorrect verdict, respectively. Restored source passed. See PR #1581 for controls and local preview limitations. Recheck after reporter changes or an analyzer upgrade; this does not attest to the inaccessible hosted receipt."
+
+# PR #1678. Local Rust 1.95.0 controls on Linux, tree bd463428e57181aebccd11ca24c9edbb0d5478c1
+# over ff250f9. Twenty compiled production defects selected individually. The
+# ordinary and trusted git error controls used a failing ls-tree on PATH.
+# The relative and absolute scans retain 62 unknowns. See ripr#1453 and
+# ripr-swarm#3213 for observer and source attribution. Recheck after edits.
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:return_value:76c5f11f"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Closing brace of the trusted lookup. Discarding the derived presence made trusted_verifier_presence_follows_the_derived_tree query an unresolved head and fail."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:return_value:2a06a8e1"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Ordinary lookup closure terminator. Forcing Absent on the ordinary route failed gh_runner_starter_discovers_the_repository_verifier_and_respects_explicit_policy at the committed verifier."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:return_value:cf83b53f"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Verifier lookup propagation. Injecting a git ls-tree error into ordinary CLI plan returned exit 1 with the error and no plan.json. Swallowing that error produced an incorrect absent skip and exit 0."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:match_arm:1b8021d4"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Lookup result dispatch. Swallowing an error as absence and omitting the skip assignment each failed verifier_defaults_distinguish_absence_from_unknown_and_query_errors on their corresponding arms."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:match_arm:b892083d"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Present must retain the existing plan. Treating it as absent failed verifier_defaults_distinguish_absence_from_unknown_and_query_errors at the run assertion."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:match_arm:551b6715"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. The indeterminate arm owns the missing-evidence reason. Substituting absence failed verifier_defaults_distinguish_absence_from_unknown_and_query_errors and the CLI linked_parent_and_directory_leaf_are_reported_as_missing_evidence."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:return_value:53449d51"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. The final success return for a resolved skip. Forcing an error failed verifier_defaults_distinguish_absence_from_unknown_and_query_errors. Omitting the skip assignment independently failed the run assertion."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_revision_admission.rs:field_construction:d476241d"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Query parameter declaration. Substituting HEAD for the supplied tree failed the exact ls-tree arguments in reviewed_verifier_presence_requires_a_regular_tracked_blob. Using the base tree failed trusted_verifier_presence_follows_the_derived_tree."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_revision_admission.rs:error_path:5fde6078"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Derived tree lookup propagation. Injecting a git ls-tree error into trusted-base CLI plan returned exit 1 with the error and no plan.json. Replacing that failure with Absent produced an incorrect skip and exit 0."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_sensors_mod.rs:match_arm:a4a9e6ae"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Receipt removal dispatch. Ignoring the blocked stderr directory failed skipped_verifier_rejects_blocked_paths_and_invalidates_old_success at the exact removal cause. Keeping the prior status independently failed the stale-success assertion."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_sensors_mod.rs:error_path:a186ea90"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. The unconditional directory creation was replaced by separate skip and ordinary paths. Omitting ordinary creation failed skipped_verifier_publishes_empty_current_streams_on_reuse while publishing the preceding success."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_sensors_mod.rs:error_path:e75d0a8d"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. The unconditional placeholder creation moved to the ordinary path. Omitting it failed skipped_verifier_publishes_empty_current_streams_on_reuse when reading the initial streams. Bypassing skip preparation separately failed the empty-stream assertion."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_sensors_mod.rs:return_value:d98bc823"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 could not match the observing assertion. Return after publishing fresh verifier placeholders. Forcing failure after successful preparation failed skipped_verifier_publishes_empty_current_streams_on_reuse. Bypassing preparation independently failed its empty-stream assertion."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_config.rs:call_deletion:19d44ba4"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 reports no_static_path with an absolute root and exposed for this same declaration with root dot. ToolPolicyProvided.table is a declaration. No call occurs here. Forgetting explicit tables in deserialization failed gh_runner_starter_discovers_the_repository_verifier_and_respects_explicit_policy on the empty table."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_config.rs:field_construction:c386d697"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 reports no_static_path with an absolute root and exposed for this same declaration with root dot. This is a field declaration. Clearing the provenance bit on deserialization caused the CLI to skip an explicitly configured verifier and failed gh_runner_starter_discovers_the_repository_verifier_and_respects_explicit_policy."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:call_deletion:45f25b77"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 reports no_static_path with an absolute root and exposed for this same declaration with root dot. The indeterminate reason is a string constant, with no call here. Substituting an absent reason at use failed linked_parent_and_directory_leaf_are_reported_as_missing_evidence in the real CLI."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:field_construction:35ef9ee5"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 reports no_static_path with an absolute root and exposed for this same declaration with root dot. The reason constant defines no field. Substituting absence at use failed the exact indeterminate reason in verifier_defaults_distinguish_absence_from_unknown_and_query_errors."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_revision_admission.rs:call_deletion:1e944d33"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 reports no_static_path with an absolute root and exposed for this same declaration with root dot. VerifierPresence declares a three-state enum. No call occurs here. Treating a directory as present or a linked parent as absent each failed the unit and CLI tests for indeterminate evidence."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_sensors_command_build.rs:call_deletion:6492fc3c"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 reports no_static_path with an absolute root and exposed for this same declaration with root dot. The shared script path is a string constant. No call occurs here. Changing the queried path failed the exact ls-tree argument check in reviewed_verifier_presence_requires_a_regular_tracked_blob."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_sensors_command_build.rs:field_construction:94a37bf2"
+owner = "ub-review/core"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-18"
+expires = "2026-12-22"
+reason = "PR #1678, source bd463428. RIPR 0.10.0 reports no_static_path with an absolute root and exposed for this same declaration with root dot. The shared path constant defines no field. Querying a different path failed the literal scripts/verify-bun-review-artifacts.py argument check in reviewed_verifier_presence_requires_a_regular_tracked_blob."
 
 # Durable RIPR suppressions. Suppressed findings stay visible as suppressed;
 # every entry carries owner + reason per the suppression-health contract.
