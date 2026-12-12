@@ -5834,6 +5834,315 @@ path = "src/lib.rs"
 }
 
 #[test]
+fn late_model_duplicates_extend_settled_test_and_build_without_new_dispatch() -> Result<()> {
+    for (policy, model) in [(true, false), (false, true), (false, false)] {
+        let gate = check_late_duplicate_obligations(DuplicateSource::Primary, policy, model)?;
+        assert_eq!(
+            gate["required_proof"]["matched"],
+            if policy { 2 } else { 0 }
+        );
+        assert_eq!(
+            gate["planner_required_proofs"]["total"],
+            if policy || model { 2 } else { 0 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn primary_replan_keeps_settled_prices_when_a_new_build_runs() -> Result<()> {
+    for model in [false, true] {
+        let gate =
+            check_late_duplicate_obligations(DuplicateSource::PrimaryWithBuild, false, model)?;
+        assert_eq!(gate["required_proof"]["matched"], 0);
+        assert_eq!(
+            gate["planner_required_proofs"]["total"],
+            if model { 2 } else { 0 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn orchestrator_follow_up_duplicates_reuse_settled_test_and_build() -> Result<()> {
+    for (policy, model) in [(true, false), (false, false), (false, true)] {
+        let gate = check_late_duplicate_obligations(DuplicateSource::FollowUp, policy, model)?;
+        assert_eq!(
+            gate["required_proof"]["matched"],
+            if policy { 2 } else { 0 }
+        );
+        assert_eq!(
+            gate["planner_required_proofs"]["total"],
+            if policy || model { 2 } else { 0 }
+        );
+    }
+    Ok(())
+}
+
+enum DuplicateSource {
+    Primary,
+    PrimaryWithBuild,
+    FollowUp,
+}
+
+fn check_late_duplicate_obligations(
+    source: DuplicateSource,
+    policy_required: bool,
+    model_required: bool,
+) -> Result<serde_json::Value> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = root.join("repo");
+    init_minimal_repo(&repo)?;
+    let config = root.join("config.toml");
+    let mut policy = String::from("profile = \"gh-runner-full\"\n");
+    let mut requests = Vec::new();
+    for (id, command, cost) in [
+        (
+            "test",
+            "cargo test --locked required_proof_smoke",
+            "focused-test",
+        ),
+        ("build", "cargo check --workspace --locked", "focused-build"),
+    ] {
+        policy.push_str(&format!(
+            r#"
+[[proof.required]]
+id = "{id}"
+command = "{command}"
+reason = "Policy proof"
+cost = "{cost}"
+timeout_sec = 30
+required = {policy_required}
+"#
+        ));
+        requests.push(serde_json::json!({
+            "command":command, "reason":"Model duplicate", "cost":cost,
+            "timeout_sec":600, "required":model_required
+        }));
+    }
+    let new_build = matches!(source, DuplicateSource::PrimaryWithBuild);
+    let extra_command = "cargo check --workspace --all-targets --locked";
+    if new_build {
+        // This unrelated command forces a primary replan after the two
+        // policy tasks have already run at 30 seconds per command.
+        requests.push(serde_json::json!({
+            "command":extra_command, "reason":"New build", "cost":"focused-build",
+            "timeout_sec":45, "required":false
+        }));
+    }
+    write_file(&config, &policy)?;
+    let follow_up = matches!(source, DuplicateSource::FollowUp);
+    let mut responses = vec![fake_openai_lane_content()];
+    if follow_up {
+        // Only the orchestrator asks for proof. The primary observation
+        // opens its question, then the planner and reporter return no work.
+        responses.push(
+            serde_json::json!({
+                "summary":null, "observations":[{
+                    "claim":"New answer needs targeted coverage",
+                    "question":"What evidence proves the new answer?",
+                    "path":"src/lib.rs", "line":2,
+                    "evidence":["src/lib.rs changed answer from 41 to 42."]
+                }],
+                "candidate_findings":[], "summary_only_findings":[],
+                "failed_objections":[], "proof_requests":[]
+            })
+            .to_string(),
+        );
+        responses.push(fake_openai_lane_content());
+        responses.push(fake_openai_lane_content());
+    }
+    responses.push(
+        serde_json::json!({
+            "summary":null, "observations":[], "candidate_findings":[],
+            "summary_only_findings":[], "failed_objections":[],
+            "proof_requests":requests
+        })
+        .to_string(),
+    );
+    let (url, provider) = spawn_fake_openai_provider_with_contents(responses)?;
+    let tools = root.join("tools");
+    write_fake_cargo(&tools)?;
+    let path = prepend_to_path(&tools)?;
+    let trace = root.join("trace");
+    write_fake_tool_config(&tools, "cargo", &[("log", path_str(&trace)?)])?;
+    let out = root.join("packet");
+    run_with_env(
+        root,
+        env!("CARGO_BIN_EXE_ub-review"),
+        &[
+            "run",
+            "--config",
+            path_str(&config)?,
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&out)?,
+            "--mode",
+            "intelligent-ci",
+            "--no-github-summary",
+            "--model-mode",
+            "auto",
+            "--provider-policy",
+            "minimax-only",
+            "--minimax-provider-kind",
+            "openai",
+            "--lanes",
+            "tests-red-green",
+            "--model-concurrency",
+            "1",
+            "--max-model-calls",
+            if follow_up { "4" } else { "1" },
+            "--model-timeout-sec",
+            "10",
+            "--tools",
+            "cargo-allow",
+        ],
+        &[
+            ("PATH", path.as_str()),
+            ("UB_REVIEW_MINIMAX_API_KEY", "fixture-model-duplicate"),
+            ("UB_REVIEW_MINIMAX_API_URL", url.as_str()),
+        ],
+    )?;
+    let calls = join_fake_provider(provider)?;
+    assert_eq!(calls.len(), if follow_up { 5 } else { 2 });
+    let trace = fs::read_to_string(trace)?;
+    assert_eq!(trace.matches("required_proof_smoke").count(), 2);
+    assert_eq!(trace.matches("check --workspace --locked").count(), 1);
+    assert_eq!(trace.matches(extra_command).count(), usize::from(new_build));
+    let review = out.join("review");
+    let evidence = read_json(&review.join("follow_up_evidence.json"))?;
+    let late = json_array_field(&evidence, "proof_requests")?;
+    let model_lane = if follow_up {
+        assert!(
+            calls
+                .last()
+                .context("follow-up prompt")?
+                .contains("Follow-up question task")
+        );
+        assert_eq!(late.len(), 2);
+        let lane = json_str_field(&late[0], "lane")?;
+        assert!(lane.starts_with("orchestrator-follow-up-"));
+        let canonical = read_json(&review.join("proof_requests.json"))?;
+        let canonical = canonical.as_array().context("canonical requests")?;
+        assert_eq!(canonical.len(), 4);
+        // The second plan must replace the primary packet in place. A
+        // nested or checkout-relative write would leave stale consumers.
+        assert!(!out.join("review/review/proof_planner_input.json").exists());
+        assert!(!repo.join("review/proof_planner_input.json").exists());
+        let input = read_json(&out.join("review/proof_planner_input.json"))?;
+        let planned = json_array_field(&input, "proof_requests")?;
+        assert_eq!(planned.len(), canonical.len());
+        for request in canonical {
+            assert!(planned.iter().any(|row| row["id"] == request["id"]));
+        }
+        for request in late {
+            assert_eq!(request["lane"], lane);
+            let resolved = canonical
+                .iter()
+                .find(|r| r["id"] == request["id"])
+                .context("follow-up request absent from canonical requests")?;
+            assert_eq!(resolved["status"], "deduplicated");
+        }
+        lane
+    } else {
+        assert!(late.is_empty());
+        "tests-red-green"
+    };
+    let gate = read_json(&review.join("gate_outcome.json"))?;
+    let expected_policy = if policy_required { 2 } else { 0 };
+    let expected_planner = if policy_required || model_required {
+        2
+    } else {
+        0
+    };
+    let accounting = &gate["planner_required_proofs"];
+    assert_eq!(accounting["gate_required_requests"], expected_policy);
+    // Both sides pass in this fixture. Neither a non-discriminating
+    // comparison nor a HEAD-only build proves a planner obligation.
+    assert_eq!(accounting["unproven"], expected_planner);
+    let portfolio = read_json(&review.join("proof_portfolio.json"))?;
+    let planner = read_json(&review.join("proof_planner_output.json"))?;
+    let receipts = read_json(&review.join("proof_receipts.json"))?;
+    let receipts = receipts.as_array().context("receipts")?;
+    let leases = read_json(&review.join("resource_leases.json"))?;
+    let leases = leases.as_array().context("leases")?;
+    let count = 2 + usize::from(new_build);
+    assert_eq!(receipts.len(), count);
+    assert_eq!(leases.len(), count);
+    let tasks = json_array_field(&planner, "proof_tasks")?;
+    let published = fs::read_to_string(out.join("proof_tasks.ndjson"))?;
+    let rows = published
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    assert_eq!(&rows, tasks);
+    assert_eq!(tasks.len(), count);
+    for task in tasks {
+        let extra = json_str_field(task, "head_command")?.contains(extra_command);
+        let consumers = if extra { 1 } else { 2 };
+        let ids = json_array_field(task, "request_ids")?;
+        assert_eq!(ids.len(), consumers);
+        if follow_up {
+            let request = late
+                .iter()
+                .find(|r| r["cost"] == task["kind"])
+                .context("follow-up request for planned task")?;
+            assert!(ids.contains(&request["id"]));
+        }
+        let receipt = receipts
+            .iter()
+            .find(|r| r["id"] == task["id"])
+            .context("receipt")?;
+        let receipt_ids = json_array_field(receipt, "request_ids")?;
+        assert_eq!(receipt_ids.len(), consumers);
+        assert!(ids.iter().all(|id| receipt_ids.contains(id)));
+        assert!(
+            json_array_field(receipt, "requested_by")?
+                .iter()
+                .any(|l| l == model_lane)
+        );
+        let commands = json_array_field(receipt, "commands")?;
+        let command_count = if task["kind"] == "focused-test" { 2 } else { 1 };
+        let timeout = if extra { 45 } else { 30 };
+        assert_eq!(commands.len(), command_count);
+        assert!(
+            commands
+                .iter()
+                .all(|command| command["timeout_sec"] == timeout)
+        );
+        let lease = leases
+            .iter()
+            .find(|lease| lease["consumer"] == task["id"])
+            .context("execution lease")?;
+        assert_eq!(lease["timeout_sec"], timeout * command_count);
+        for (key, field) in [("candidate_tasks", "id"), ("decisions", "task_id")] {
+            let row = json_array_field(&portfolio, key)?
+                .iter()
+                .find(|row| row[field] == task["id"])
+                .context("portfolio row")?;
+            assert_eq!(row["request_ids"], task["request_ids"]);
+            assert_eq!(
+                row["required"],
+                !extra && (policy_required || model_required)
+            );
+            assert_eq!(
+                row["estimated_cost_sec"], lease["timeout_sec"],
+                "{key} {}",
+                task["id"]
+            );
+        }
+    }
+    Ok(gate)
+}
+
+#[test]
 fn duplicate_model_proof_requests_execute_once_with_all_request_ids() -> Result<()> {
     let _cli_subprocess_guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
@@ -6075,17 +6384,36 @@ fn late_diff_proofs_settle_without_new_requests() -> Result<()> {
     write_fake_cargo(&tools)?;
     let path = prepend_to_path(&tools)?;
 
-    // Each Bun comparison reserves 1200 of 1800s. Actual execution frees
-    // capacity, even though the model never submits a follow-up request.
-    for (case, test_count) in [("builds", 1), ("diff", 2), ("spare", 3)] {
+    // Each comparison reserves over half of the 1800s budget. Settling
+    // work makes room for another test without a new model request.
+    for (case, test_count, receipt_count) in [
+        ("builds", 1, 3),
+        ("diff", 2, 2),
+        ("spare", 3, 2),
+        ("configured", 4, 4),
+    ] {
         let root = temp.path().join(case);
         let repo = root.join("repo");
         init_minimal_repo(&repo)?;
+        let mut policy = String::from("profile = \"gh-runner-full\"\n");
         let mut tests = String::new();
         for i in 0..test_count {
-            tests.push_str(&format!("test('test {i}', () => {{}});\n"));
+            tests.push_str(&format!("test('test{i}', () => {{}});\n"));
+            if case == "configured" {
+                // All four policy comparisons must retain their approved price.
+                policy.push_str(&format!(
+                    r#"
+[[proof.required]]
+id = "test-{i}"
+command = "bun test test/late.test.ts -t test{i}"
+reason = "Optional comparison"
+cost = "focused-test"
+timeout_sec = 500
+required = false
+"#
+                ));
+            }
         }
-        let mut policy = String::from("profile = \"gh-runner-full\"\n");
         if case == "builds" {
             for name in ["check", "doc"] {
                 policy.push_str(&format!(
@@ -6136,7 +6464,7 @@ required = true
         let portfolio = read_json(&dir.join("proof_portfolio.json"))?;
         let receipts = read_json(&dir.join("proof_receipts.json"))?;
         let rows = receipts.as_array().context("proof receipts")?;
-        assert_eq!(rows.len(), if case == "builds" { 3 } else { 2 });
+        assert_eq!(rows.len(), receipt_count, "{case}");
         let gate = read_json(&dir.join("gate_outcome.json"))?;
         let leases = read_json(&dir.join("resource_leases.json"))?;
         let grants = leases.as_array().context("proof leases")?;
@@ -6160,8 +6488,24 @@ required = true
                 .context("missing proof grant")?;
             assert_eq!(grant["status"], "granted");
             assert_eq!(grant["revision"], gate["revision"]);
+            if case == "configured" {
+                assert_eq!(receipt["commands"][0]["timeout_sec"], 500);
+                assert_eq!(json_array_field(receipt, "request_ids")?.len(), 1);
+                assert_eq!(decision["request_ids"], receipt["request_ids"]);
+                assert_eq!(decision["estimated_cost_sec"], 1000);
+                assert_eq!(grant["timeout_sec"], 1000);
+            }
         }
-        if case != "builds" {
+        if case == "configured" {
+            let requests = read_json(&dir.join("proof_requests.json"))?;
+            let owners = requests.as_array().context("policy requests")?;
+            assert_eq!(owners.len(), 4);
+            assert!(
+                owners
+                    .iter()
+                    .all(|request| request["status"] == "satisfied")
+            );
+        } else if case != "builds" {
             // Required builds now run before impact. Only the multi-test
             // cases rely on a follow-up to run the second comparison.
             let ledger = read_json(&dir.join("task_ledger_snapshot.json"))?;
@@ -7404,6 +7748,94 @@ fn required_phase_order_requires_two_present_numeric_offsets() -> Result<()> {
     ] {
         assert!(required_finishes_before_impact(&bad, &start).is_err());
         assert!(required_finishes_before_impact(&finish, &bad).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn configured_bun_comparison_retains_its_owner_and_price_on_exact_diff_match() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let repo = root.join("repo");
+    init_minimal_repo(&repo)?;
+    write_file(&repo.join("test/a.test.ts"), "// file-level comparison\n")?;
+    run(&repo, "git", &["add", "."])?;
+    run(&repo, "git", &["commit", "-m", "add comparison"])?;
+    let tools = root.join("tools");
+    write_fake_bun(&tools)?;
+    let path = prepend_to_path(&tools)?;
+    for required in [false, true] {
+        let config = root.join("config.toml");
+        write_file(
+            &config,
+            &format!(
+                r#"profile = "gh-runner-full"
+[[proof.required]]
+id = "configured-bun"
+command = "bun test test/a.test.ts"
+reason = "Compare the changed file"
+cost = "focused-test"
+timeout_sec = 30
+required = {required}
+"#
+            ),
+        )?;
+        let out = root.join(required.to_string());
+        run_with_env(
+            root,
+            env!("CARGO_BIN_EXE_ub-review"),
+            &[
+                "run",
+                "--config",
+                path_str(&config)?,
+                "--root",
+                path_str(&repo)?,
+                "--base",
+                "HEAD~1",
+                "--head",
+                "HEAD",
+                "--out",
+                path_str(&out)?,
+                "--mode",
+                "intelligent-ci",
+                "--no-github-summary",
+                "--model-mode",
+                "off",
+                "--tools",
+                "cargo-allow",
+            ],
+            &[("PATH", path.as_str())],
+        )?;
+        let review = out.join("review");
+        let receipts = read_json(&review.join("proof_receipts.json"))?;
+        assert_eq!(receipts.as_array().context("proof receipts")?.len(), 1);
+        let receipt = &receipts[0];
+        assert_eq!(json_array_field(receipt, "request_ids")?.len(), 1);
+        assert_eq!(receipt["commands"][0]["timeout_sec"], 30);
+        let portfolio = read_json(&review.join("proof_portfolio.json"))?;
+        for key in ["candidate_tasks", "decisions"] {
+            let rows = json_array_field(&portfolio, key)?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["request_ids"], receipt["request_ids"]);
+            assert_eq!(rows[0]["estimated_cost_sec"], 60);
+            assert_eq!(rows[0]["required"], required);
+        }
+        assert_eq!(portfolio["candidate_tasks"][0]["id"], receipt["id"]);
+        assert_eq!(portfolio["decisions"][0]["task_id"], receipt["id"]);
+        let ledger = read_json(&review.join("task_ledger_snapshot.json"))?;
+        let task = format!("proof-command-{}-", json_str_field(receipt, "id")?);
+        let commands = json_array_field(&ledger, "tasks")?
+            .iter()
+            .filter(|row| row["id"].as_str().is_some_and(|id| id.starts_with(&task)))
+            .collect::<Vec<_>>();
+        assert_eq!(commands.len(), 2);
+        for command in commands {
+            assert_eq!(
+                command["source"],
+                if required { "Required" } else { "Configured" }
+            );
+        }
     }
     Ok(())
 }

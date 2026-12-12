@@ -5925,6 +5925,7 @@ fn write_review_artifacts(
     )?;
     let follow_up_evidence = follow_up_evidence_from_outputs(&follow_up_outputs);
     write_follow_up_evidence_artifact(out, &follow_up_evidence)?;
+    let prior_request_count = review.proof_requests.len();
     append_follow_up_proof_requests(&mut review.proof_requests, &follow_up_evidence);
     let follow_up_proof_loop =
         start_run_loop(event_log, run_started, "proof", "proof", "follow-up-broker")?;
@@ -5934,7 +5935,8 @@ fn write_review_artifacts(
         out,
         diff,
         profile,
-        &follow_up_evidence.proof_requests,
+        &review.proof_requests,
+        prior_request_count,
         &review.proof_receipts,
         &review.resource_leases,
         args,
@@ -5961,6 +5963,26 @@ fn write_review_artifacts(
         &message_log,
     )?;
     review.proof_receipts.extend(follow_up_proof_receipts);
+    // The orchestrator can request work already completed in an earlier
+    // pass. Reconcile its consumers even if no new command was dispatched.
+    if review.proof_requests.len() > prior_request_count {
+        attach_request_metadata_to_focused_receipts(
+            diff,
+            &review.proof_requests,
+            &mut review.proof_receipts,
+        );
+        write_proof_planner_artifacts(ProofPlannerArtifactContext {
+            out,
+            diff,
+            plan,
+            profile,
+            box_state,
+            pr_thread_context: &review.pr_thread_context,
+            proof_requests: &review.proof_requests,
+            additional_intents: &review.proof_intents,
+        })
+        .context("publish the proof plan with orchestrator follow-up requests")?;
+    }
     apply_receipt_reconsiderations(
         &mut review.observations,
         &reconsideration_result.reconsiderations,

@@ -238,6 +238,7 @@ pub(crate) fn write_proof_planner_artifacts(
     }
     fs::write(out.join("proof_tasks.ndjson"), ndjson)?;
     write_work_queue_artifacts(out, plan, &output.proof_tasks)?;
+    refresh_portfolio_consumers(&review_dir, &diff.head, &output.proof_tasks, proof_requests)?;
     Ok(())
 }
 

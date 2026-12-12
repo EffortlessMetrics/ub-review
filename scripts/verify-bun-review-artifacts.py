@@ -2520,6 +2520,10 @@ def _verify_task_ledger_bytes(events_bytes: bytes, snapshot_bytes: bytes, bindin
     return recomputed
 
 
+def proof_task_id(receipt: dict, command: dict) -> str:
+    return f"proof-command-{sanitize_artifact_name(receipt['id'])}-{sanitize_artifact_name(command['side'])}"
+
+
 def require_task_ledger_receipt_links(root: pathlib.Path, snapshot: dict, binding: dict) -> None:
     """Join replayed lifecycle claims to current proof/sensor receipt content.
 
@@ -2582,9 +2586,6 @@ def require_task_ledger_receipt_links(root: pathlib.Path, snapshot: dict, bindin
                    or not command["side"] for command in row["commands"]):
                 fail(f"[malformed_receipt_artifact] invalid proof command row: {relative}")
         return rows
-
-    def proof_task_id(receipt, command):
-        return f"proof-command-{sanitize_artifact_name(receipt['id'])}-{sanitize_artifact_name(command['side'])}"
 
     tasks = {task["id"]: task for task in snapshot["tasks"]}
     producers = {}
@@ -2676,11 +2677,11 @@ def require_task_ledger_receipt_links(root: pathlib.Path, snapshot: dict, bindin
                         fail(f"[receipt_without_task] admitted proof has no producing receipt event: {reference}")
 
 
-def require_task_ledger_artifacts(root: pathlib.Path) -> None:
+def require_task_ledger_artifacts(root: pathlib.Path) -> dict | None:
     events_path = root / "task_ledger_events.ndjson"
     snapshot_path = root / "review/task_ledger_snapshot.json"
-    if not events_path.exists() and not snapshot_path.exists():
-        return
+    if all(not path.exists() and not path.is_symlink() for path in (events_path, snapshot_path)):
+        return None
     if not events_path.is_file() or not snapshot_path.is_file():
         fail("[truncated_event_stream] task-ledger event and snapshot artifacts must coexist")
     binding = load_revision_binding(root)
@@ -2688,6 +2689,7 @@ def require_task_ledger_artifacts(root: pathlib.Path) -> None:
         fail("[missing_strong_binding] task-ledger artifacts require revision admission")
     snapshot = _verify_task_ledger_bytes(events_path.read_bytes(), snapshot_path.read_bytes(), binding)
     require_task_ledger_receipt_links(root, snapshot, binding)
+    return snapshot
 
 
 def require_revision_coherence(root: pathlib.Path) -> None:
@@ -4350,6 +4352,49 @@ def require_candidate_artifacts(root: pathlib.Path, review: dict) -> None:
         require_candidate_schema(candidate)
 
 
+def follow_up_pass_receipts(receipts: list[dict], tasks: list[dict]) -> set[str]:
+    """Join each aggregate command to one broker pass, independently of its requesters."""
+    # ProofExecutionPhase::Worker belongs only to standalone proof_receipt.json.
+    broker_phases = {
+        "proof-phase:seeded-required", "proof-phase:initial-impact",
+        "proof-phase:seeded-request", "proof-phase:model-request", "proof-phase:follow-up",
+    }
+    by_id = {task["id"]: task for task in tasks}
+    result = set()
+    for index, receipt in enumerate(receipts):
+        receipt_id = receipt["id"]
+        revision = receipt.get("revision")
+        if not isinstance(revision, dict) or not revision.get("digest"):
+            fail(f"[missing_strong_binding] no revision for proof receipt {receipt_id}")
+        phases = set()
+        for side, command in enumerate(receipt["commands"]):
+            task_id = proof_task_id(receipt, command)
+            task = by_id.get(task_id)
+            if task is None or task.get("revision_digest") != revision["digest"]:
+                fail(f"[receipt_identity_mismatch] missing current lifecycle for {task_id}")
+            pointer = f"review/proof_receipts.json#/{index}/commands/{side}"
+            produced = task.get("receipt") == {"Created": {"reference": pointer}}
+            declined = (
+                command["status"] == "skipped" and task.get("receipt") is None
+                and task.get("non_execution_disposition") is not None
+                and task.get("execution_disposition") is None
+            )
+            if not (produced or declined):
+                fail(f"[receipt_identity_mismatch] {task_id} does not account for {pointer}")
+            attached = [
+                owner["id"] for owner in task.get("consumers", [])
+                if owner["id"].startswith("proof-phase:")
+            ]
+            if len(attached) != 1 or attached[0] not in broker_phases:
+                fail(f"[invalid_proof_phase] {task_id} needs exactly one broker phase, got {attached!r}")
+            phases.add(attached[0])
+        if len(phases) != 1:
+            fail(f"[invalid_proof_phase] commands for {receipt_id} must share one broker phase")
+        if "proof-phase:follow-up" in phases:
+            result.add(receipt_id)
+    return result
+
+
 def require_orchestrator_plan(root: pathlib.Path) -> None:
     candidates = load_json(root / "review/candidates.json")
     observations = load_json(root / "review/unique_observations.json")
@@ -4378,11 +4423,17 @@ def require_orchestrator_plan(root: pathlib.Path) -> None:
         require_joined_revision(
             receipt_routes.get("revision"), "receipt_routes.json", binding
         )
-    follow_up_receipt_ids = {
-        route.get("receipt_id")
-        for route in routes
-        if isinstance(route, dict) and route.get("phase") == "follow-up-receipt"
-    }
+    # Replay once before using any ledger timing, including declined dry runs.
+    ledger = require_task_ledger_artifacts(root)
+    if ledger is not None:
+        follow_up_receipt_ids = follow_up_pass_receipts(proof_receipts, ledger["tasks"])
+    else:
+        # Legacy packets do not distinguish source from dispatch time.
+        follow_up_receipt_ids = {
+            route.get("receipt_id")
+            for route in routes
+            if isinstance(route, dict) and route.get("phase") == "follow-up-receipt"
+        }
     pre_follow_up_receipts = [
         receipt
         for receipt in proof_receipts
@@ -11767,6 +11818,80 @@ def self_test_absent_resource_lease_contract() -> None:
         )
 
 
+def self_test_follow_up_pass_receipts() -> None:
+    receipt = {
+        "id": "proof-a", "revision": {"digest": "a" * 64},
+        "requested_by": ["proof-policy:smoke"],
+        "commands": [{"side": "head", "status": "passed"}],
+    }
+    late = {"id": "proof-phase:follow-up"}
+    task = {
+        "id": "proof-command-proof-a-head", "revision_digest": "a" * 64,
+        "consumers": [{"id": "proof-policy:smoke"}, late],
+        "receipt": {"Created": {"reference": "review/proof_receipts.json#/0/commands/0"}},
+    }
+    if follow_up_pass_receipts([receipt], [task]) != {"proof-a"}:
+        fail("follow-up dispatch was counted in the preliminary plan")
+    skipped = dict(receipt, commands=[{"side": "head", "status": "skipped"}])
+    declined = dict(task, receipt=None, non_execution_disposition="Refused")
+    if follow_up_pass_receipts([skipped], [declined]) != {"proof-a"}:
+        fail("declined follow-up was counted in the preliminary plan")
+    early = {"id": "proof-phase:initial-impact"}
+    for phase in ("seeded-required", "initial-impact", "seeded-request", "model-request"):
+        first = dict(task, consumers=[{"id": f"proof-phase:{phase}"}])
+        if follow_up_pass_receipts([receipt], [first]):
+            fail(f"early {phase} receipt was hidden from the preliminary plan")
+
+    for wrong in [
+        dict(task, id="proof-command-proof-b-head"),
+        dict(task, id="proof-command-proof-a-base-plus-tests"),
+        dict(task, revision_digest="b" * 64),
+        dict(task, receipt={"Created": {"reference": "review/proof_receipts.json#/1/commands/0"}}),
+        declined,
+    ]:
+        expect_self_test_failure(
+            "unrelated command lifecycle", "[receipt_identity_mismatch]",
+            lambda: follow_up_pass_receipts([receipt], [wrong]),
+        )
+    expect_self_test_failure(
+        "wrong dry-run identity", "[receipt_identity_mismatch]",
+        lambda: follow_up_pass_receipts([skipped], [dict(declined, id="proof-command-proof-b-head")]),
+    )
+    for consumers in [
+        [], [{"id": "proof-request:follow-up"}], [late, early], [early, early],
+        [{"id": "proof-phase:unknown"}], [{"id": "proof-phase:worker"}],
+    ]:
+        expect_self_test_failure(
+            "missing, ambiguous or unknown broker phase", "[invalid_proof_phase]",
+            lambda: follow_up_pass_receipts([receipt], [dict(task, consumers=consumers)]),
+        )
+
+    comparison = dict(receipt, commands=[*receipt["commands"], {"side": "base-plus-tests", "status": "failed"}])
+    base = dict(task, id="proof-command-proof-a-base-plus-tests",
+                receipt={"Created": {"reference": "review/proof_receipts.json#/0/commands/1"}})
+    if follow_up_pass_receipts([comparison], [base, task]) != {"proof-a"}:
+        fail("late two-sided comparison was counted in the preliminary plan")
+    for head_phase in [late, {"id": "proof-phase:model-request"}]:
+        expect_self_test_failure(
+            "contradictory command phases", "[invalid_proof_phase]",
+            lambda: follow_up_pass_receipts(
+                [comparison], [dict(task, consumers=[head_phase]), dict(base, consumers=[early])]
+            ),
+        )
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        if require_task_ledger_artifacts(root) is not None:
+            fail("absent ledger did not allow legacy receipt routing")
+        for name in ["task_ledger_events.ndjson", "review/task_ledger_snapshot.json"]:
+            path = root / name
+            path.parent.mkdir(exist_ok=True)
+            path.touch()
+            expect_self_test_failure(
+                "incomplete ledger", "[truncated_event_stream]", lambda: require_task_ledger_artifacts(root)
+            )
+            path.unlink()
+
+
 def self_test_receipt_route_source_anchor_contract() -> None:
     import tempfile
 
@@ -17155,6 +17280,7 @@ def run_self_tests() -> None:
     self_test_unresolved_side_and_lease_contract()
     self_test_absent_resource_lease_contract()
     self_test_receipt_route_source_anchor_contract()
+    self_test_follow_up_pass_receipts()
     self_test_follow_up_resolved_away_filter_matches_rust_contract()
     self_test_routed_receipt_excerpt_matches_rust_contract()
     self_test_proof_command_stream_bound_contract()
@@ -17870,7 +17996,6 @@ def main(argv: list[str]) -> int:
     metrics = require_metrics(root, review)
     require_cost_receipt(root, metrics)
     require_revision_coherence(root)
-    require_task_ledger_artifacts(root)
     require_floor_trend(root)
     require_fill_ledger(root)
     require_quality_receipt(root, metrics, review)
