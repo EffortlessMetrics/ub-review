@@ -264,6 +264,23 @@ def load_json(path: pathlib.Path) -> Any:
         fail(f"invalid JSON in {path}: {error}")
 
 
+def load_unique_json(path: pathlib.Path, label: str) -> Any:
+    """Receipts used to establish identity cannot have ambiguous keys."""
+    def unique_fields(pairs: list[tuple[str, Any]]) -> dict:
+        result: dict = {}
+        for key, value in pairs:
+            if key in result:
+                fail(f"{label} duplicate JSON key {key!r} in {path}")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(require_file(path).read_text(encoding="utf-8"),
+                          object_pairs_hook=unique_fields)
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError) as error:
+        fail(f"{label} invalid JSON in {path}: {error}")
+
+
 def require_file(path: pathlib.Path) -> pathlib.Path:
     if not path.is_file():
         fail(f"missing file {path}")
@@ -1993,6 +2010,50 @@ _REVISION_DIGEST_DOMAIN = b"ub-review.revision-identity.digest.v1"
 _REVISION_SEMANTICS = {"candidate_head", "merge_result"}
 
 
+def _canonical_revision_sides(canonical: str) -> tuple[str, str, str]:
+    """Validate the fixed v1 wire form before using any mirrored field."""
+    fields = ("semantics", "base", "head", "reviewed", "merge", "changed_paths", "diff")
+    lines = canonical.split("\n") if isinstance(canonical, str) else []
+    if (len(lines) != len(fields) + 2 or lines[0] != _REVISION_CANONICAL_VERSION
+            or lines[-1] != ""):
+        fail("[missing_strong_binding] invalid canonical revision layout")
+    values = {}
+    for key, line in zip(fields, lines[1:-1], strict=True):
+        name, separator, value = line.partition("=")
+        if name != key or not separator or not value:
+            fail(f"[missing_strong_binding] expected canonical {key} field")
+        values[key] = value
+
+    semantics = values["semantics"]
+    if semantics not in _REVISION_SEMANTICS:
+        fail("[semantics_mismatch] canonical form carries invalid semantics")
+    for field in ("changed_paths", "diff"):
+        if not re.fullmatch("[0-9a-f]{64}", values[field]):
+            fail(f"[bad_tree_diff_digest] canonical {field} digest malformed")
+
+    # Each side is a non-null commit/tree pair. One identity uses one Git
+    # object format, including the synthetic merge when present.
+    width = len(values["base"].partition(" ")[0])
+    if width not in (40, 64):
+        fail("[missing_strong_binding] invalid canonical Git object width")
+    for side in ("base", "head", "reviewed", "merge"):
+        if side == "merge" and values[side] == "-":
+            continue
+        pair = values[side].split(" ")
+        if len(pair) != 2 or any(
+            len(oid) != width or not re.fullmatch("[0-9a-f]+", oid) or oid == "0" * width
+            for oid in pair
+        ):
+            fail(f"[missing_strong_binding] invalid canonical {side} pair")
+
+    if semantics == "candidate_head":
+        if values["reviewed"] != values["head"] or values["merge"] != "-":
+            fail("[semantics_mismatch] candidate identity must review its head")
+    elif values["reviewed"] != values["merge"]:
+        fail("[semantics_mismatch] merge identity must review its merge")
+    return semantics, values["head"].partition(" ")[0], values["reviewed"].partition(" ")[0]
+
+
 def load_revision_binding(root: pathlib.Path) -> "dict | None":
     """A1.4 enforcement anchor.
 
@@ -2002,32 +2063,17 @@ def load_revision_binding(root: pathlib.Path) -> "dict | None":
     inspectable, but visibly non-authoritative (legacy notice printed).
     """
     path = root / "input/revision-admission.json"
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         print(
             "[legacy_symbolic_only] no revision-admission.json; packet is "
             "verified as legacy compatibility evidence only"
         )
         return None
-    admission = load_json(path)
+    admission = load_unique_json(path, "revision-admission")
     if not isinstance(admission, dict) or admission.get("schema") != REVISION_ADMISSION_SCHEMA:
         fail("[missing_strong_binding] revision-admission.json schema invalid")
     canonical = admission.get("identity_canonical")
-    if (
-        not isinstance(canonical, str)
-        or not canonical.startswith(_REVISION_CANONICAL_VERSION + "\n")
-    ):
-        fail("[missing_strong_binding] revision-admission canonical form missing or wrong version")
-    semantics_line = None
-    for line in canonical.strip().split("\n"):
-        if line.startswith("semantics="):
-            semantics_line = line[len("semantics=") :]
-    if semantics_line not in _REVISION_SEMANTICS:
-        fail("[semantics_mismatch] canonical form carries invalid semantics")
-    for field in ("changed_paths=", "diff="):
-        start = canonical.find(field)
-        value = canonical[start + len(field) :].split("\n")[0] if start >= 0 else ""
-        if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
-            fail(f"[bad_tree_diff_digest] canonical {field[:-1]} digest malformed")
+    semantics, head, reviewed = _canonical_revision_sides(canonical)
     recomputed = hashlib.sha256(
         _REVISION_DIGEST_DOMAIN + b"\x00" + canonical.encode("utf-8")
     ).hexdigest()
@@ -2037,17 +2083,16 @@ def load_revision_binding(root: pathlib.Path) -> "dict | None":
             f"[forged_identity_digest] identity_digest {claimed!r} does not "
             f"match recomputed {recomputed}"
         )
-    commit = admission.get("reviewed_commit_oid")
-    if not isinstance(commit, str) or len(commit) not in (40, 64):
-        fail("[missing_strong_binding] reviewed_commit_oid must be a git object id")
-    reviewed_lines = [line for line in canonical.splitlines() if line.startswith("reviewed=")]
-    if len(reviewed_lines) != 1 or reviewed_lines[0].split()[0] != "reviewed=" + commit:
+    if admission.get("semantics") != semantics:
+        fail("[semantics_mismatch] revision-admission semantics differ from canonical form")
+    if admission.get("reviewed_commit_oid") != reviewed:
         fail("[stale_revision] revision-admission reviewed_commit_oid differs from canonical reviewed commit")
-    return {
-        "digest": claimed,
-        "semantics": semantics_line,
-        "reviewed_commit": commit,
-    }
+    # Older candidate packets can omit the redundant PR label. A merge
+    # always needs a distinct field naming the head used for delivery.
+    pr_head = admission.get("pr_head_commit")
+    if pr_head != head and (pr_head is not None or semantics == "merge_result"):
+        fail("[stale_revision] revision-admission pr_head_commit differs from canonical head")
+    return {"digest": claimed, "semantics": semantics, "reviewed_commit": reviewed}
 
 
 def require_joined_revision(value, label: str, binding: dict) -> None:
@@ -9794,20 +9839,7 @@ def load_ripr_projection(path: pathlib.Path) -> dict:
 
 
 def load_ripr_source_json(path: pathlib.Path) -> Any:
-    """Reject ambiguous authority keys in the new source-comparison contract."""
-    def unique_fields(pairs: list[tuple[str, Any]]) -> dict:
-        result: dict = {}
-        for key, value in pairs:
-            if key in result:
-                fail(f"RIPR source-comparison duplicate JSON key {key!r} in {path}")
-            result[key] = value
-        return result
-
-    try:
-        return json.loads(require_file(path).read_text(encoding="utf-8"),
-                          object_pairs_hook=unique_fields)
-    except json.JSONDecodeError as error:
-        fail(f"RIPR source-comparison invalid JSON in {path}: {error}")
+    return load_unique_json(path, "RIPR source-comparison")
 
 
 def require_ripr_source_current_gaps(
@@ -15927,6 +15959,7 @@ def self_test_resolved_candidate_revision_contract() -> None:
             "schema": REVISION_ADMISSION_SCHEMA,
             "identity_canonical": canonical,
             "identity_digest": current["digest"],
+            "semantics": current["semantics"],
             "reviewed_commit_oid": current["reviewed_commit"],
         })
         write_self_test_json(root / "review/candidates.json", [candidate])
@@ -16200,6 +16233,67 @@ def self_test_sanitize_artifact_name_bounds_long_values() -> None:
         fail("artifact name sanitizer did not use stable hash suffix")
     if sanitize_artifact_name("source-route/question one") != "source-route~2Fquestion~20one":
         fail("artifact name sanitizer changed the canonical byte mapping")
+
+
+def self_test_revision_admission_consistency() -> None:
+    """Changing a mirrored field or rehashing inconsistent sides cannot grant credit."""
+    head, merge = "3" * 64, "5" * 64
+    text = (
+        "ub-review.revision-identity.v1\nsemantics=merge_result\n"
+        f"base={'1' * 64} {'2' * 64}\nhead={head} {'4' * 64}\n"
+        f"reviewed={merge} {'6' * 64}\nmerge={merge} {'6' * 64}\n"
+        f"changed_paths={'a' * 64}\ndiff={'b' * 64}\n"
+    )
+    valid = {
+        "schema": REVISION_ADMISSION_SCHEMA,
+        "identity_canonical": text,
+        "identity_digest": _recompute_identity_digest(text),
+        "semantics": "merge_result",
+        "reviewed_commit_oid": merge,
+        "pr_head_commit": head,
+        "worktree_dirty": False,
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        path = root / "input/revision-admission.json"
+        write_self_test_json(path, valid)
+        expected = {"digest": valid["identity_digest"], "semantics": "merge_result",
+                    "reviewed_commit": merge}
+        if load_revision_binding(root) != expected:
+            fail("valid SHA-256 merge did not join the reviewed commit")
+
+        def reject(label: str, token: str) -> None:
+            expect_self_test_failure(label, token, lambda: load_revision_binding(root))
+
+        for key, value, token in [
+            ("pr_head_commit", merge, "[stale_revision]"),
+            ("pr_head_commit", None, "[stale_revision]"),
+            ("semantics", "candidate_head", "[semantics_mismatch]"),
+        ]:
+            write_self_test_json(path, {**valid, key: value})
+            reject(f"contradictory {key}", token)
+        path.write_text('{"pr_head_commit":null,' + json.dumps(valid)[1:], encoding="utf-8")
+        reject("duplicate PR head", "revision-admission duplicate JSON key")
+
+        for malformed, token in [
+            (text.rstrip(), "[missing_strong_binding]"),
+            (text + f"head={head} {'4' * 64}\n", "[missing_strong_binding]"),
+            (text.replace("base=", "head="), "[missing_strong_binding]"),
+            (text.replace("1" * 64, "0" * 64), "[missing_strong_binding]"),
+            (text.replace("2" * 64, "2" * 40), "[missing_strong_binding]"),
+            (text.replace("4" * 64, "g" * 64), "[missing_strong_binding]"),
+            (text.replace("6" * 64, "9" * 64, 1), "[semantics_mismatch]"),
+            (text.replace("merge_result", "candidate_head"), "[semantics_mismatch]"),
+            (text.replace("a" * 64, "a" * 63), "[bad_tree_diff_digest]"),
+        ]:
+            write_self_test_json(path, {
+                **valid, "identity_canonical": malformed,
+                "identity_digest": _recompute_identity_digest(malformed),
+            })
+            reject("rehash of malformed canonical identity", token)
+        write_self_test_json(path, valid)
+        if load_revision_binding(root) != expected:
+            fail("restored merge identity no longer joins")
 
 
 def self_test_revision_binding_enforcement() -> None:
@@ -16851,6 +16945,7 @@ def run_self_tests() -> None:
     require_run_mode("intelligent-ci", "self-test intelligent-ci mode")
     self_test_claim_graph_contract()
     self_test_revision_binding_enforcement()
+    self_test_revision_admission_consistency()
     self_test_task_ledger_contract()
     self_test_task_ledger_receipt_links()
     self_test_artifact_only_post_receipt_contract()

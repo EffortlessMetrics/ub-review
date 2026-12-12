@@ -515,18 +515,36 @@ pub(crate) fn admit_revision(
 
 impl RevisionAdmission {
     /// Re-validates the stored canonical identity on read paths.
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<RevisionIdentity> {
         if self.schema != REVISION_ADMISSION_SCHEMA {
             bail!("unsupported revision admission schema `{}`", self.schema);
         }
         let parsed = RevisionIdentity::from_canonical(&self.identity_canonical)?;
-        if parsed.identity_digest() != self.identity_digest {
+        let expected = parsed.revision_ref();
+        if expected.digest != self.identity_digest {
             bail!("revision admission digest does not match its canonical identity");
         }
         if parsed.canonical_form() != self.identity_canonical {
             bail!("revision admission canonical form is not normalized");
         }
-        Ok(())
+        if self.semantics != expected.semantics
+            || self.reviewed_commit_oid != expected.reviewed_commit
+        {
+            bail!(
+                "revision admission semantics or reviewed commit disagree with canonical identity"
+            );
+        }
+        match self.pr_head_commit.as_deref() {
+            Some(head) if head != parsed.candidate_head_commit() => {
+                bail!("revision admission PR head disagrees with canonical identity")
+            }
+            None if self.semantics == ReviewSemantics::MergeResult.as_str() => {
+                bail!("merge-result admission requires the PR head")
+            }
+            // Legacy candidate-head admissions can omit the redundant PR label.
+            _ => {}
+        }
+        Ok(parsed)
     }
 }
 
@@ -1415,6 +1433,39 @@ mod tests {
             crate::RevisionRef::from_admission(&again).digest,
             merge_ref.digest
         );
+        Ok(())
+    }
+
+    #[test]
+    fn admission_rejects_each_mirrored_field_that_disagrees_with_identity() -> Result<()> {
+        let repo = init_repo()?;
+        let (base, head) = divergent_commits(&repo)?;
+        let merge = synthetic_merge(&repo, &base, &head)?;
+        let admission = admit_revision(
+            repo.root(),
+            &base,
+            &merge,
+            Some(&head),
+            &files_vec(),
+            &sample_patch(),
+        )?;
+        admission.validate()?;
+        let mut accepted = Vec::new();
+        for (field, value) in [
+            ("semantics", serde_json::json!("candidate_head")),
+            ("reviewed_commit_oid", serde_json::json!(head)),
+            ("pr_head_commit", serde_json::json!(merge)),
+            ("pr_head_commit", serde_json::Value::Null),
+            ("identity_digest", serde_json::json!("a".repeat(64))),
+        ] {
+            let mut wire = serde_json::to_value(&admission)?;
+            wire[field] = value;
+            let changed: RevisionAdmission = serde_json::from_value(wire)?;
+            if changed.validate().is_ok() {
+                accepted.push(field);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted altered fields: {accepted:?}");
         Ok(())
     }
 
