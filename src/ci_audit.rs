@@ -1007,6 +1007,7 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                 let first_field = index + 1;
                 let mut cursor = first_field;
                 let mut in_steps = false;
+                let (mut flow_step, mut nested_flow) = (false, false);
                 let (mut item_column, mut field_column) = (None, None);
                 let mut quoted_lines = 0..0;
                 while cursor < lines.len() && lines[cursor].0 > expected {
@@ -1031,7 +1032,31 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                         && let Some(field) =
                             ci_yaml_step_field((*indent, line), &mut item_column, &mut field_column)
                     {
-                        field
+                        // A flat flow mapping has no fixed field column. Stop
+                        // admitting fields at a nested collection until the next
+                        // step, so an input named uses cannot become an action.
+                        let field = if line.starts_with('-') {
+                            let flow = field.strip_prefix('{');
+                            flow_step = flow.is_some();
+                            nested_flow = false;
+                            flow.unwrap_or(field).trim_start()
+                        } else {
+                            field
+                        };
+                        if flow_step {
+                            field_column = None;
+                            nested_flow |= field.split(',').any(|entry| {
+                                let value = entry.split_once(':').map_or(entry, |(_, value)| value);
+                                ci_yaml_node_value(value).starts_with(['{', '['])
+                            });
+                            if nested_flow {
+                                cursor += 1;
+                                continue;
+                            }
+                            field.trim_end_matches([',', '}']).trim_end()
+                        } else {
+                            field
+                        }
                     } else {
                         cursor += 1;
                         continue;
