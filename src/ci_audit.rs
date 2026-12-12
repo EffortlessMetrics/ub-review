@@ -489,20 +489,57 @@ pub(crate) fn ci_yaml_step_field<'a>(
     (indent > item && *field_column.get_or_insert(indent) == indent).then_some(line)
 }
 
-fn ci_yaml_quote_closes_on_line(value: &str, quote: char) -> bool {
-    let mut characters = value.chars().peekable();
-    while let Some(character) = characters.next() {
+pub(crate) fn ci_yaml_after_quote(value: &str, quote: char) -> Option<&str> {
+    let mut characters = value.chars();
+    loop {
+        let character = characters.next()?;
         if quote == '"' && character == '\\' {
-            characters.next();
+            characters.next()?;
         } else if character == quote {
-            if quote == '\'' && characters.peek() == Some(&quote) {
-                characters.next();
+            let rest = characters.as_str();
+            if let ('\'', Some(tail)) = (quote, rest.strip_prefix('\'')) {
+                characters = tail.chars();
             } else {
-                return true;
+                return Some(rest);
             }
         }
     }
-    false
+}
+
+/// Find the last flat entry on this line for quoted continuation tracking.
+/// Only a comma outside a scalar separates fields. Stop at nested values.
+pub(crate) fn ci_yaml_flow_tail(mut field: &str) -> Option<&str> {
+    loop {
+        field = field.trim_start();
+        if field.starts_with('#') {
+            return Some("");
+        }
+        let entry = field.split_once(':');
+        let value = ci_yaml_node_value(entry.map_or(field, |(_, value)| value));
+        if value.starts_with(['{', '[']) {
+            return None;
+        }
+        // No more values can start here. Avoid rescanning a keyless suffix
+        // for a colon after each comma.
+        if entry.is_none() {
+            return Some(field);
+        }
+        let rest = if let Some(quote @ ('\'' | '"')) = value.chars().next() {
+            let Some(rest) = ci_yaml_after_quote(&value[quote.len_utf8()..], quote) else {
+                return Some(field);
+            };
+            rest
+        } else {
+            value
+        };
+        let Some(segment) = rest.split_inclusive(',').next() else {
+            return Some(field);
+        };
+        if !ci_yaml_strip_comment(segment).ends_with(',') {
+            return Some(field);
+        }
+        field = &rest[segment.len()..];
+    }
 }
 
 /// Count continuation lines for a quoted mapping value. The raw source is
@@ -523,11 +560,11 @@ pub(crate) fn ci_yaml_quoted_continuation(raw_field: &str, following_lines: &[&s
     else {
         return 0;
     };
-    if ci_yaml_quote_closes_on_line(&value[quote.len_utf8()..], quote) {
+    if ci_yaml_after_quote(&value[quote.len_utf8()..], quote).is_some() {
         return 0;
     }
     for (index, line) in following_lines.iter().enumerate() {
-        if ci_yaml_quote_closes_on_line(line, quote) {
+        if ci_yaml_after_quote(line, quote).is_some() {
             return index + 1;
         }
     }
@@ -1007,6 +1044,7 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                 let first_field = index + 1;
                 let mut cursor = first_field;
                 let mut in_steps = false;
+                let (mut flow_step, mut nested_flow) = (false, false);
                 let (mut item_column, mut field_column) = (None, None);
                 let mut quoted_lines = 0..0;
                 while cursor < lines.len() && lines[cursor].0 > expected {
@@ -1017,6 +1055,7 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                         cursor += 1;
                         continue;
                     }
+                    let mut raw_field = raw_lines[source_index];
                     let job_field = ci_yaml_job_field(lines[first_field].0, line, *indent);
                     let body = if job_field {
                         in_steps = line.split_once(':').is_some_and(|(key, _)| {
@@ -1031,14 +1070,39 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                         && let Some(field) =
                             ci_yaml_step_field((*indent, line), &mut item_column, &mut field_column)
                     {
-                        field
+                        // A flat flow mapping has no fixed field column. Stop
+                        // admitting fields at a nested collection until the next
+                        // step, so an input named uses cannot become an action.
+                        let field = if line.starts_with('-') {
+                            let flow = field.strip_prefix('{');
+                            flow_step = flow.is_some();
+                            nested_flow = false;
+                            flow.unwrap_or(field).trim_start()
+                        } else {
+                            field
+                        };
+                        if flow_step {
+                            field_column = None;
+                            // Read the unstripped suffix. An escaped quote followed by
+                            // '#' in an earlier value can hide a later quoted value.
+                            let raw_flow = &raw_field[*indent + line.len() - field.len()..];
+                            let Some(tail) = ci_yaml_flow_tail(raw_flow).filter(|_| !nested_flow)
+                            else {
+                                nested_flow = true;
+                                cursor += 1;
+                                continue;
+                            };
+                            raw_field = tail;
+                            field.trim_end_matches([',', '}']).trim_end()
+                        } else {
+                            field
+                        }
                     } else {
                         cursor += 1;
                         continue;
                     };
                     let start = source_index + 1;
-                    let continuation =
-                        ci_yaml_quoted_continuation(raw_lines[source_index], &raw_lines[start..]);
+                    let continuation = ci_yaml_quoted_continuation(raw_field, &raw_lines[start..]);
                     quoted_lines = start..start + continuation;
                     if let Some((key, rest)) = body.split_once(':')
                         && matches!(

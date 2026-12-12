@@ -599,6 +599,45 @@ fn ci_yaml_step_field_distinguishes_nested_inputs_and_bare_items() {
 }
 
 #[test]
+fn ci_yaml_after_quote_skips_escaped_delimiters() {
+    assert_eq!(ci_yaml_after_quote("echo ''quoted''", '\''), None);
+    assert_eq!(ci_yaml_after_quote(r#"echo \"quoted\""#, '"'), None);
+    assert_eq!(
+        ci_yaml_after_quote("Build''s', run: 'echo", '\''),
+        Some(", run: 'echo")
+    );
+    assert_eq!(
+        ci_yaml_after_quote(r#"Build\" # demo", run:"#, '"'),
+        Some(", run:")
+    );
+}
+
+#[test]
+fn ci_yaml_flow_tail_respects_quotes_escapes_and_nested_values() {
+    assert_eq!(ci_yaml_flow_tail("x, y, z"), Some("x, y, z"));
+    assert_eq!(ci_yaml_flow_tail("["), None);
+    assert_eq!(ci_yaml_flow_tail("name: 'Build, [Review]',"), Some(""));
+    assert_eq!(
+        ci_yaml_flow_tail("name: Demo, # note: [ignore], run: 'draft"),
+        Some("")
+    );
+    assert_eq!(
+        ci_yaml_flow_tail("name: Demo # note, run: 'draft"),
+        Some("name: Demo # note, run: 'draft")
+    );
+    assert_eq!(
+        ci_yaml_flow_tail("name: 'Build''s, [Review]', run: 'echo"),
+        Some("run: 'echo")
+    );
+    assert_eq!(
+        ci_yaml_flow_tail(r#"name: "Build\", [Review]", run: "echo \"quoted\""#),
+        Some(r#"run: "echo \"quoted\""#)
+    );
+    assert_eq!(ci_yaml_flow_tail("name: Demo, with: {"), None);
+    assert_eq!(ci_yaml_flow_tail("name: 'Demo, test', with: &args ["), None);
+}
+
+#[test]
 fn ci_yaml_quoted_continuation_resumes_after_the_closing_quote() {
     assert_eq!(
         ci_yaml_quoted_continuation("- run: \"echo \\\" # example\"", &["uses: next"]),
