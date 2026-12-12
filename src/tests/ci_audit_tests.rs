@@ -536,6 +536,129 @@ jobs:
 }
 
 #[test]
+fn ci_yaml_job_field_keeps_indentless_step_sequences() -> Result<()> {
+    assert!(ci_yaml_job_field(4, "steps:", 4));
+    assert!(!ci_yaml_job_field(4, "- uses: example/action@v1", 4));
+    assert!(!ci_yaml_job_field(4, "timeout-minutes: 5", 6));
+    let scan = scan_workflow_text(
+        ".github/workflows/review.yml",
+        "jobs:\n  review:\n    steps:\n    - uses: example/action@v1\n      timeout-minutes: 5\n    timeout-minutes: 25\n",
+    );
+    let review = scan.yaml_jobs.first().context("review job")?;
+    assert_eq!(review.uses, ["example/action@v1"]);
+    assert_eq!(review.timeout_minutes, Some(25));
+    Ok(())
+}
+
+#[test]
+fn ci_yaml_step_field_distinguishes_nested_inputs_and_bare_items() {
+    let (mut item_column, mut field_column) = (None, None);
+    assert_eq!(
+        ci_yaml_step_field((6, "-"), &mut item_column, &mut field_column),
+        Some("")
+    );
+    assert_eq!((item_column, field_column), (Some(6), None));
+    assert_eq!(
+        ci_yaml_step_field((8, "with:"), &mut item_column, &mut field_column),
+        Some("with:")
+    );
+    assert_eq!(
+        ci_yaml_step_field((10, "uses: nested"), &mut item_column, &mut field_column),
+        None
+    );
+    assert_eq!(
+        ci_yaml_step_field((8, "uses: action"), &mut item_column, &mut field_column),
+        Some("uses: action")
+    );
+    assert_eq!(
+        ci_yaml_step_field((6, "- &step"), &mut item_column, &mut field_column),
+        Some("")
+    );
+    assert_eq!(
+        ci_yaml_step_field((10, "uses: deeper"), &mut item_column, &mut field_column),
+        Some("uses: deeper")
+    );
+    assert_eq!((item_column, field_column), (Some(6), Some(10)));
+    assert_eq!(
+        ci_yaml_step_field((6, "- run: |"), &mut item_column, &mut field_column),
+        Some("run: |")
+    );
+    assert_eq!(
+        ci_yaml_step_field((10, "- uses: fake"), &mut item_column, &mut field_column),
+        None
+    );
+    assert_eq!(
+        ci_yaml_step_field(
+            (6, "- &step name: Review"),
+            &mut item_column,
+            &mut field_column
+        ),
+        Some("name: Review")
+    );
+    assert_eq!((item_column, field_column), (Some(6), Some(8)));
+}
+
+#[test]
+fn ci_yaml_quoted_continuation_resumes_after_the_closing_quote() {
+    assert_eq!(
+        ci_yaml_quoted_continuation("- run: \"echo \\\" # example\"", &["uses: next"]),
+        0
+    );
+    assert_eq!(
+        ci_yaml_quoted_continuation("- &step # note: 'draft", &["uses: next"]),
+        0
+    );
+    assert_eq!(
+        ci_yaml_quoted_continuation("- run: 'echo'", &["uses: next"]),
+        0
+    );
+    assert_eq!(
+        ci_yaml_quoted_continuation(
+            "- run: &script 'echo",
+            &["    test''s echo", "  # finish'", "uses: next"]
+        ),
+        2
+    );
+    let following_lines = ["  \\\"example\\\"", " uses: unfinished", "  end"];
+    assert_eq!(
+        ci_yaml_quoted_continuation("- run: \"echo", &following_lines),
+        following_lines.len()
+    );
+}
+
+#[test]
+fn ci_workflow_scan_distinguishes_anchored_actions_from_job_fields() -> Result<()> {
+    let scan = scan_workflow_text(
+        ".github/workflows/review.yml",
+        r"jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    &label steps:
+      - &review_step
+          name: Review
+          timeout-minutes: 5
+          uses: &review_ref EffortlessMetrics/ub-review@v1
+      - &other_step uses: !!str 'actions/checkout@v4'
+      - run: |
+          - uses: example/script-text@v1
+          timeout-minutes: 1
+  reusable:
+    uses: './.github/workflows/other.yml'
+",
+    );
+    let review = scan.yaml_jobs.first().context("review job")?;
+    assert_eq!(review.timeout_minutes, Some(60));
+    assert_eq!(review.name, None);
+    assert_eq!(
+        review.uses,
+        ["EffortlessMetrics/ub-review@v1", "actions/checkout@v4"]
+    );
+    assert_eq!(scan.yaml_jobs[1].uses, ["./.github/workflows/other.yml"]);
+    Ok(())
+}
+
+#[test]
 fn ci_workflow_scan_extracts_literal_matrix_size_with_gaps() -> Result<()> {
     let scan = crate::scan_workflow_text(".github/workflows/matrix.yml", CI_MATRIX_WORKFLOW);
     let test = scan

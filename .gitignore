@@ -3,3 +3,6 @@
 .DS_Store
 *.log
 .wt/
+
+# Python verifier and regression imports
+/scripts/__pycache__/

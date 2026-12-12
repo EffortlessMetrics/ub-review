@@ -2831,7 +2831,7 @@ struct ProviderPreflightReceipt {
     cache_usage: ModelCacheUsage,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct ModelEvidenceIssue {
     lane: String,
     provider: String,
@@ -3999,15 +3999,15 @@ struct ModelLaneTaskResult {
     result: Result<ModelCallOutcome<LaneModelOutput>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 enum ReviewBodyAudience {
     PullRequest,
-    Artifact,
+    Artifact(ModelMode),
 }
 
 impl ReviewBodyAudience {
     fn include_successful_lane_table(self) -> bool {
-        matches!(self, Self::Artifact)
+        matches!(self, Self::Artifact(_))
     }
 }
 
@@ -5280,6 +5280,13 @@ fn write_review_artifacts(
 ) -> Result<GateOutcome> {
     let review_dir = out.join("review");
     fs::create_dir_all(&review_dir)?;
+    // Broker passes merge decisions within this run. A symbolic head such
+    // as HEAD cannot distinguish a previous invocation in the same output.
+    if let Err(error) = fs::remove_file(review_dir.join("proof_portfolio.json"))
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(error).context("clear previous proof portfolio");
+    }
     // Order 8 (#678): cross-lane message queue — the lossless working-memory
     // surface the reporter (Order 9) reads from. Sibling to the event log.
     let message_log = MessageLog::open(&review_dir.join("messages.ndjson"))?;
@@ -5352,9 +5359,12 @@ fn write_review_artifacts(
     // Sensor evidence issues are collected after the late-phase join below
     // (#325): collecting here would misread still-running late sensors as
     // missing evidence.
+    // Off still has configured lane receipts. None of those initial skips owes output.
     let mut missing_or_failed_model_evidence = model_lanes
         .iter()
-        .filter(|receipt| is_model_receipt_evidence_issue(receipt))
+        .filter(|receipt| {
+            !matches!(args.model_mode, ModelMode::Off) && is_model_receipt_evidence_issue(receipt)
+        })
         .map(model_issue_from_receipt)
         .collect::<Vec<_>>();
     let mut summary_only_findings = Vec::new();
@@ -5604,6 +5614,7 @@ fn write_review_artifacts(
             args,
             box_state,
             run_started,
+            &seeded_proof_requests,
             impact_plan_ref,
             proof_task_ledger,
         )?;
@@ -7936,6 +7947,89 @@ mod tests {
             packet.contains("- `ast-grep`: `ok`"),
             "fast routed sensor still renders its receipt status: {packet}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn lane_packet_quiet_specialist_preserves_required_receipt_failure() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let out = temp.path();
+        let mut sensor = sensor_plan("ast-grep", "ast-grep", true);
+        sensor.required = true;
+        let plan = test_plan(vec![sensor]);
+        let lane = LanePlan {
+            id: "tests".to_owned(),
+            role: "test oracle".to_owned(),
+            model: "custom:test".to_owned(),
+            model_display: "test model".to_owned(),
+            receives: vec!["ast-grep".to_owned()],
+            focus: "test focus".to_owned(),
+        };
+        let sensor_dir = out.join("sensors/ast-grep");
+        fs::create_dir_all(&sensor_dir)?;
+        let receipt_path = sensor_dir.join("ub-review-sensor-status.json");
+        let event_log = EventLog::open(&out.join("events.ndjson"))?;
+
+        let (output, degraded) = crate::parse_lane_model_output_or_degrade(
+            r#"{"findings":[],"proof_intents":[],"internal_audit":{"surfaces_checked":["src/lib.rs"]}}"#,
+            &out.join("content.json"),
+        )?;
+        assert!(!degraded);
+        let audit = output
+            .internal_audit
+            .ok_or_else(|| anyhow::anyhow!("missing private audit"))?;
+        assert_eq!(audit.surfaces_checked, ["src/lib.rs"]);
+        assert!(output.summary.is_none());
+        assert!(output.inline_comments.is_empty());
+        assert!(output.candidate_findings.is_empty());
+        assert!(output.summary_only_findings.is_empty());
+        assert!(output.observations.is_empty());
+        assert!(output.failed_objections.is_empty());
+        assert!(output.proof_requests.is_empty());
+        assert!(output.proof_intents.is_empty());
+
+        for (status, reason, required_gap) in [
+            ("ok", "completed", false),
+            ("failed", "tool exited unsuccessfully", true),
+        ] {
+            let receipt = serde_json::to_vec(&serde_json::json!({
+                "sensor": "ast-grep",
+                "status": status,
+                "reason": reason,
+            }))?;
+            fs::write(&receipt_path, &receipt)?;
+            super::write_lane_packets(
+                out,
+                &test_diff(),
+                &plan,
+                std::slice::from_ref(&lane),
+                &test_pr_thread_context(),
+                &event_log,
+            )?;
+            let packet = fs::read_to_string(out.join("lanes/tests.md"))?;
+            assert!(packet.contains(&format!("- `ast-grep`: `{status}`")));
+            assert_eq!(fs::read(&receipt_path)?, receipt);
+            let issues = crate::collect_sensor_evidence_issues(out, &plan);
+            assert_eq!(
+                super::has_required_sensor_evidence_gap(&plan, &issues),
+                required_gap
+            );
+            assert_eq!(issues.len(), usize::from(required_gap));
+
+            let (_, instructions) = packet
+                .split_once("## Required output shape\n\n")
+                .ok_or_else(|| anyhow::anyhow!("missing lane packet output instructions"))?;
+            assert_eq!(
+                instructions,
+                concat!(
+                    "Start inline comments for this lane with `[tests]`. ",
+                    "When no actionable finding or material proof question remains, return empty public arrays. ",
+                    "Use `proof_intents` for material proof questions. ",
+                    "Record checked surfaces, rejected hypotheses, and uncertainty that does not warrant proof only in `internal_audit`. ",
+                    "Do not infer safety from missing or failed sensor receipts.\n",
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -17577,9 +17671,12 @@ index 1111111..2222222 100644
             &[] as &[Observation],
             &[] as &[ProofReceipt],
             60_000,
-            ReviewBodyAudience::Artifact,
+            ReviewBodyAudience::Artifact(ModelMode::Auto),
         );
 
+        assert!(body.contains("no actionable inline or summary-only findings"));
+        assert_eq!(body.find("No usable model lane output"), None);
+        assert_eq!(body.find("Model review was disabled"), None);
         assert!(body.contains("## Model lanes"));
         assert!(body.contains("Lane: `ub-memory-lifetime`"));
         assert!(body.contains("Provider: `minimax`"));
@@ -18759,6 +18856,98 @@ index 1111111..2222222 100644
         assert!(!body.contains("oracle lane transcript"));
         assert!(!body.contains("red/green lane transcript"));
         assert!(!has_standalone_approval_line(&body));
+    }
+
+    #[test]
+    fn artifact_review_preserves_missing_or_failed_proof_receipts() {
+        let render = |receipts: &[ProofReceipt]| {
+            render_review_body(
+                "shared-context",
+                &test_plan(Vec::new()),
+                &test_diff(),
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                receipts,
+                60_000,
+                ReviewBodyAudience::Artifact(ModelMode::Auto),
+            )
+        };
+        assert!(render(&[]).contains("## Missing or failed evidence\n\n- None recorded."));
+        let passing = test_proof_receipt("head_passed", "passed");
+        assert!(render(&[passing]).contains("## Missing or failed evidence\n\n- None recorded."));
+        for result in [
+            "head_failed",
+            "timed_out",
+            "skipped_budget",
+            "non_discriminating",
+        ] {
+            for stamped in [false, true] {
+                let mut receipt = test_proof_receipt(result, "failed");
+                receipt.id = "proof-artifact-gap".to_owned();
+                receipt.commands[0].exit_code = Some(1);
+                if result == "timed_out" {
+                    receipt.commands[0].status = "timed_out".to_owned();
+                    receipt.commands[0].exit_code = None;
+                }
+                if stamped {
+                    receipt.revision = Some(super::RevisionRef {
+                        digest: "a".repeat(64),
+                        semantics: "merge_result".to_owned(),
+                        reviewed_commit: "b".repeat(40),
+                    });
+                }
+                let public_body = render_review_body(
+                    "shared-context",
+                    &test_plan(Vec::new()),
+                    &test_diff(),
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    std::slice::from_ref(&receipt),
+                    60_000,
+                    ReviewBodyAudience::PullRequest,
+                );
+                if result == "head_failed" {
+                    assert!(
+                        public_body
+                            .contains("Needs focused proof failure resolved before upstream.")
+                    );
+                    assert!(public_body.contains("Focused HEAD proof failed (exit 1)"));
+                    assert!(!public_body.contains(&receipt.id));
+                    assert!(!public_body.contains("revision"));
+                } else {
+                    // An optional, unlinked unavailable proof stays artifact-only.
+                    assert!(public_body.is_empty());
+                }
+                let body = render(std::slice::from_ref(&receipt));
+                assert!(
+                    !body.contains("## Missing or failed evidence\n\n- None recorded."),
+                    "{result}: {body}"
+                );
+                assert!(body.contains("review/proof_receipts.json#proof-artifact-gap"));
+                assert!(body.contains(&format!("`{result}`")));
+                if let Some(revision) = &receipt.revision {
+                    assert!(body.contains(&revision.digest));
+                    assert!(body.contains(&revision.reviewed_commit));
+                    assert!(body.contains(&revision.semantics));
+                } else {
+                    assert!(body.contains("revision unrecorded"));
+                    assert!(body.contains("legacy base `origin/main`, head `HEAD`"));
+                }
+                assert_eq!(
+                    body.matches("review/proof_receipts.json#proof-artifact-gap")
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]
@@ -24778,7 +24967,7 @@ index 1111111..2222222 100644
             &[] as &[Observation],
             &[] as &[ProofReceipt],
             1_000,
-            ReviewBodyAudience::Artifact,
+            ReviewBodyAudience::Artifact(ModelMode::Auto),
         );
 
         assert!(body.len() <= 1_000);

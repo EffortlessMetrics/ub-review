@@ -224,14 +224,10 @@ fn enable_directory_config_preserves_validation_precedence() -> Result<()> {
     Ok(())
 }
 
-const NEUTRAL_WORKFLOW_PATH: &str = ".github/workflows/review.yml";
-const PINNED_ACTION: &str = "EffortlessMetrics/ub-review@0123456789abcdef0123456789abcdef01234567";
-
 fn prepare_workflow(root: &Path, path: &str, contents: &str) -> Result<()> {
     prepare_source(root)?;
     fs::create_dir_all(root.join(".github/workflows"))?;
-    fs::write(root.join(path), contents)?;
-    Ok(())
+    fs::write(root.join(path), contents).context("write fixture workflow")
 }
 
 fn review_workflow(steps: &str) -> String {
@@ -249,47 +245,76 @@ fn enable_refuses_existing_action_under_neutral_workflow_name_before_resolving()
         RESOLVER_CALLS.fetch_add(1, Ordering::Relaxed);
         offline_release()
     };
-    let temp = tempfile::tempdir()?;
-    let root = temp.path();
-    let contents = review_workflow(&format!("      - uses: '{PINNED_ACTION}' # pinned\n"));
-    prepare_workflow(root, NEUTRAL_WORKFLOW_PATH, &contents)?;
-    let scans = scan_local_workflows(root)?;
-    anyhow::ensure!(matches!(
-        scans.as_slice(),
-        [scan] if scan.path == NEUTRAL_WORKFLOW_PATH
-            && matches!(scan.yaml_jobs.as_slice(), [job] if job.uses == [PINNED_ACTION])
-    ));
-    let before = inventory(root)?;
-    for _ in 0..2 {
-        let result = cmd_enable_with_resolver(args(root, false, false), resolve);
-        let paths = inventory(root)?;
-        let message = result.as_ref().err().map(ToString::to_string);
-        anyhow::ensure!(
-            message
-                .as_deref()
-                .is_some_and(|message| message.contains(NEUTRAL_WORKFLOW_PATH)
-                    && message.contains("--force"))
-                && RESOLVER_CALLS.load(Ordering::Relaxed) == 0
-                && paths == before
-                && !root.join(WORKFLOW_RELATIVE_PATH).exists()
-                && !root.join(CONFIG_RELATIVE_PATH).exists(),
-            "expected pre-resolver refusal for {NEUTRAL_WORKFLOW_PATH}, got {result:?}, {} resolver calls, paths {paths:?}",
-            RESOLVER_CALLS.load(Ordering::Relaxed),
-        );
-        anyhow::ensure!(fs::read(root.join(NEUTRAL_WORKFLOW_PATH))? == contents.as_bytes());
-        anyhow::ensure!(fs::read(root.join("src/lib.rs"))? == SOURCE);
+    let pinned_action = "EffortlessMetrics/ub-review@0123456789abcdef0123456789abcdef01234567";
+    let neutral_path = ".github/workflows/review.yml";
+    for step in [
+        format!("      - uses: '{pinned_action}' # pinned\n"),
+        format!("      - name: Review\n        'uses' : {pinned_action}\n"),
+        format!("      - &review_step\n          uses: {pinned_action}\n"),
+        format!("      - &step # note: 'draft\n        uses: {pinned_action}\n"),
+        format!("      - &label name: Review\n        uses: {pinned_action}\n"),
+        format!("      - name: Review\n        &action uses: {pinned_action}\n"),
+        format!("      - &review_step uses: {pinned_action}\n"),
+        format!("      - uses: &review_ref {pinned_action}\n"),
+        format!("      - uses: !!str &review_ref '{pinned_action}'\n"),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let contents = review_workflow(&step);
+        prepare_workflow(root, neutral_path, &contents)?;
+        let scans = scan_local_workflows(root)?;
+        anyhow::ensure!(matches!(
+            scans.as_slice(),
+            [scan] if scan.path == neutral_path
+                && matches!(scan.yaml_jobs.as_slice(), [job] if job.uses == [pinned_action])
+        ));
+        let before = inventory(root)?;
+        for _ in 0..2 {
+            let result = cmd_enable_with_resolver(args(root, false, false), resolve);
+            let paths = inventory(root)?;
+            let message = result.as_ref().err().map(ToString::to_string);
+            anyhow::ensure!(
+                message.as_deref().is_some_and(
+                    |message| message.contains(neutral_path) && message.contains("--force")
+                ) && RESOLVER_CALLS.load(Ordering::Relaxed) == 0
+                    && paths == before
+                    && !root.join(WORKFLOW_RELATIVE_PATH).exists()
+                    && !root.join(CONFIG_RELATIVE_PATH).exists(),
+                "expected pre-resolver refusal for {neutral_path}, got {result:?}, {} resolver calls, paths {paths:?}",
+                RESOLVER_CALLS.load(Ordering::Relaxed),
+            );
+            anyhow::ensure!(fs::read(root.join(neutral_path))? == contents.as_bytes());
+            anyhow::ensure!(fs::read(root.join("src/lib.rs"))? == SOURCE);
+        }
     }
     Ok(())
 }
 
 #[test]
 fn enable_permits_unrelated_workflow_with_action_mentions() -> Result<()> {
+    let neutral_path = ".github/workflows/review.yml";
+    let pinned_action = "EffortlessMetrics/ub-review@0123456789abcdef0123456789abcdef01234567";
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let contents = review_workflow(&format!(
-        "      # uses: {PINNED_ACTION}\n      - uses: other/ub-review@v1\n        with:\n          uses: {PINNED_ACTION}\n      - uses: EffortlessMetrics/ub-review-extra@v1\n      - run: |\n          cat <<'EOF'\n          uses: {PINNED_ACTION}\n          EOF\n"
+        "      # uses: {pinned_action}
+      - uses: &review_ref other/ub-review@v1
+        with:
+          uses: {pinned_action}
+      - uses: EffortlessMetrics/ub-review-extra@v1
+      - uses: *review_ref
+      - uses: &other_ref other/ub-review@v2
+      - uses: EffortlessMetrics/ub-review@
+      - uses: EffortlessMetrics/ub-review@${{{{ github.ref }}}}
+      - &label run: >-
+               uses: {pinned_action}
+      - run: |
+          cat <<'EOF'
+          uses: {pinned_action}
+          EOF
+"
     ));
-    prepare_workflow(root, NEUTRAL_WORKFLOW_PATH, &contents)?;
+    prepare_workflow(root, neutral_path, &contents)?;
     let workflow = root.join(WORKFLOW_RELATIVE_PATH);
     let config = root.join(CONFIG_RELATIVE_PATH);
 
@@ -311,59 +336,64 @@ fn enable_permits_unrelated_workflow_with_action_mentions() -> Result<()> {
     cmd_enable_with_resolver(args(root, false, false), offline_release)?;
     anyhow::ensure!(fs::read(&workflow)? == rendered_workflow);
     anyhow::ensure!(fs::read(&config)? == rendered_config);
-    anyhow::ensure!(fs::read(root.join(NEUTRAL_WORKFLOW_PATH))? == contents.as_bytes());
+    anyhow::ensure!(fs::read(root.join(neutral_path))? == contents.as_bytes());
     anyhow::ensure!(fs::read(root.join("src/lib.rs"))? == SOURCE);
     Ok(())
 }
 
 #[test]
 fn enable_permits_aligned_action_text_inside_multiline_quoted_run() -> Result<()> {
+    let neutral_path = ".github/workflows/review.yml";
+    let pinned_action = "EffortlessMetrics/ub-review@0123456789abcdef0123456789abcdef01234567";
     for quote in ['"', '\''] {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let escaped_quote = if quote == '"' { "\\\"" } else { "''" };
         let contents = review_workflow(&format!(
-            "      - run: {quote}echo {escaped_quote}text\n        uses: {PINNED_ACTION}\n        # done{quote}\n      - uses: other/ub-review@v1\n"
+            "      - run: {quote}echo {escaped_quote}text\n        uses: {pinned_action}\n        # done{quote}\n      - uses: other/ub-review@v1\n"
         ));
-        prepare_workflow(root, NEUTRAL_WORKFLOW_PATH, &contents)?;
+        prepare_workflow(root, neutral_path, &contents)?;
 
         cmd_enable_with_resolver(args(root, false, false), offline_release)?;
         let scans = scan_local_workflows(root)?;
         anyhow::ensure!(matches!(
-            scans.iter().find(|scan| scan.path == NEUTRAL_WORKFLOW_PATH),
+            scans.iter().find(|scan| scan.path == neutral_path),
             Some(scan) if matches!(scan.yaml_jobs.as_slice(), [job] if job.uses == ["other/ub-review@v1"])
         ));
         anyhow::ensure!(root.join(WORKFLOW_RELATIVE_PATH).is_file());
         anyhow::ensure!(root.join(CONFIG_RELATIVE_PATH).is_file());
-        anyhow::ensure!(fs::read(root.join(NEUTRAL_WORKFLOW_PATH))? == contents.as_bytes());
+        anyhow::ensure!(fs::read(root.join(neutral_path))? == contents.as_bytes());
     }
     Ok(())
 }
 
 #[test]
 fn enable_refuses_existing_action_under_steps_key_with_space_before_colon() -> Result<()> {
+    let neutral_path = ".github/workflows/review.yml";
+    let pinned_action = "EffortlessMetrics/ub-review@0123456789abcdef0123456789abcdef01234567";
     let temp = tempfile::tempdir()?;
     let root = temp.path();
-    let contents = review_workflow(&format!("      - uses: {PINNED_ACTION}\n"))
+    let contents = review_workflow(&format!("      - uses: {pinned_action}\n"))
         .replace("    steps:\n", "    steps :\n");
-    prepare_workflow(root, NEUTRAL_WORKFLOW_PATH, &contents)?;
+    prepare_workflow(root, neutral_path, &contents)?;
     let before = inventory(root)?;
 
     let error = cmd_enable_with_resolver(args(root, false, false), offline_release)
         .err()
         .context("steps with whitespace before the colon should still identify the action")?;
-    anyhow::ensure!(error.to_string().contains(NEUTRAL_WORKFLOW_PATH));
+    anyhow::ensure!(error.to_string().contains(neutral_path));
     anyhow::ensure!(inventory(root)? == before);
-    anyhow::ensure!(fs::read(root.join(NEUTRAL_WORKFLOW_PATH))? == contents.as_bytes());
+    anyhow::ensure!(fs::read(root.join(neutral_path))? == contents.as_bytes());
 
     cmd_enable_with_resolver(args(root, false, true), offline_release)?;
     anyhow::ensure!(root.join(WORKFLOW_RELATIVE_PATH).is_file());
-    anyhow::ensure!(fs::read(root.join(NEUTRAL_WORKFLOW_PATH))? == contents.as_bytes());
+    anyhow::ensure!(fs::read(root.join(neutral_path))? == contents.as_bytes());
     Ok(())
 }
 
 #[test]
 fn enable_existing_action_preserves_filename_config_and_force_controls() -> Result<()> {
+    let neutral_path = ".github/workflows/review.yml";
     let temp = tempfile::tempdir()?;
     let root = temp.path();
     let legacy_path = ".github/workflows/old-ub-review.yaml";
@@ -380,7 +410,7 @@ fn enable_existing_action_preserves_filename_config_and_force_controls() -> Resu
         .context("legacy workflow name should refuse enable")?;
     anyhow::ensure!(error.to_string().contains(legacy_path));
     fs::remove_file(root.join(legacy_path))?;
-    fs::write(root.join(NEUTRAL_WORKFLOW_PATH), &neutral)?;
+    fs::write(root.join(neutral_path), &neutral)?;
 
     let config = root.join(CONFIG_RELATIVE_PATH);
     fs::write(&config, "profile = \"retained\"\n")?;
@@ -396,10 +426,10 @@ fn enable_existing_action_preserves_filename_config_and_force_controls() -> Resu
     let error = cmd_enable_with_resolver(args(root, false, false), offline_release)
         .err()
         .context("existing action with a release tag should refuse enable")?;
-    anyhow::ensure!(error.to_string().contains(NEUTRAL_WORKFLOW_PATH));
+    anyhow::ensure!(error.to_string().contains(neutral_path));
 
     cmd_enable_with_resolver(args(root, false, true), offline_release)?;
     anyhow::ensure!(root.join(WORKFLOW_RELATIVE_PATH).is_file());
-    anyhow::ensure!(fs::read(root.join(NEUTRAL_WORKFLOW_PATH))? == neutral.as_bytes());
+    anyhow::ensure!(fs::read(root.join(neutral_path))? == neutral.as_bytes());
     Ok(())
 }

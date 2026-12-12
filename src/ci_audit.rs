@@ -452,6 +452,43 @@ pub(crate) fn ci_yaml_unquote(value: &str) -> String {
     unquoted.to_owned()
 }
 
+/// Skip YAML node properties on a literal value. Aliases stay unresolved.
+pub(crate) fn ci_yaml_node_value(value: &str) -> &str {
+    let mut value = value.trim_start();
+    while value.starts_with(['&', '!']) {
+        let Some((_, rest)) = value.split_once(char::is_whitespace) else {
+            return "";
+        };
+        value = rest.trim_start();
+    }
+    value
+}
+
+/// A direct job field can start a steps sequence. Only sibling items at the
+/// sequence's first column and fields at each item's mapping column count.
+pub(crate) fn ci_yaml_step_field<'a>(
+    (indent, line): (usize, &'a str),
+    item_column: &mut Option<usize>,
+    field_column: &mut Option<usize>,
+) -> Option<&'a str> {
+    if let Some(body) = line
+        .strip_prefix("- ")
+        .or_else(|| (line == "-").then_some(""))
+    {
+        if *item_column.get_or_insert(indent) != indent {
+            return None;
+        }
+        let body = body.trim_start();
+        let field = ci_yaml_node_value(body);
+        // An anchor alone defers the mapping column to the next field.
+        // Before a compact key the anchor itself starts the mapping.
+        *field_column = (!field.is_empty()).then_some(indent + line.len() - body.len());
+        return Some(field);
+    }
+    let item = (*item_column)?;
+    (indent > item && *field_column.get_or_insert(indent) == indent).then_some(line)
+}
+
 fn ci_yaml_quote_closes_on_line(value: &str, quote: char) -> bool {
     let mut characters = value.chars().peekable();
     while let Some(character) = characters.next() {
@@ -470,19 +507,15 @@ fn ci_yaml_quote_closes_on_line(value: &str, quote: char) -> bool {
 
 /// Count continuation lines for a quoted mapping value. The raw source is
 /// needed because an aligned continuation can contain both `#` and `uses:`.
-fn ci_yaml_quoted_continuation(raw_field: &str, following_lines: &[&str]) -> usize {
-    let raw_field = raw_field.trim_start();
-    let raw_field = raw_field.strip_prefix("- ").unwrap_or(raw_field);
+pub(crate) fn ci_yaml_quoted_continuation(raw_field: &str, following_lines: &[&str]) -> usize {
+    // A comment on a bare sequence marker may contain an apparent key.
+    if !ci_yaml_strip_comment(raw_field).contains(':') {
+        return 0;
+    }
     let Some((_, value)) = raw_field.split_once(':') else {
         return 0;
     };
-    let mut value = value.trim_start();
-    while value.starts_with(['&', '!']) {
-        let Some((_, rest)) = value.split_once(char::is_whitespace) else {
-            return 0;
-        };
-        value = rest.trim_start();
-    }
+    let value = ci_yaml_node_value(value);
     let Some(quote) = value
         .chars()
         .next()
@@ -493,10 +526,18 @@ fn ci_yaml_quoted_continuation(raw_field: &str, following_lines: &[&str]) -> usi
     if ci_yaml_quote_closes_on_line(&value[quote.len_utf8()..], quote) {
         return 0;
     }
-    following_lines
-        .iter()
-        .position(|line| ci_yaml_quote_closes_on_line(line, quote))
-        .map_or(following_lines.len(), |index| index + 1)
+    for (index, line) in following_lines.iter().enumerate() {
+        if ci_yaml_quote_closes_on_line(line, quote) {
+            return index + 1;
+        }
+    }
+    following_lines.len()
+}
+
+/// Indentless sequences are legal YAML. A step marker can align with the
+/// job key introducing its sequence, without starting another job field.
+pub(crate) fn ci_yaml_job_field(job_column: usize, line: &str, indent: usize) -> bool {
+    job_column == indent && !line.starts_with('-')
 }
 
 pub(crate) fn ci_yaml_inline_list(value: &str) -> Option<Vec<String>> {
@@ -963,65 +1004,57 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                 let mut uses = Vec::new();
                 let mut permissions = None;
                 let mut uses_secrets = BTreeSet::new();
-                let mut cursor = index + 1;
-                let job_field_indent = lines.get(cursor).map(|(indent, _)| *indent);
+                let first_field = index + 1;
+                let mut cursor = first_field;
                 let mut in_steps = false;
-                let mut step_item_indent = None;
-                let mut step_field_indent = None;
-                let mut quoted_through = None;
-                while cursor < lines.len() {
+                let (mut item_column, mut field_column) = (None, None);
+                let mut quoted_lines = 0..0;
+                while cursor < lines.len() && lines[cursor].0 > expected {
+                    let (indent, line) = &lines[cursor];
+                    ci_collect_secret_refs(line, &mut uses_secrets);
                     let source_index = source_indices[cursor];
-                    if quoted_through.is_some_and(|last| source_index <= last) {
-                        ci_collect_secret_refs(&lines[cursor].1, &mut uses_secrets);
+                    if quoted_lines.contains(&source_index) {
                         cursor += 1;
                         continue;
                     }
-                    let (indent, line) = &lines[cursor];
-                    if *indent <= expected {
-                        break;
-                    }
-                    let indent = *indent;
-                    let line = line.as_str();
-                    let list_item = line
-                        .strip_prefix("- ")
-                        .or_else(|| (line == "-").then_some(""));
-                    let body = list_item.unwrap_or(line);
-                    let job_field = job_field_indent == Some(indent) && list_item.is_none();
-                    if job_field {
+                    let job_field = ci_yaml_job_field(lines[first_field].0, line, *indent);
+                    let body = if job_field {
                         in_steps = line.split_once(':').is_some_and(|(key, _)| {
-                            matches!(key.trim_end(), "steps" | "'steps'" | "\"steps\"")
+                            matches!(
+                                ci_yaml_node_value(key.trim_end()),
+                                "steps" | "'steps'" | "\"steps\""
+                            )
                         });
-                        step_item_indent = None;
-                        step_field_indent = None;
-                    }
-                    // Only job and step mapping keys can call actions or reusable
-                    // workflows. A nested input or script can spell `uses:` too.
-                    let step_field = if in_steps
-                        && list_item.is_some()
-                        && step_item_indent.is_none_or(|item| item == indent)
-                    {
-                        step_item_indent = Some(indent);
-                        let field = body.trim_start();
-                        step_field_indent =
-                            (!field.is_empty()).then_some(indent + line.len() - field.len());
-                        true
+                        (item_column, field_column) = (None, None);
+                        line.as_str()
                     } else if in_steps
-                        && list_item.is_none()
-                        && step_item_indent.is_some_and(|item| indent > item)
+                        && let Some(field) =
+                            ci_yaml_step_field((*indent, line), &mut item_column, &mut field_column)
                     {
-                        *step_field_indent.get_or_insert(indent) == indent
+                        field
                     } else {
-                        false
+                        cursor += 1;
+                        continue;
                     };
-                    let mapping_field = job_field || step_field;
-                    if mapping_field {
-                        let continuation = ci_yaml_quoted_continuation(
-                            raw_lines[source_index],
-                            &raw_lines[source_index + 1..],
-                        );
-                        quoted_through = (continuation > 0).then_some(source_index + continuation);
+                    let start = source_index + 1;
+                    let continuation =
+                        ci_yaml_quoted_continuation(raw_lines[source_index], &raw_lines[start..]);
+                    quoted_lines = start..start + continuation;
+                    if let Some((key, rest)) = body.split_once(':')
+                        && matches!(
+                            ci_yaml_node_value(key.trim_end()),
+                            "uses" | "'uses'" | "\"uses\""
+                        )
+                    {
+                        let reference = ci_yaml_unquote(ci_yaml_node_value(rest));
+                        if !reference.is_empty() {
+                            uses.push(reference);
+                        }
                     }
-                    ci_collect_secret_refs(body, &mut uses_secrets);
+                    if !job_field {
+                        cursor += 1;
+                        continue;
+                    }
                     if let Some(rest) = body.strip_prefix("runs-on:") {
                         let (items, next) = ci_yaml_list_at(&lines, cursor, lines[cursor].0, rest);
                         runs_on.extend(items);
@@ -1040,14 +1073,6 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                         continue;
                     } else if let Some(rest) = body.strip_prefix("timeout-minutes:") {
                         timeout_minutes = rest.trim().parse::<u64>().ok().or(timeout_minutes);
-                    } else if mapping_field
-                        && let Some((key, rest)) = body.trim_start().split_once(':')
-                        && matches!(key.trim_end(), "uses" | "'uses'" | "\"uses\"")
-                    {
-                        let reference = ci_yaml_unquote(rest);
-                        if !reference.is_empty() {
-                            uses.push(reference);
-                        }
                     } else if let Some(rest) = body.strip_prefix("permissions:") {
                         let (value, next) =
                             ci_yaml_permissions_at(&lines, cursor, lines[cursor].0, rest);

@@ -29,6 +29,67 @@ fn current_portfolio_runtime(
     ))
 }
 
+/// Rank the configured floor with the initial diff tests. Only the impact
+/// subset is dispatched here. The request broker owns the configured work
+/// and receives the real leases, never a second charge for reservations.
+fn select_initial_impact(input: ProofPortfolioInput<'_>) -> ProofPortfolioSelection {
+    let mut required = focused_test_candidates_from_requests(input.proof_requests);
+    required.retain(|task| task.required);
+    let deadline_binds = input.runtime.deadline_remaining_seconds <= input.budget.max_total_seconds
+        && (!input.build_tasks.is_empty() || !required.is_empty());
+    let mut deferred = Vec::new();
+    let mut tests = Vec::new();
+    for task in input.test_tasks {
+        // Identical red/green tasks are published by the request pass.
+        if required.iter().any(|other| other.id == task.id) {
+            continue;
+        }
+        // A matching impact HEAD cannot replace a required comparison.
+        // Preserve its distinct identity and never claim a receipt for it.
+        let overlap = task.command_specs.as_ref().is_some_and(|impact| {
+            required.iter().any(|other| {
+                other.command_specs.as_ref().is_some_and(|pair| {
+                    pair.head.argv == impact.head.argv && pair.head.env == impact.head.env
+                })
+            })
+        });
+        if overlap || deadline_binds {
+            let reason = if overlap {
+                "the same HEAD command is part of a Required red/green comparison"
+            } else {
+                "the remaining hard deadline is reserved for Required proof"
+            };
+            // Preserve ordinary no-capacity and wind-down decisions. This
+            // check is independent of the shared portfolio and charges nothing.
+            let standalone = select_proof_portfolio(ProofPortfolioInput {
+                test_tasks: std::slice::from_ref(task),
+                build_tasks: &[],
+                proof_requests: &[],
+                ..input
+            });
+            for mut row in standalone.decisions {
+                if row.status == "selected" {
+                    row.status = "declined_for_higher_value_proof".to_owned();
+                    row.reason = reason.to_owned();
+                }
+                deferred.push(row);
+            }
+        } else {
+            tests.push(task.clone());
+        }
+    }
+    tests.extend(required);
+    let mut selection = select_proof_portfolio(ProofPortfolioInput {
+        test_tasks: &tests,
+        ..input
+    });
+    selection.test_tasks.retain(|task| !task.required);
+    selection.build_tasks.clear();
+    selection.decisions.retain(|row| !row.required);
+    selection.decisions.extend(deferred);
+    selection
+}
+
 /// Run the diff-derived proof floor.
 ///
 /// `impact` is the run's single impact plan (already written to
@@ -55,16 +116,19 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
     args: &RunArgs,
     box_state: &BoxState,
     run_started: &Instant,
+    seeded_proof_requests: &[ProofRequest],
     impact: &ImpactPlan,
     task_ledger: Option<&ProofTaskLedger>,
 ) -> Result<ProofBrokerResult> {
     let budget = proof_budget(profile)?;
     let runtime = current_portfolio_runtime(profile, box_state, run_started)?;
     let tasks = focused_test_candidates_from_diff(diff, &[], Some(impact));
-    let selection = select_proof_portfolio(ProofPortfolioInput {
+    let mut builds = focused_build_candidates_from_requests(seeded_proof_requests);
+    builds.retain(|task| task.required && profile.limits.builds > 0);
+    let selection = select_initial_impact(ProofPortfolioInput {
         test_tasks: &tasks,
-        build_tasks: &[],
-        proof_requests: &[],
+        build_tasks: &builds,
+        proof_requests: seeded_proof_requests,
         proof_receipts: &[],
         head: &diff.head,
         budget,
@@ -77,7 +141,7 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         profile,
         args,
         budget,
-        selection.test_tasks,
+        selection.test_tasks.clone(),
         task_ledger,
         ProofExecutionPhase::InitialImpact,
         run_command_to_files_with_spawn_observer,
@@ -89,8 +153,11 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         &result.proof_receipts,
         &diff.head,
     );
-    let final_selection = select_proof_portfolio(ProofPortfolioInput {
-        test_tasks: &tasks,
+    // Only dispatched impacts may acquire terminal decisions. Reconsidering
+    // every decline after settlement would advertise new work as selected
+    // even though the next broker never dispatches Cargo impact targets.
+    let mut final_selection = select_proof_portfolio(ProofPortfolioInput {
+        test_tasks: &selection.test_tasks,
         build_tasks: &[],
         proof_requests: &[],
         proof_receipts: &result.proof_receipts,
@@ -98,6 +165,12 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         budget: final_budget,
         runtime: current_portfolio_runtime(profile, box_state, run_started)?,
     });
+    final_selection.decisions.extend(
+        selection
+            .decisions
+            .into_iter()
+            .filter(|row| row.status != "selected"),
+    );
     write_proof_portfolio_selection_artifact(
         out,
         diff,
@@ -137,6 +210,7 @@ pub(crate) fn run_seeded_proof_stream_v0(
         args,
         box_state,
         run_started,
+        seeded_proof_requests,
         impact,
         task_ledger,
     );
@@ -2384,6 +2458,108 @@ mod tests {
             result: result.to_owned(),
             reason: "test receipt".to_owned(),
         }
+    }
+
+    #[test]
+    fn initial_impact_preserves_required_slots_time_and_deadlines() {
+        let mut head = focused_test_task("impact", Vec::new(), 100);
+        head.mode = FocusedProofMode::HeadOnly;
+        let mut policy = proof_request("policy", true);
+        policy.cost = "focused-build".to_owned();
+        policy.command = "cargo check --workspace --locked".to_owned();
+        policy.lane = REQUIRED_PROOF_POLICY_LANE.to_owned();
+        policy.timeout_sec = 300;
+        let builds = focused_build_candidates_from_requests(std::slice::from_ref(&policy));
+        assert_eq!(builds.len(), 1);
+        let select = |slots, seconds, deadline, available, memory| {
+            select_initial_impact(ProofPortfolioInput {
+                test_tasks: std::slice::from_ref(&head),
+                build_tasks: if available { &builds } else { &[] },
+                proof_requests: std::slice::from_ref(&policy),
+                proof_receipts: &[],
+                head: "head",
+                budget: proof_budget_for_test(slots, seconds),
+                runtime: portfolio_runtime_for_test(deadline, 4, Some(memory), Some(20000)),
+            })
+        };
+        for (slots, seconds, deadline, available, admitted, remaining) in [
+            (1, 600, 900, true, false, 300),
+            (2, 399, 900, true, false, 99),
+            (2, 400, 900, true, true, 0),
+            (2, 600, 600, true, false, 300),
+            (2, 600, 400, true, false, 100),
+            (1, 600, 400, false, true, 300),
+        ] {
+            let result = select(slots, seconds, deadline, available, 8192);
+            assert!(result.build_tasks.is_empty());
+            assert_eq!(result.decisions.len(), 1);
+            assert_eq!(result.decisions[0].task_id, head.id);
+            assert_eq!(result.decisions[0].status == "selected", admitted);
+            assert_eq!(result.test_tasks.len(), usize::from(admitted));
+            assert_eq!(result.remaining_seconds, remaining);
+        }
+        assert_eq!(
+            select(2, 600, 0, true, 8192).decisions[0].status,
+            "deferred_by_safe_wind_down"
+        );
+        assert_eq!(
+            select(2, 600, 400, true, 1).decisions[0].status,
+            "declined_for_box_capacity"
+        );
+    }
+
+    #[test]
+    fn initial_impact_does_not_charge_or_credit_a_required_comparison_twice() -> Result<()> {
+        let mut policy = proof_request("compare", true);
+        policy.command = "cargo test --locked --package first --test smoke".to_owned();
+        policy.lane = REQUIRED_PROOF_POLICY_LANE.to_owned();
+        policy.requested_by = vec![REQUIRED_PROOF_POLICY_LANE.to_owned()];
+        let mut optional = policy.clone();
+        optional.id = "longer-optional".to_owned();
+        optional.required = false;
+        optional.timeout_sec = 600;
+        let requests = [policy, optional];
+        let required = focused_test_candidates_from_requests(&requests);
+        assert_eq!(required[0].timeout_sec, Some(30));
+        assert_eq!(required[0].request_ids.len(), 2);
+        let mut impact = required.first().context("required comparison")?.clone();
+        impact.mode = FocusedProofMode::HeadOnly;
+        impact.id = "proof-head-first".to_owned();
+        impact.required = false;
+        impact.request_ids.clear();
+        let mut other = impact.clone();
+        other.id = "proof-head-second".to_owned();
+        other
+            .command_specs
+            .as_mut()
+            .context("cargo command")?
+            .head
+            .argv[4] = "second".to_owned();
+        let result = select_initial_impact(ProofPortfolioInput {
+            test_tasks: &[impact, other],
+            build_tasks: &[],
+            proof_requests: &requests,
+            proof_receipts: &[],
+            head: "head",
+            budget: proof_budget_for_test(2, 90),
+            runtime: portfolio_runtime_for_test(600, 4, Some(8192), Some(20000)),
+        });
+        assert_eq!(result.test_tasks.len(), 1);
+        assert_eq!(result.test_tasks[0].id, "proof-head-second");
+        assert_eq!(result.remaining_seconds, 0);
+        assert_eq!(result.decisions.len(), 2);
+        let held = result
+            .decisions
+            .iter()
+            .find(|row| row.task_id == "proof-head-first")
+            .context("missing independent HEAD decision")?;
+        assert_eq!(held.kind, "focused-head");
+        assert_eq!(held.status, "declined_for_higher_value_proof");
+        assert_eq!(held.estimated_cost_sec, 30);
+        assert!(!held.required);
+        assert!(held.request_ids.is_empty());
+        assert!(held.receipt_ids.is_empty());
+        Ok(())
     }
 
     #[test]
