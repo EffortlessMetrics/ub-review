@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from collections.abc import Callable
 import contextlib
 import hashlib
@@ -3081,7 +3082,8 @@ def require_metrics(root: pathlib.Path, review: dict) -> dict:
     follow_up_evidence = require_follow_up_evidence(root, follow_up_outputs)
     require_resolved_candidate_artifacts(root, follow_up_results, follow_up_outputs)
     require_final_compiler_input(root, review, follow_up_evidence)
-    require_gate_outcome(root)
+    gate = require_gate_outcome(root)
+    require_model_coverage_sources(gate["model_coverage"], review, metrics)
     require_issue_capture_artifacts(root)
     require_witness_artifacts(root, follow_up_evidence)
     require_follow_up_result_metrics(metrics, follow_up_results)
@@ -7847,6 +7849,79 @@ def require_gate_coverage_counts(outcome: dict) -> tuple[dict, dict]:
     return sensor_coverage, model_coverage
 
 
+def require_model_coverage_sources(model: dict, review: dict, metrics: dict) -> None:
+    # Older v1 packets can omit these fields. A new disposition must agree
+    # with the inputs used by the artifact renderer and the summary reader.
+    if "disposition" not in model:
+        return
+    mode = review["terminal_state"]["model_mode"]
+    for source, name in ((review, "review"), (metrics, "metrics")):
+        if source.get("model_mode") != mode:
+            fail(f"{name}.json model_mode does not match terminal_state.json")
+    lanes = review.get("model_lanes")
+    if not isinstance(lanes, list) or not all(
+        isinstance(lane, dict) and isinstance(lane.get("status"), str) for lane in lanes
+    ):
+        fail("review.json model_lanes must be an array of receipts with statuses")
+    counts = Counter(lane["status"] for lane in lanes)
+    # Include the refuter here, as the terminal-state producer does.
+    usable = counts["ok"] + counts["degraded"]
+    if len(lanes) != model["lanes_total"] or usable != model["lanes_usable"]:
+        fail("gate outcome model_coverage disagrees with review.json lane receipts")
+    models = metrics.get("models")
+    if not isinstance(models, dict) or type(models.get("model_lanes")) is not int:
+        fail("metrics.models.model_lanes must be an integer")
+    recorded = models.get("model_lane_status_counts")
+    if (
+        models["model_lanes"] != len(lanes)
+        or not isinstance(recorded, dict)
+        or any(type(count) is not int for count in recorded.values())
+        or recorded != dict(counts)
+    ):
+        fail("metrics model lane counts disagree with review.json lane receipts")
+
+
+def require_model_coverage_explanation(model: dict, terminal: dict, reasons: list) -> None:
+    # Compare each available terminal counter even for older v1 records.
+    for terminal_key, coverage_key in (
+        ("model_lanes", "lanes_total"), ("usable_model_lanes", "lanes_usable")
+    ):
+        if terminal_key not in terminal and "disposition" not in model:
+            continue
+        count = terminal.get(terminal_key)
+        if type(count) is not int or count != model[coverage_key]:
+            fail(f"gate outcome model_coverage disagrees with terminal lane counts: {terminal_key}")
+
+    if "disposition" not in model:
+        return
+
+    total, usable = model["lanes_total"], model["lanes_usable"]
+    expected_reasons = []
+    if terminal.get("model_mode") == "off":
+        expected = "disabled"
+        if usable or model["budget_exhausted"]:
+            fail("gate outcome disabled model coverage claims usable or exhausted lanes")
+        if total:
+            expected_reasons.append("model-coverage: model review was disabled and was not performed")
+    elif terminal.get("model_mode") != "auto":
+        fail("gate outcome model_coverage.disposition needs an explicit terminal model_mode")
+    elif total == 0:
+        expected = "unscheduled"
+    elif usable == 0:
+        expected = "unavailable"
+        expected_reasons.append(f"model-coverage: 0 of {total} model lanes produced usable output")
+    elif usable < total:
+        expected = "partial"
+    else:
+        expected = "available"
+    if model["disposition"] != expected:
+        fail(f"gate outcome model_coverage.disposition disagrees with terminal state: expected {expected!r}")
+
+    actual_reasons = [reason for reason in reasons if reason.startswith("model-coverage:")]
+    if actual_reasons != expected_reasons:
+        fail(f"gate outcome model-coverage: reason disagrees with {expected} disposition: {actual_reasons!r}")
+
+
 def require_gate_result_separation(outcome: dict, terminal: dict) -> None:
     """#839: analysis, publication, and gate results are separate facts, and the
     packet may not let one launder another. Insufficient evidence can never read
@@ -7875,7 +7950,8 @@ def require_gate_result_separation(outcome: dict, terminal: dict) -> None:
                 f"gate outcome not_proven_reason {index + 1} does not lead with a "
                 f"machine-readable token: {reason!r}"
             )
-    sensor_coverage, _model_coverage = require_gate_coverage_counts(outcome)
+    sensor_coverage, model = require_gate_coverage_counts(outcome)
+    require_model_coverage_explanation(model, terminal, reasons)
 
     unproven = (
         analysis == "not_proven"
@@ -7976,7 +8052,7 @@ def require_gate_result_separation(outcome: dict, terminal: dict) -> None:
         )
 
 
-def require_gate_outcome(root: pathlib.Path) -> None:
+def require_gate_outcome(root: pathlib.Path) -> dict:
     """The verdict artifact decides pass/fail/inconclusive; the verifier audits it
     (release lane step 3 / decision D5): schema, reason shapes, receipt
     pointers that resolve, count coherence, and conclusion-iff-reasons."""
@@ -8152,7 +8228,7 @@ def require_gate_outcome(root: pathlib.Path) -> None:
     # ledger's own existence is enforced by require_common_tree; this check
     # only runs when it is present.
     if not (root / "tool-gate-outcomes.json").is_file():
-        return
+        return outcome
     gate_outcomes = load_json(root / "tool-gate-outcomes.json")
     if isinstance(gate_outcomes, dict):
         entries = gate_outcomes.get("outcomes")
@@ -8173,6 +8249,7 @@ def require_gate_outcome(root: pathlib.Path) -> None:
                     f"tool-gate outcomes: reasons={sorted(reason_tools)!r} "
                     f"failed={sorted(failed_tools)!r}"
                 )
+    return outcome
 
 
 def require_witness_artifacts(root: pathlib.Path, follow_up_evidence: dict) -> list[dict]:
@@ -13994,6 +14071,83 @@ def self_test_gate_result_separation_contract() -> None:
 
     # A genuinely clean, complete run.
     require_gate_outcome(write_root(outcome(), terminal()))
+
+    # Legacy packets can lack terminal counters. Compare every counter that exists.
+    require_model_coverage_sources({}, {}, {})
+    for counts in ({}, {"model_lanes": 2}, {"usable_model_lanes": 2}):
+        require_gate_outcome(write_root(outcome(), terminal(**counts)))
+    for field, bad in (("model_lanes", 3), ("usable_model_lanes", 1),
+                       ("model_lanes", True), ("usable_model_lanes", 2.0)):
+        expect_self_test_failure(
+            f"contradictory legacy terminal {field}", "terminal lane counts",
+            lambda: require_gate_outcome(write_root(outcome(), terminal(**{field: bad}))),
+        )
+
+    disabled = "model-coverage: model review was disabled and was not performed"
+    partial = dict(disposition="partial", lanes_total=2, lanes_usable=1)
+    review = dict(
+        model_mode="auto", terminal_state=dict(model_mode="auto"),
+        model_lanes=[dict(status="missing_key"), dict(lane="refuter", status="degraded")],
+    )
+    metrics = dict(model_mode="auto", models=dict(
+        model_lanes=2, model_lane_status_counts=dict(missing_key=1, degraded=1),
+    ))
+    require_model_coverage_sources(partial, review, metrics)
+    for mismatch in (
+        dict(model_lanes=0), dict(model_lanes=2.0),
+        dict(model_lane_status_counts=dict(missing_key=1, degraded=True)),
+        dict(model_lane_status_counts=dict(missing_key=1, ok=1)),
+    ):
+        changed = dict(metrics, models={**metrics["models"], **mismatch})
+        expect_self_test_failure(
+            "inconsistent summary coverage", "metrics",
+            lambda: require_model_coverage_sources(partial, review, changed),
+        )
+    for artifact in ("metrics", "review"):
+        wrong_review = dict(review, model_mode="off") if artifact == "review" else review
+        wrong_metrics = dict(metrics, model_mode="off") if artifact == "metrics" else metrics
+        expect_self_test_failure(
+            f"contradictory {artifact} model mode", f"{artifact}.json model_mode",
+            lambda: require_model_coverage_sources(partial, wrong_review, wrong_metrics),
+        )
+    for mismatch in (dict(lanes_usable=0), dict(lanes_total=3)):
+        expect_self_test_failure(
+            "coverage contradicts actual lane receipts", "review.json lane receipts",
+            lambda: require_model_coverage_sources({**partial, **mismatch}, review, metrics),
+        )
+    unavailable = "model-coverage: 0 of 2 model lanes produced usable output"
+    for mode, total, usable, disposition, expected_reasons in [
+        ("off", 2, 0, "disabled", [disabled]),
+        ("off", 0, 0, "disabled", []),
+        ("auto", 0, 0, "unscheduled", []),
+        ("auto", 2, 0, "unavailable", [unavailable]),
+        ("auto", 2, 1, "partial", []),
+        ("auto", 2, 2, "available", []),
+    ]:
+        fixture = outcome(
+            analysis_result="not_proven", gate_result="not_proven",
+            required_proof={"matched": 1, "passed": 0, "failed": 0, "skipped": 1},
+        )
+        fixture["model_coverage"].update(
+            disposition=disposition, lanes_total=total, lanes_usable=usable
+        )
+        state = terminal(model_mode=mode, model_lanes=total, usable_model_lanes=usable)
+        required = ["required-proof: 1 of 1 required proof requests produced no passing receipt"]
+        fixture["not_proven_reasons"] = required + expected_reasons
+        require_gate_outcome(write_root(fixture, state))
+        wrong = unavailable if disposition == "disabled" else disabled
+        fixture["not_proven_reasons"] = required + [wrong]
+        expect_self_test_failure(
+            f"wrong explanation for {disposition}", "model-coverage: reason",
+            lambda: require_gate_outcome(write_root(fixture, state)),
+        )
+        if expected_reasons:
+            for incorrect in ([], expected_reasons * 2):
+                fixture["not_proven_reasons"] = required + incorrect
+                expect_self_test_failure(
+                    f"missing or duplicate explanation for {disposition}", "model-coverage: reason",
+                    lambda: require_gate_outcome(write_root(fixture, state)),
+                )
 
     # The #5797-shaped incident: substantive summary findings, failed and
     # timed-out instruments, a suppressed PR body, exhausted model budget.

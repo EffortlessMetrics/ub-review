@@ -183,7 +183,7 @@ pub(crate) fn compile_review_surface(
         input.observations,
         input.proof_receipts,
         input.args.review_body_max_bytes,
-        ReviewBodyAudience::Artifact,
+        ReviewBodyAudience::Artifact(input.args.model_mode),
     );
     let mut pr_body = render_review_body(
         input.shared_context_id,
