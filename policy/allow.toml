@@ -280,3 +280,13 @@ reason = "Issue #1465 preparatory source installation runs one fixed python3 -B 
 created = "2026-10-18"
 review_after = "2027-01-18"
 expires = "2027-04-18"
+
+[[exception]]
+id = "model-coverage-cli-fixtures"
+kind = "test-process-spawn"
+path = "tests/model_off_applicability.rs"
+owner = "ub-review/tests"
+reason = "Issues #1352 and #1467 exercise the CLI and offline artifact verifier in temporary Git repositories. The Unix fixture clears the run environment and uses local transport and command stubs to distinguish disabled review, unavailable providers and failed deterministic evidence. It posts nothing and needs no network or provider credentials."
+created = "2026-12-12"
+review_after = "2027-03-12"
+expires = "2027-06-12"

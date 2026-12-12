@@ -305,9 +305,9 @@ pub(crate) fn review_decision(
     } else if !missing_or_failed_sensor_evidence.is_empty()
         || !missing_or_failed_model_evidence.is_empty()
     {
-        "No blocking finding after bounded review; evidence is incomplete."
+        "The review compiler retained no actionable inline or summary-only findings. Evidence is incomplete. See `review/gate_outcome.json` for the gate decision."
     } else {
-        "No blocking finding after bounded review; residual risk remains for human review."
+        "The review compiler retained no actionable inline or summary-only findings. See `review/gate_outcome.json` for the gate decision."
     }
 }
 
