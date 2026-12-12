@@ -380,13 +380,61 @@ pub(crate) enum ReporterGateInput {
     },
 }
 
+/// The thread stores raw replies when the provider omits a usable
+/// distillation. Keep structured fallback data out of the public review.
+fn is_reporter_payload(text: &str) -> bool {
+    // Inspect a single JSON-string wrapper without rewriting quoted prose.
+    let decoded = serde_json::from_str::<String>(text).ok();
+    let text = decoded.as_deref().unwrap_or(text).trim();
+    if text.contains("```")
+        || text.starts_with('{')
+        || text
+            .strip_prefix('[')
+            .is_some_and(|tail| tail.trim_start().starts_with(['"', '\'', '\\']))
+        || matches!(serde_json::from_str(text), Ok(serde_json::Value::Array(_)))
+    {
+        return true;
+    }
+    // Quoted JSON may itself be the response. Truncated or prose-wrapped
+    // records can lose their outer braces, so also inspect member names.
+    text.split('{')
+        .skip(1)
+        .any(|tail| tail.trim_start().starts_with('\\'))
+        || text.rsplit(':').skip(1).any(private_reporter_member)
+}
+
+fn private_reporter_member(before_colon: &str) -> bool {
+    let Some((_, name)) = before_colon
+        .trim_end()
+        .strip_suffix(['"', '\''])
+        .and_then(|prefix| prefix.rsplit_once(['"', '\'']))
+    else {
+        return false;
+    };
+    // Decode escaped names without requiring a complete JSON value.
+    let decoded = serde_json::from_str::<String>(&format!(r#""{name}""#));
+    matches!(
+        decoded.as_deref(),
+        Ok("internal_audit"
+            | "surfaces_checked"
+            | "strongest_rejected_hypothesis"
+            | "remaining_local_uncertainty"
+            | "failed_objections"
+            | "proposed_follow_ups")
+    )
+}
+
 impl ReporterTurnResolution {
     /// Public distillation for the review body. Only a current-head turn may
     /// surface; stale/malformed evidence stays artifact-only.
     pub(crate) fn public_distillation(&self) -> Option<&str> {
         match self {
             Self::Current(turn) if !turn.distillation.is_empty() => {
-                Some(turn.distillation.as_str())
+                let text = turn.distillation.as_str();
+                if is_reporter_payload(text) {
+                    return None;
+                }
+                Some(text)
             }
             _ => None,
         }
@@ -854,19 +902,136 @@ mod tests {
 
     #[test]
     fn unstructured_json_response_survives_reporter_artifact_round_trip() -> Result<()> {
-        for content in [r#""A short review""#, r#"{"verdict":"clear"}"#] {
+        for content in [
+            r#""proposed_follow_ups": ["private question"]"#,
+            r#"Output follows. "proposed_follow_ups": ["private question"]"#,
+            r#""surfaces_checked": ["private route"]"#,
+            r#"Output follows. {"surfaces_checked":["private route"]}"#,
+            r#"Output follows. {"remaining_local_uncertainty":"private note"}"#,
+            r#"Output follows. {"strongest_rejected_hypothesis":"private note"}"#,
+            r#"["private route""#,
+            r#""[\"private route\"]""#,
+            "```json\n[\"private question\"]\n```",
+            r#"{'failed_objections': ['private sample']}"#,
+            "Output follows.\n```json\n[\"private question\"]\n```\nEnd.",
+            r#"{"failed_objections":[{"reason":"private sample"}],"internal_audit":{"surfaces_checked":["private route"]}}"#,
+            "{}",
+            r#"["private route"]"#,
+            r#"{"verdict":"clear"}"#,
+            r#"{"distillation":null,"proposed_follow_ups":["private question"]}"#,
+            r#"[{"internal_audit":{"surfaces_checked":["private route"]}}]"#,
+            r#"{"failed_objections":[{"reason":"private sample"#,
+            r#""{\"internal_audit\":{\"surfaces_checked\":[\"private route\"]}}""#,
+            r#""{\n  \"failed_objections\":[{\"reason\":\"private sample\"}]}""#,
+            r#"Review follows. {"internal_audit" : {"surfaces_checked":["private route"]}}"#,
+            r#"{"summary":"checked", "failed_objections":[]} Done."#,
+            r#"Review follows. {"intern\u0061l_audit":{"surfaces_checked":["private route"]}}"#,
+            r#"{"proposed_follow_ups":["private question"]} End of response."#,
+            "```json\n{\"internal_audit\":{\"surfaces_checked\":[\"private route\"]}}\n```",
+            "Review follows.\n```json\n{\n  \"internal_audit\":{}\n}\n```\nEnd.",
+        ] {
             let conclusion = parse_reporter_conclusion(content, "cid", "tid");
             assert_eq!(conclusion.distillation, content);
             assert_eq!(conclusion.verdict, ReporterVerdict::None);
             let temp = tempfile::tempdir()?;
             write_reporter_thread(temp.path(), &conclusion, "head-a")?;
-            match resolve_reporter_turn(temp.path(), "head-a") {
+            let resolution = resolve_reporter_turn(temp.path(), "head-a");
+            assert_eq!(resolution.public_distillation(), None);
+            match resolution {
                 ReporterTurnResolution::Current(turn) => {
                     assert_eq!(turn.distillation, content);
                     assert_eq!(turn.verdict, ReporterVerdict::None);
                 }
                 other => anyhow::bail!("expected Current, got {other:?}"),
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reporter_prose_survives_without_exporting_sibling_fields() -> Result<()> {
+        let editorial = "The reader drops the last record.";
+        let quoted = r#""A short review""#;
+        let example = "[src/lib.rs:2] The `if done { break }` branch skips the last record.";
+        let field_reference = "The `internal_audit` field was renamed in src/model.rs.";
+        for (content, expected) in [
+            (editorial, editorial),
+            (quoted, quoted),
+            (example, example),
+            (field_reference, field_reference),
+            (
+                r#"{"distillation":"The reader drops the last record.","internal_audit":{"surfaces_checked":["private route"]}}"#,
+                editorial,
+            ),
+        ] {
+            let conclusion = parse_reporter_conclusion(content, "cid", "tid");
+            assert_eq!(conclusion.distillation, expected);
+            assert_eq!(conclusion.verdict, ReporterVerdict::None);
+            let temp = tempfile::tempdir()?;
+            write_reporter_thread(temp.path(), &conclusion, "head-a")?;
+            assert_eq!(
+                resolve_reporter_turn(temp.path(), "head-a").public_distillation(),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn private_reporter_members_need_a_value_separator() {
+        assert!(private_reporter_member(r#"Output: "proposed_follow_ups" "#));
+        assert!(private_reporter_member("'failed_objections'"));
+        assert!(private_reporter_member(r#""internal_audit""#));
+        assert!(private_reporter_member(r#""surfaces_checked""#));
+        assert!(private_reporter_member(r#""remaining_local_uncertainty""#));
+        assert!(private_reporter_member(
+            r#""strongest_rejected_hypothesis""#
+        ));
+        assert!(!private_reporter_member(r#""tail""#));
+        assert!(!private_reporter_member("src/lib.rs"));
+        assert!(is_reporter_payload(r#""[\"private route\"]""#));
+        assert!(!is_reporter_payload(r#""A short review""#));
+        assert!(is_reporter_payload(r#""proposed_follow_ups": ["private"]"#));
+        assert!(is_reporter_payload(r#"Output: {"internal_audit":{}}"#));
+        assert!(is_reporter_payload(
+            r#"Output: {"x":1, "failed_objections":["#
+        ));
+        assert!(!is_reporter_payload(r#""proposed_follow_ups""#));
+        assert!(!is_reporter_payload("The last item, 'tail', is omitted."));
+        assert!(!is_reporter_payload(
+            r#"The decoder rejects {"tail":"foo"}."#
+        ));
+    }
+
+    #[test]
+    fn structured_reporter_verdict_does_not_depend_on_public_text() -> Result<()> {
+        let example = r#"The decoder rejects `{"tail":"foo"}` without a newline."#;
+        for (editorial, public) in [
+            (example, Some(example)),
+            (
+                "The list ['a', 'b'] misses 'c'.",
+                Some("The list ['a', 'b'] misses 'c'."),
+            ),
+            ("```json\n[\"private question\"]\n```", None),
+            (r#"{"failed_objections":["private sample"]}"#, None),
+        ] {
+            let content = serde_json::json!({
+                "distillation": editorial,
+                "verdict": "changes_requested",
+                "proposed_follow_ups": ["private question"],
+            });
+            let conclusion = parse_reporter_conclusion(&content.to_string(), "cid", "tid");
+            let temp = tempfile::tempdir()?;
+            write_reporter_thread(temp.path(), &conclusion, "head-a")?;
+            let resolution = resolve_reporter_turn(temp.path(), "head-a");
+            assert_eq!(resolution.public_distillation(), public);
+            assert_eq!(
+                resolution.gate_input(),
+                ReporterGateInput::Verdict {
+                    verdict: ReporterVerdict::ChangesRequested,
+                    receipt: "review/threads/reporter/turn-000.json".to_owned(),
+                }
+            );
         }
         Ok(())
     }
