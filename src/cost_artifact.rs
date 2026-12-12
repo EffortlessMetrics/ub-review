@@ -170,7 +170,7 @@ pub(crate) fn build_floor_trend_artifact(cost: &CostReceipt) -> FloorTrendArtifa
     FloorTrendArtifact {
         schema: FLOOR_TREND_SCHEMA,
         run_id: cost.run_id.clone(),
-        as_of: Utc::now().date_naive().to_string(),
+        as_of: OffsetDateTime::now_utc().date().to_string(),
         window_scope: "single_run_v1",
         window_runs: 1,
         source_artifacts: vec![

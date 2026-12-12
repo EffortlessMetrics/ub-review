@@ -159,7 +159,7 @@ pub(crate) fn build_quality_trend_artifact(receipt: &QualityReceipt) -> QualityT
     QualityTrendArtifact {
         schema: QUALITY_TREND_SCHEMA,
         run_id: receipt.run_id.clone(),
-        as_of: Utc::now().date_naive().to_string(),
+        as_of: OffsetDateTime::now_utc().date().to_string(),
         window_scope: "single_run_v1",
         window_runs: 1,
         source_artifacts,

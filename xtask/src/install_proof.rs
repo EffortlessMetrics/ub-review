@@ -836,7 +836,7 @@ pub struct InstallRecord {
 /// The typed, versioned installation receipt. Every field is private and
 /// there is no public constructor: the receipt is produced by a harness run
 /// ([`run_with_resolver`]) or parsed back from an emitted file
-/// ([`from_json`]). No caller — CLI flag, API, or test — can construct a
+/// ([`InstallProofReceipt::from_json`]). No caller — CLI flag, API, or test — can construct a
 /// receipt with `source_build_used` set to any value; the field is
 /// hardcoded `false` on the sole success path, after every gate passed.
 #[derive(Clone, Debug, Serialize, Deserialize)]

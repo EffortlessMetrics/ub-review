@@ -8,10 +8,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const MAX_BYTES: u64 = 65_536;
 const MAIN: &str = "3dbcc2be9768b082c0896dc2360e950ffbd56a65";
@@ -574,8 +574,8 @@ fn validate_sources(corpus: &Corpus) -> Result<()> {
                     steps.insert(number(step, "/number")?),
                     "duplicate source step"
                 );
-                let from = DateTime::parse_from_rfc3339(string(step, "/started_at")?)?;
-                let to = DateTime::parse_from_rfc3339(string(step, "/completed_at")?)?;
+                let from = OffsetDateTime::parse(string(step, "/started_at")?, &Rfc3339)?;
+                let to = OffsetDateTime::parse(string(step, "/completed_at")?, &Rfc3339)?;
                 ensure!(to >= from, "negative step wall window");
                 ensure!(
                     string(step, "/status")? == "completed",
