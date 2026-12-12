@@ -21,7 +21,7 @@ anyhow = "1.0"
 clap = { version = "4.5", features = ["derive", "env"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 sha2 = "0.10"
 toml = "0.9"
 wait-timeout = "0.2"
@@ -31,7 +31,12 @@ tokio = { version = "1.54", features = ["rt", "time", "process", "io-util", "mac
 tempfile = "3.12"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = "1.1", features = ["process"] }
+rustix = { version = "1.1.6", features = ["process"] }
+
+# Archive qualification rechecks the entire debug binary before each invocation.
+# Keep every identity check while using optimized SHA-256 in the test harness.
+[profile.test.package.sha2]
+opt-level = 3
 
 [lints.rust]
 unsafe_code = "forbid"

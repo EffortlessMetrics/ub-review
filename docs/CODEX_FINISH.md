@@ -102,13 +102,12 @@ growth. Keep reproducible artifacts, tests, fixtures, and receipts.
 Before finishing any PR, run:
 
 ```bash
-cargo generate-lockfile
-cargo fmt --all --check
-cargo check --workspace --all-targets --locked
-cargo test --workspace --all-targets --locked
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo doc --workspace --no-deps --locked
+bash scripts/check-pr.sh
 ```
+
+This checks formatting, builds, tests, Clippy, documentation and policy against
+the checked-in `Cargo.lock`. A missing or stale lockfile stops the run. The
+final `cargo audit` report is advisory and tells you if the tool is missing.
 
 Then inspect git status, document what changed, note what remains, and push the
 next smallest PR.

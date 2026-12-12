@@ -803,47 +803,48 @@ impl PrecommitOptions {
     }
 }
 
-/// Run `cargo audit` to check the dependency tree for RUSTSEC advisories.
-/// Advisory (non-blocking) by default: the function reports findings but does
-/// not bail on them — the repo's cost-discipline doctrine treats supply-chain
-/// advisories as a monitored signal, not a merge gate. A missing `cargo-audit`
-/// install is a notice, not an error, so the xtask stays runnable without it.
-/// See issue #621 / tracker UB-40.
+// Cargo handles --locked. Passing it after the external subcommand makes
+// cargo-audit reject the invocation before inspecting any dependencies.
+fn audit_command(root: &Path) -> Command {
+    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command
+        .args(["--locked", "audit", "--file", "Cargo.lock"])
+        .current_dir(root);
+    command
+}
+
+fn audit_unavailable(stderr: &str) -> bool {
+    stderr.contains("no such command: `audit`")
+        || stderr.contains("no such command: `cargo-audit`")
+        || stderr.contains("`cargo-audit` is not installed")
+}
+
+fn audit_summary(status: Option<i32>) -> String {
+    if status == Some(0) {
+        return "cargo audit completed. Review any warnings above.".to_owned();
+    }
+    // The same exit code can mean a finding, a database failure or a
+    // malformed lockfile. Only the tool's report identifies the cause.
+    format!(
+        "warning: cargo audit exited with {status:?}. Review the findings or diagnostics above."
+    )
+}
+
+/// Advisory monitoring (#621 / UB-40). Preserve the report and command
+/// diagnostics, including when the optional cargo-audit tool is unavailable.
 fn run_cargo_audit(root: &Path) -> Result<()> {
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let result = Command::new(&cargo)
-        .arg("audit")
-        .arg("--locked")
-        .current_dir(root)
-        .output();
+    let result = audit_command(root).output();
     let output = match result {
         Ok(output) => output,
         Err(error) => {
-            eprintln!(
-                "notice: could not invoke `cargo audit` ({error}); \
-                 install with `cargo install cargo-audit` to enable RUSTSEC monitoring"
-            );
+            eprintln!("notice: could not invoke `cargo audit` ({error})");
             return Ok(());
         }
     };
-    // cargo-audit exits 0 if clean, non-zero if vulnerabilities found. We
-    // surface the output either way but do not propagate the failure — the
-    // caller decides whether to act. Print stdout/stderr verbatim so the
-    // advisory detail is visible.
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stdout.is_empty() {
-        print!("{stdout}");
-    }
-    if !stderr.is_empty() {
-        eprint!("{stderr}");
-    }
-    // Detect "command not found" style errors (older cargo emits to stderr).
-    let combined = format!("{stdout}{stderr}");
-    if combined.contains("no such command: `audit`")
-        || combined.contains("no such command: `cargo-audit`")
-        || combined.contains("is not installed")
-    {
+    print!("{}", String::from_utf8_lossy(&output.stdout));
+    eprint!("{stderr}");
+    if !output.status.success() && audit_unavailable(&stderr) {
         eprintln!(
             "notice: `cargo audit` is not installed; \
              run `cargo install cargo-audit` to enable RUSTSEC monitoring"
@@ -851,13 +852,9 @@ fn run_cargo_audit(root: &Path) -> Result<()> {
         return Ok(());
     }
     if !output.status.success() {
-        eprintln!(
-            "warning: cargo audit reported vulnerabilities (exit {:?}); \
-             review the output above and update affected dependencies",
-            output.status.code()
-        );
+        eprintln!("{}", audit_summary(output.status.code()));
     } else {
-        println!("cargo audit: no advisories found");
+        println!("{}", audit_summary(output.status.code()));
     }
     Ok(())
 }
@@ -2138,6 +2135,49 @@ mod tests {
     }
 
     #[test]
+    fn cargo_audit_spawn_failure_is_advisory() -> Result<()> {
+        let root = temp_repo_root("audit-spawn-failure")?;
+        let missing = root.join("no such workspace");
+        // Trigger a genuine pre-exec failure without consulting a registry.
+        assert!(audit_command(&missing).output().is_err());
+        assert!(run_cargo_audit(&missing).is_ok());
+        fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_audit_reads_the_lockfile_and_preserves_diagnostic_uncertainty() {
+        let root = Path::new("workspace with spaces");
+        let command = audit_command(root);
+        assert_eq!(command.get_current_dir(), Some(root));
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--locked", "audit", "--file", "Cargo.lock"]
+        );
+        for diagnostic in [
+            "error: no such command: `audit`",
+            "error: no such command: `cargo-audit`",
+            "`cargo-audit` is not installed",
+        ] {
+            assert!(audit_unavailable(diagnostic));
+        }
+        for (status, diagnostic) in [
+            (Some(2), "unexpected argument '--locked'"),
+            (Some(1), "could not fetch advisory database"),
+            (Some(1), "error: 3 vulnerabilities found!"),
+            (None, "interrupted"),
+        ] {
+            assert!(!audit_unavailable(diagnostic));
+            let message = audit_summary(status);
+            assert!(message.starts_with("warning: cargo audit exited"));
+            assert!(!message.contains("reported vulnerabilities"));
+        }
+        let message = audit_summary(Some(0));
+        assert!(message.contains("completed"));
+        assert!(!message.contains("no advisories"));
+    }
+
+    #[test]
     fn local_ripr_quoted_paths_preserve_input_admission() -> Result<()> {
         let paths: Vec<PathBuf> = [
             "src/é.rs",
@@ -2425,6 +2465,30 @@ mod tests {
             .status()?;
         assert_eq!(diff.code(), Some(1));
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pre_pr_check_validates_the_committed_lockfile() -> Result<()> {
+        let script = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/check-pr.sh"),
+        )?;
+        let commands: Vec<_> = script
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("cargo "))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "fmt --all -- --check",
+                "check --workspace --all-targets --locked",
+                "test --workspace --all-targets --locked",
+                "clippy --workspace --all-targets --locked -- -D warnings",
+                "doc --workspace --no-deps --locked",
+                "run --locked --package xtask -- policy-check",
+                "run --locked --package xtask -- audit",
+            ]
+        );
         Ok(())
     }
 
