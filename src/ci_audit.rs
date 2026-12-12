@@ -452,6 +452,94 @@ pub(crate) fn ci_yaml_unquote(value: &str) -> String {
     unquoted.to_owned()
 }
 
+/// Skip YAML node properties on a literal value. Aliases stay unresolved.
+pub(crate) fn ci_yaml_node_value(value: &str) -> &str {
+    let mut value = value.trim_start();
+    while value.starts_with(['&', '!']) {
+        let Some((_, rest)) = value.split_once(char::is_whitespace) else {
+            return "";
+        };
+        value = rest.trim_start();
+    }
+    value
+}
+
+/// A direct job field can start a steps sequence. Only sibling items at the
+/// sequence's first column and fields at each item's mapping column count.
+pub(crate) fn ci_yaml_step_field<'a>(
+    (indent, line): (usize, &'a str),
+    item_column: &mut Option<usize>,
+    field_column: &mut Option<usize>,
+) -> Option<&'a str> {
+    if let Some(body) = line
+        .strip_prefix("- ")
+        .or_else(|| (line == "-").then_some(""))
+    {
+        if *item_column.get_or_insert(indent) != indent {
+            return None;
+        }
+        let body = body.trim_start();
+        let field = ci_yaml_node_value(body);
+        // An anchor alone defers the mapping column to the next field.
+        // Before a compact key the anchor itself starts the mapping.
+        *field_column = (!field.is_empty()).then_some(indent + line.len() - body.len());
+        return Some(field);
+    }
+    let item = (*item_column)?;
+    (indent > item && *field_column.get_or_insert(indent) == indent).then_some(line)
+}
+
+fn ci_yaml_quote_closes_on_line(value: &str, quote: char) -> bool {
+    let mut characters = value.chars().peekable();
+    while let Some(character) = characters.next() {
+        if quote == '"' && character == '\\' {
+            characters.next();
+        } else if character == quote {
+            if quote == '\'' && characters.peek() == Some(&quote) {
+                characters.next();
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Count continuation lines for a quoted mapping value. The raw source is
+/// needed because an aligned continuation can contain both `#` and `uses:`.
+pub(crate) fn ci_yaml_quoted_continuation(raw_field: &str, following_lines: &[&str]) -> usize {
+    // A comment on a bare sequence marker may contain an apparent key.
+    if !ci_yaml_strip_comment(raw_field).contains(':') {
+        return 0;
+    }
+    let Some((_, value)) = raw_field.split_once(':') else {
+        return 0;
+    };
+    let value = ci_yaml_node_value(value);
+    let Some(quote) = value
+        .chars()
+        .next()
+        .filter(|quote| matches!(quote, '"' | '\''))
+    else {
+        return 0;
+    };
+    if ci_yaml_quote_closes_on_line(&value[quote.len_utf8()..], quote) {
+        return 0;
+    }
+    for (index, line) in following_lines.iter().enumerate() {
+        if ci_yaml_quote_closes_on_line(line, quote) {
+            return index + 1;
+        }
+    }
+    following_lines.len()
+}
+
+/// Indentless sequences are legal YAML. A step marker can align with the
+/// job key introducing its sequence, without starting another job field.
+pub(crate) fn ci_yaml_job_field(job_column: usize, line: &str, indent: usize) -> bool {
+    job_column == indent && !line.starts_with('-')
+}
+
 pub(crate) fn ci_yaml_inline_list(value: &str) -> Option<Vec<String>> {
     let trimmed = value.trim();
     let inner = trimmed.strip_prefix('[')?.strip_suffix(']')?;
@@ -788,15 +876,19 @@ pub(crate) fn ci_yaml_strategy_matrix_size_at(
 /// `runs-on`, literal `strategy.matrix` dimensions, `timeout-minutes`, `name`,
 /// and `uses` references. Everything else is an explicit evidence gap.
 pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
-    let lines: Vec<(usize, String)> = text
-        .lines()
-        .filter_map(|raw| {
+    let raw_lines: Vec<_> = text.lines().collect();
+    let mut source_indices = Vec::new();
+    let lines: Vec<(usize, String)> = raw_lines
+        .iter()
+        .enumerate()
+        .filter_map(|(source_index, raw)| {
             let stripped = ci_yaml_strip_comment(raw);
             let trimmed_end = stripped.trim_end();
             if trimmed_end.trim().is_empty() {
                 return None;
             }
             let indent = trimmed_end.len() - trimmed_end.trim_start().len();
+            source_indices.push(source_index);
             Some((indent, trimmed_end.trim_start().to_owned()))
         })
         .collect();
@@ -912,11 +1004,57 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                 let mut uses = Vec::new();
                 let mut permissions = None;
                 let mut uses_secrets = BTreeSet::new();
-                let mut cursor = index + 1;
+                let first_field = index + 1;
+                let mut cursor = first_field;
+                let mut in_steps = false;
+                let (mut item_column, mut field_column) = (None, None);
+                let mut quoted_lines = 0..0;
                 while cursor < lines.len() && lines[cursor].0 > expected {
-                    let body = lines[cursor].1.as_str();
-                    let body = body.strip_prefix("- ").unwrap_or(body);
-                    ci_collect_secret_refs(body, &mut uses_secrets);
+                    let (indent, line) = &lines[cursor];
+                    ci_collect_secret_refs(line, &mut uses_secrets);
+                    let source_index = source_indices[cursor];
+                    if quoted_lines.contains(&source_index) {
+                        cursor += 1;
+                        continue;
+                    }
+                    let job_field = ci_yaml_job_field(lines[first_field].0, line, *indent);
+                    let body = if job_field {
+                        in_steps = line.split_once(':').is_some_and(|(key, _)| {
+                            matches!(
+                                ci_yaml_node_value(key.trim_end()),
+                                "steps" | "'steps'" | "\"steps\""
+                            )
+                        });
+                        (item_column, field_column) = (None, None);
+                        line.as_str()
+                    } else if in_steps
+                        && let Some(field) =
+                            ci_yaml_step_field((*indent, line), &mut item_column, &mut field_column)
+                    {
+                        field
+                    } else {
+                        cursor += 1;
+                        continue;
+                    };
+                    let start = source_index + 1;
+                    let continuation =
+                        ci_yaml_quoted_continuation(raw_lines[source_index], &raw_lines[start..]);
+                    quoted_lines = start..start + continuation;
+                    if let Some((key, rest)) = body.split_once(':')
+                        && matches!(
+                            ci_yaml_node_value(key.trim_end()),
+                            "uses" | "'uses'" | "\"uses\""
+                        )
+                    {
+                        let reference = ci_yaml_unquote(ci_yaml_node_value(rest));
+                        if !reference.is_empty() {
+                            uses.push(reference);
+                        }
+                    }
+                    if !job_field {
+                        cursor += 1;
+                        continue;
+                    }
                     if let Some(rest) = body.strip_prefix("runs-on:") {
                         let (items, next) = ci_yaml_list_at(&lines, cursor, lines[cursor].0, rest);
                         runs_on.extend(items);
@@ -935,11 +1073,6 @@ pub(crate) fn scan_workflow_text(path: &str, text: &str) -> CiWorkflowScan {
                         continue;
                     } else if let Some(rest) = body.strip_prefix("timeout-minutes:") {
                         timeout_minutes = rest.trim().parse::<u64>().ok().or(timeout_minutes);
-                    } else if let Some(rest) = body.strip_prefix("uses:") {
-                        let reference = ci_yaml_unquote(rest);
-                        if !reference.is_empty() {
-                            uses.push(reference);
-                        }
                     } else if let Some(rest) = body.strip_prefix("permissions:") {
                         let (value, next) =
                             ci_yaml_permissions_at(&lines, cursor, lines[cursor].0, rest);
