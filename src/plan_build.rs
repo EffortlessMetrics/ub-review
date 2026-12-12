@@ -245,39 +245,11 @@ pub(crate) fn print_plan(plan: &Plan, box_state: &BoxState) {
     }
 }
 
+mod comparison;
+
 impl DiffContext {
     pub(crate) fn from_git(root: &Path, base: &str, head: &str) -> Result<Self> {
-        let range = format!("{base}...{head}");
-        // Review the committed tree delta even when Git configuration hides
-        // submodule changes from interactive diff output.
-        let changed_files = git_lines(
-            root,
-            &["diff", "--ignore-submodules=none", "--name-only", &range],
-        )
-        .or_else(|_| {
-            git_lines(
-                root,
-                &[
-                    "diff",
-                    "--ignore-submodules=none",
-                    "--name-only",
-                    base,
-                    head,
-                ],
-            )
-        })
-        .with_context(|| format!("git diff --name-only {range}"))?;
-        let patch = git_text(
-            root,
-            &["diff", "--ignore-submodules=none", "--patch", &range],
-        )
-        .or_else(|_| {
-            git_text(
-                root,
-                &["diff", "--ignore-submodules=none", "--patch", base, head],
-            )
-        })
-        .unwrap_or_else(|_| String::new());
+        let (changed_files, patch) = comparison::read(root, base, head)?;
         let flags = classify_diff(&changed_files, &patch);
         let diff_class = classify_diff_class(&changed_files, &flags);
         Ok(Self {
@@ -300,13 +272,16 @@ pub(crate) fn git_lines(root: &Path, args: &[&str]) -> Result<Vec<String>> {
         .collect())
 }
 
-pub(crate) fn git_text(root: &Path, args: &[&str]) -> Result<String> {
-    let output = ProcessCommand::new("git")
+fn git_output(root: &Path, args: &[impl AsRef<std::ffi::OsStr>]) -> Result<std::process::Output> {
+    ProcessCommand::new("git")
         .arg("-C")
         .arg(root)
         .args(args)
         .output()
-        .with_context(|| "run git")?;
+        .context("run git")
+}
+
+fn checked_output(output: std::process::Output, args: &impl std::fmt::Debug) -> Result<Vec<u8>> {
     if !output.status.success() {
         bail!(
             "git {:?} failed: {}",
@@ -314,27 +289,19 @@ pub(crate) fn git_text(root: &Path, args: &[&str]) -> Result<String> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(output.stdout)
+}
+
+pub(crate) fn git_text(root: &Path, args: &[&str]) -> Result<String> {
+    git_text_owned(root, args)
 }
 
 pub(crate) fn git_text_owned(
     root: &Path,
     args: &[impl AsRef<std::ffi::OsStr> + std::fmt::Debug],
 ) -> Result<String> {
-    let output = ProcessCommand::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .output()
-        .with_context(|| "run git")?;
-    if !output.status.success() {
-        bail!(
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    let bytes = checked_output(git_output(root, args)?, &args)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 pub(crate) fn build_plan(

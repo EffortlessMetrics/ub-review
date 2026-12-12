@@ -561,6 +561,7 @@ fn commit_parents(root: &Path, oid: &str) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    mod git_diff;
     use super::*;
 
     struct Repo {

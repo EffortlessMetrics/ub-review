@@ -184,9 +184,7 @@ fn render_summary_for_phase(
     if diff.changed_files.is_empty() {
         text.push_str("- No changed files detected. Check checkout/base configuration.\n");
     } else {
-        for file in &diff.changed_files {
-            text.push_str(&format!("- `{file}`\n"));
-        }
+        diff.append_markdown_paths(&mut text);
     }
     text.push_str("\n## Notes\n\n");
     if plan.notes.is_empty() {
