@@ -26,13 +26,23 @@ expires = "2027-04-19"
 [[exception]]
 id = "clippy-too-many-arguments-artifact-writers"
 kind = "clippy-suppression"
-path = "src/main.rs"
+glob = "src/{builtin,calibration,main,model_exec,model_orchestration,proof/broker,proof/build,proof/red_green,render,shared_context_render}.rs"
 lint = "clippy::too_many_arguments"
 owner = "ub-review/core"
-reason = "Artifact writer functions currently pass explicit packet context while the receipt model settles; refactor after the packet contract is stable."
+reason = """
+Reviewed 2026-12-12 after module extraction. Retain only the existing explicit
+inputs at these boundaries until each caller can pass a named context:
+tool, write_calibration_artifact, write_review_artifacts,
+run_lane_continuation_turn, run_reporter_coordination,
+run_available_model_lanes, run_available_model_lanes_with_runner,
+run_follow_up_proof_broker_v0, run_follow_up_proof_broker_v0_with_runner,
+run_focused_build_proof_tasks_with_runner, run_focused_red_green_proof_tasks_with_runner,
+render_review_body, render_pull_request_review_body and render_shared_context.
+Remove each site from this inventory with its refactor.
+"""
 created = "2026-06-03"
-review_after = "2026-10-10"
-expires = "2026-12-03"
+review_after = "2027-01-12"
+expires = "2027-03-12"
 
 [[exception]]
 id = "non-rust-github-actions"
@@ -112,17 +122,79 @@ created = "2026-06-07"
 review_after = "2026-11-21"
 expires = "2026-12-22"
 
+# Reviewed 2026-12-12. Keep compatibility at the named consumers only.
+# The Action bootstrap and dormant premerge tests have separate receipts.
 [[exception]]
 id = "non-rust-release-scripts"
 kind = "non-rust-file"
-glob = "scripts/*"
+glob = "scripts/{quality-bootstrap,test-quality-bootstrap}.py"
 category = "release-tooling"
-language = "python/bash"
+language = "python"
 owner = "release/ci"
-reason = "Existing release and smoke wrappers remain for workflow compatibility; durable automation should move toward Rust or xtask-style checks after parity is proven. For #957, scripts/reconcile-task-projections.py and scripts/test-task-projections.py temporarily extend the existing Python artifact-verifier boundary, reusing its canonical revision and TaskLedger replay rather than introducing another authoritative reducer; #1292 owns their Rust parity migration before deletion. Also for #957, the publication-boundary family comprises scripts/reconcile-publication-boundaries.py (fail-closed entrypoint), scripts/reconcile-publication-boundaries-core.py (bounded reconciliation core), scripts/test-publication-boundaries.py (primary corpus), and scripts/test-publication-transaction-completeness.py (complete prepared-to-terminal accounting regression). These four publication files compare revision-bound prepared, skipped, post-success, post-error, terminal, transaction, and run-stage projections in shadow. They have no posting, scheduling, finalization, or enforcement authority and must be migrated into a durable Rust/verifier boundary or removed before #960 can make FinalizedOutcome production-authoritative. PR #1576 aligns the shadow comment-body bracket scanner with Rust for Markdown links, nested and escaped labels, and UTF-8 byte limits, with publication-reconciliation regressions. All six #957 scripts remain owned by release/ci and must be reviewed, migrated, or explicitly renewed with retained evidence by review_after 2026-10-10; expiry is not an implicit authority or migration decision."
+reason = "The quality-backfill workflow uses the #1345 bootstrap for read-only collection. The offline quality/bootstrap-contract suite checks its output and failure handling. Keep both until the native collector covers this workflow."
 created = "2026-06-03"
-review_after = "2026-10-10"
-expires = "2026-12-03"
+review_after = "2027-01-12"
+expires = "2027-03-12"
+
+[[exception]]
+id = "task-projection-shadow-scripts"
+kind = "non-rust-file"
+glob = "scripts/{reconcile-task-projections,test-task-projections}.py"
+category = "verification"
+language = "python"
+owner = "release/ci"
+reason = "The contained gate runs #957 projection regressions and the shadow report using the existing verifier replay. Keep the Python writer until #1292 demonstrates hosted Rust parity on the same packets. Neither reader schedules tasks or decides the gate."
+created = "2026-12-12"
+review_after = "2027-01-12"
+expires = "2027-03-12"
+
+[[exception]]
+id = "publication-boundary-shadow-scripts"
+kind = "non-rust-file"
+glob = "scripts/{reconcile-publication-boundaries,reconcile-publication-boundaries-core,test-publication-boundaries,test-publication-transaction-completeness}.py"
+category = "verification"
+language = "python"
+owner = "release/ci"
+reason = "The contained gate runs the #957 publication regression suites and compares preparation, delivery and terminal artifacts in shadow. Keep the entrypoint, bounded core and both suites together until migration or retirement before #960. These scripts cannot post reviews or decide outcomes."
+created = "2026-12-12"
+review_after = "2027-01-12"
+expires = "2027-03-12"
+
+[[exception]]
+id = "offline-packet-verifiers"
+kind = "non-rust-file"
+glob = "scripts/{verify-bun-review-artifacts,verify-model-smoke-artifacts}.py"
+category = "verification"
+language = "python"
+owner = "release/ci"
+reason = "The gate, independent baseline and Action smoke consume the standalone packet verifier or its self-test. The separate model smoke reader validates live provider evidence. Preserve independent packet checks without a candidate build until replacement readers have parity."
+created = "2026-12-12"
+review_after = "2027-01-12"
+expires = "2027-03-12"
+
+[[exception]]
+id = "runner-bootstrap-wrappers"
+kind = "non-rust-file"
+glob = "scripts/{install-gh-runner-tools,install-review-image-tools}.sh"
+category = "release-tooling"
+language = "bash"
+owner = "release/ci"
+reason = "The composite Action and documented runner image need package-manager setup before the review binary runs. Keep these bootstrap entrypoints while the analyzer bundle is qualified. The Action bootstrap and CLI contract tests check tool selection."
+created = "2026-12-12"
+review_after = "2027-01-12"
+expires = "2027-03-12"
+
+[[exception]]
+id = "local-cargo-wrappers"
+kind = "non-rust-file"
+glob = "scripts/{check-pr,smoke-local}.sh"
+category = "release-tooling"
+language = "bash"
+owner = "release/ci"
+reason = "CLAUDE.md documents these local Cargo baseline and smoke entrypoints. The smoke wrapper uses xtask for base selection and the CLI for gate enforcement. Keep compatibility until native recipes replace both callers."
+created = "2026-12-12"
+review_after = "2027-01-12"
+expires = "2027-03-12"
 
 [[exception]]
 id = "non-rust-fixtures"
