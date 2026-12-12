@@ -1202,16 +1202,12 @@ pub(crate) fn write_sensor_status(
 /// unrelated files. Invalidate the prior status before publishing this attempt.
 fn prepare_skipped_verifier_receipts(out: &Path, dir: &Path) -> Result<()> {
     for path in [out.join("sensors").as_path(), dir] {
-        match fs::create_dir(path) {
-            Ok(()) => {}
-            Err(e)
-                if e.kind() == io::ErrorKind::AlreadyExists
-                    && fs::symlink_metadata(path)?.is_dir() => {}
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!("prepare verifier receipt directory {}", path.display())
-                });
-            }
+        if let Err(error) = fs::create_dir(path)
+            && (error.kind() != io::ErrorKind::AlreadyExists
+                || !fs::symlink_metadata(path)?.is_dir())
+        {
+            return Err(error)
+                .with_context(|| format!("prepare verifier receipt directory {}", path.display()));
         }
     }
     remove_prior_sensor_status(dir)?;
@@ -1319,8 +1315,24 @@ mod tests {
         let out = tempfile::tempdir()?;
         let sensor = sensor_plan("artifact-verifier", "python", false);
         let dir = out.path().join("sensors/artifact-verifier");
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join("stdout.txt"), "previous verifier passed")?;
+        write_sensor_status(
+            out.path(),
+            &sensor,
+            SensorStatusWrite {
+                status: "ok",
+                argv: &[],
+                duration_ms: 1,
+                reason: "previous verifier passed",
+                exit_code: Some(0),
+                timed_out: false,
+            },
+        )?;
+        let stdout = dir.join("stdout.txt");
+        assert!(fs::read(&stdout)?.is_empty());
+        assert!(fs::read(dir.join("stderr.txt"))?.is_empty());
+        fs::write(&stdout, "previous verifier passed")?;
+        let retained = out.path().join("retained");
+        fs::hard_link(&stdout, &retained)?;
         fs::write(dir.join("stderr.txt"), "previous diagnostic")?;
         fs::write(dir.join("notes"), "keep")?;
         for _ in 0..2 {
@@ -1346,7 +1358,44 @@ mod tests {
             assert!(fs::read(dir.join("stdout.txt"))?.is_empty());
             assert!(fs::read(dir.join("stderr.txt"))?.is_empty());
             assert_eq!(fs::read_to_string(dir.join("notes"))?, "keep");
+            assert_eq!(fs::read_to_string(&retained)?, "previous verifier passed");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn skipped_verifier_rejects_blocked_paths_and_invalidates_old_success() -> Result<()> {
+        use super::prepare_skipped_verifier_receipts;
+        let out = tempfile::tempdir()?;
+        let sensors = out.path().join("sensors");
+        let dir = sensors.join("artifact-verifier");
+        fs::create_dir(&sensors)?;
+        fs::write(&dir, "keep")?;
+        let Err(error) = prepare_skipped_verifier_receipts(out.path(), &dir) else {
+            bail!("accepted a file as receipt directory");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("prepare verifier receipt directory")
+        );
+        assert_eq!(fs::read_to_string(&dir)?, "keep");
+        fs::remove_file(&dir)?;
+        prepare_skipped_verifier_receipts(out.path(), &dir)?;
+        let status = dir.join("ub-review-sensor-status.json");
+        fs::write(&status, "prior success")?;
+        let blocked = dir.join("stderr.txt");
+        fs::remove_file(&blocked)?;
+        fs::create_dir(&blocked)?;
+        let Err(error) = prepare_skipped_verifier_receipts(out.path(), &dir) else {
+            bail!("accepted a directory as a stream");
+        };
+        assert_eq!(
+            error.to_string(),
+            format!("remove stale {}", blocked.display())
+        );
+        assert!(!status.exists());
+        assert!(blocked.is_dir());
         Ok(())
     }
 

@@ -89,7 +89,18 @@ containment. Use disposable runners and inspect size before expanding a pilot.
 
 ## 2. Evaluation config
 
-`policy/ub-review.toml`:
+This example assumes the target Rust repository has no
+`scripts/verify-bun-review-artifacts.py`. A fresh `gh-runner` starter checks
+the reviewed Git tree and skips the verifier when the script is absent.
+A tracked link in the path or a non-regular file leaves missing evidence.
+Older binaries and explicit tool selections can still try to run a missing
+script and record Python exit 2. The example disables this sensor explicitly
+for compatibility. If your repository supplies the script, omit the example's
+`[tools.artifact-verifier]` table. An explicit `--config` selects one file.
+Carry any existing verifier policy into that file because the CLI does not
+merge it with `.ub-review.toml`.
+
+Create `policy/ub-review.toml` on the evaluation branch.
 
 ```toml
 profile = "gh-runner"
@@ -102,7 +113,28 @@ head = "HEAD"
 
 [review_body]
 summary_only_body = "suppress"
+
+[tools.artifact-verifier]
+enabled = false
 ```
+
+The local review executes repository code, including Cargo tests. Use a
+trusted, clean checkout with the configuration committed and the development
+binary on `PATH`. Run this command from the repository root at an ordinary
+non-merge commit. Choose a locally available base ref for your change and a
+fresh output directory for each comparison.
+
+```bash
+ub-review run --root . --config policy/ub-review.toml \
+  --base origin/main --head "$(git rev-parse HEAD)" \
+  --profile gh-runner --review-mode advisory --model-mode off \
+  --posting artifact-only --no-github-summary --out target/ub-review
+```
+
+Open `target/ub-review/review/review.md`. For this example, the verifier
+status in `target/ub-review/sensors/artifact-verifier/ub-review-sensor-status.json`
+should be `skipped` by configuration. This setting affects only the target's
+local sensor. Keep any independent workflow checks of the resulting packet.
 
 The workflow's exact base/head arguments select the reviewed revision. Do not
 copy Bun-specific Required obligations or claim the generic profile replaces

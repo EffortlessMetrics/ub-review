@@ -2831,7 +2831,7 @@ struct ProviderPreflightReceipt {
     cache_usage: ModelCacheUsage,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 struct ModelEvidenceIssue {
     lane: String,
     provider: String,
@@ -3999,15 +3999,15 @@ struct ModelLaneTaskResult {
     result: Result<ModelCallOutcome<LaneModelOutput>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 enum ReviewBodyAudience {
     PullRequest,
-    Artifact,
+    Artifact(ModelMode),
 }
 
 impl ReviewBodyAudience {
     fn include_successful_lane_table(self) -> bool {
-        matches!(self, Self::Artifact)
+        matches!(self, Self::Artifact(_))
     }
 }
 
@@ -5352,9 +5352,12 @@ fn write_review_artifacts(
     // Sensor evidence issues are collected after the late-phase join below
     // (#325): collecting here would misread still-running late sensors as
     // missing evidence.
+    // Off still has configured lane receipts. None of those initial skips owes output.
     let mut missing_or_failed_model_evidence = model_lanes
         .iter()
-        .filter(|receipt| is_model_receipt_evidence_issue(receipt))
+        .filter(|receipt| {
+            !matches!(args.model_mode, ModelMode::Off) && is_model_receipt_evidence_issue(receipt)
+        })
         .map(model_issue_from_receipt)
         .collect::<Vec<_>>();
     let mut summary_only_findings = Vec::new();
@@ -17660,9 +17663,12 @@ index 1111111..2222222 100644
             &[] as &[Observation],
             &[] as &[ProofReceipt],
             60_000,
-            ReviewBodyAudience::Artifact,
+            ReviewBodyAudience::Artifact(ModelMode::Auto),
         );
 
+        assert!(body.contains("no actionable inline or summary-only findings"));
+        assert_eq!(body.find("No usable model lane output"), None);
+        assert_eq!(body.find("Model review was disabled"), None);
         assert!(body.contains("## Model lanes"));
         assert!(body.contains("Lane: `ub-memory-lifetime`"));
         assert!(body.contains("Provider: `minimax`"));
@@ -18842,6 +18848,98 @@ index 1111111..2222222 100644
         assert!(!body.contains("oracle lane transcript"));
         assert!(!body.contains("red/green lane transcript"));
         assert!(!has_standalone_approval_line(&body));
+    }
+
+    #[test]
+    fn artifact_review_preserves_missing_or_failed_proof_receipts() {
+        let render = |receipts: &[ProofReceipt]| {
+            render_review_body(
+                "shared-context",
+                &test_plan(Vec::new()),
+                &test_diff(),
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                receipts,
+                60_000,
+                ReviewBodyAudience::Artifact(ModelMode::Auto),
+            )
+        };
+        assert!(render(&[]).contains("## Missing or failed evidence\n\n- None recorded."));
+        let passing = test_proof_receipt("head_passed", "passed");
+        assert!(render(&[passing]).contains("## Missing or failed evidence\n\n- None recorded."));
+        for result in [
+            "head_failed",
+            "timed_out",
+            "skipped_budget",
+            "non_discriminating",
+        ] {
+            for stamped in [false, true] {
+                let mut receipt = test_proof_receipt(result, "failed");
+                receipt.id = "proof-artifact-gap".to_owned();
+                receipt.commands[0].exit_code = Some(1);
+                if result == "timed_out" {
+                    receipt.commands[0].status = "timed_out".to_owned();
+                    receipt.commands[0].exit_code = None;
+                }
+                if stamped {
+                    receipt.revision = Some(super::RevisionRef {
+                        digest: "a".repeat(64),
+                        semantics: "merge_result".to_owned(),
+                        reviewed_commit: "b".repeat(40),
+                    });
+                }
+                let public_body = render_review_body(
+                    "shared-context",
+                    &test_plan(Vec::new()),
+                    &test_diff(),
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    &[],
+                    std::slice::from_ref(&receipt),
+                    60_000,
+                    ReviewBodyAudience::PullRequest,
+                );
+                if result == "head_failed" {
+                    assert!(
+                        public_body
+                            .contains("Needs focused proof failure resolved before upstream.")
+                    );
+                    assert!(public_body.contains("Focused HEAD proof failed (exit 1)"));
+                    assert!(!public_body.contains(&receipt.id));
+                    assert!(!public_body.contains("revision"));
+                } else {
+                    // An optional, unlinked unavailable proof stays artifact-only.
+                    assert!(public_body.is_empty());
+                }
+                let body = render(std::slice::from_ref(&receipt));
+                assert!(
+                    !body.contains("## Missing or failed evidence\n\n- None recorded."),
+                    "{result}: {body}"
+                );
+                assert!(body.contains("review/proof_receipts.json#proof-artifact-gap"));
+                assert!(body.contains(&format!("`{result}`")));
+                if let Some(revision) = &receipt.revision {
+                    assert!(body.contains(&revision.digest));
+                    assert!(body.contains(&revision.reviewed_commit));
+                    assert!(body.contains(&revision.semantics));
+                } else {
+                    assert!(body.contains("revision unrecorded"));
+                    assert!(body.contains("legacy base `origin/main`, head `HEAD`"));
+                }
+                assert_eq!(
+                    body.matches("review/proof_receipts.json#proof-artifact-gap")
+                        .count(),
+                    1
+                );
+            }
+        }
     }
 
     #[test]
@@ -24861,7 +24959,7 @@ index 1111111..2222222 100644
             &[] as &[Observation],
             &[] as &[ProofReceipt],
             1_000,
-            ReviewBodyAudience::Artifact,
+            ReviewBodyAudience::Artifact(ModelMode::Auto),
         );
 
         assert!(body.len() <= 1_000);

@@ -291,6 +291,11 @@ fn gh_runner_starter_discovers_the_repository_verifier_and_respects_explicit_pol
     check(false, false)?;
     write_file(
         &config,
+        &format!("{inherited}\n[tools.artifact-verifier]\n"),
+    )?;
+    check(false, true)?;
+    write_file(
+        &config,
         &format!("{inherited}\n[tools.artifact-verifier]\nenabled = true\n"),
     )?;
     check(false, true)?;
@@ -303,7 +308,7 @@ fn gh_runner_starter_discovers_the_repository_verifier_and_respects_explicit_pol
 }
 
 #[test]
-fn linked_verifier_directory_is_reported_as_missing_evidence() -> Result<()> {
+fn linked_parent_and_directory_leaf_are_reported_as_missing_evidence() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("repo");
@@ -335,18 +340,57 @@ fn linked_verifier_directory_is_reported_as_missing_evidence() -> Result<()> {
 
     let bin = env!("CARGO_BIN_EXE_ub-review");
     run(&repo, bin, &["init", "--profile", "gh-runner"])?;
-    assert_inherited_verifier_indeterminate(&repo, bin, &temp.path().join("packet"))
-}
+    let check = |out: &std::path::Path| -> Result<()> {
+        run(
+            &repo,
+            bin,
+            &[
+                "run",
+                "--base",
+                "HEAD^",
+                "--head",
+                "HEAD",
+                "--dry-run",
+                "--model-mode",
+                "off",
+                "--posting",
+                "artifact-only",
+                "--out",
+                path_str(out)?,
+            ],
+        )?;
+        let receipt: serde_json::Value = serde_json::from_slice(&fs::read(
+            out.join("sensors/artifact-verifier/ub-review-sensor-status.json"),
+        )?)?;
+        assert_eq!(receipt["status"], "skipped");
+        assert!(
+            receipt["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("indeterminate"))
+        );
+        let summary = fs::read_to_string(out.join("running-summary.md"))?;
+        let missing = summary
+            .split_once("## Missing evidence\n")
+            .context("missing evidence section")?
+            .1
+            .split("\n## ")
+            .next()
+            .context("empty summary")?;
+        assert!(
+            missing
+                .lines()
+                .any(|line| line.contains("artifact-verifier") && line.contains("indeterminate"))
+        );
+        Ok(())
+    };
+    check(&temp.path().join("link"))?;
 
-#[test]
-fn verifier_filename_that_is_a_directory_is_missing_evidence() -> Result<()> {
-    let _guard = cli_subprocess_test_lock()?;
-    let temp = tempfile::tempdir()?;
-    let repo = temp.path().join("repo");
-    init_minimal_repo(&repo)?;
+    // Replace the parent link in the index with an ordinary directory
+    // containing a subdirectory whose name matches the verifier script.
+    run(&repo, "git", &["rm", "--cached", "scripts"])?;
     write_file(
         &repo.join("scripts/verify-bun-review-artifacts.py/README.txt"),
-        "inert documentation, not a verifier script\n",
+        "inert documentation\n",
     )?;
     run(&repo, "git", &["add", "scripts"])?;
     run(
@@ -354,55 +398,5 @@ fn verifier_filename_that_is_a_directory_is_missing_evidence() -> Result<()> {
         "git",
         &["commit", "-m", "Add inert verifier-named directory"],
     )?;
-    let bin = env!("CARGO_BIN_EXE_ub-review");
-    run(&repo, bin, &["init", "--profile", "gh-runner"])?;
-    assert_inherited_verifier_indeterminate(&repo, bin, &temp.path().join("packet"))
-}
-
-fn assert_inherited_verifier_indeterminate(
-    repo: &std::path::Path,
-    bin: &str,
-    out: &std::path::Path,
-) -> Result<()> {
-    run(
-        repo,
-        bin,
-        &[
-            "run",
-            "--base",
-            "HEAD^",
-            "--head",
-            "HEAD",
-            "--dry-run",
-            "--model-mode",
-            "off",
-            "--posting",
-            "artifact-only",
-            "--out",
-            path_str(out)?,
-        ],
-    )?;
-    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(
-        out.join("sensors/artifact-verifier/ub-review-sensor-status.json"),
-    )?)?;
-    assert_eq!(receipt["status"], "skipped");
-    assert!(
-        receipt["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("indeterminate"))
-    );
-    let summary = fs::read_to_string(out.join("running-summary.md"))?;
-    let missing = summary
-        .split_once("## Missing evidence\n")
-        .context("missing evidence section")?
-        .1
-        .split("\n## ")
-        .next()
-        .context("empty summary")?;
-    assert!(
-        missing
-            .lines()
-            .any(|line| line.contains("artifact-verifier") && line.contains("indeterminate"))
-    );
-    Ok(())
+    check(&temp.path().join("directory"))
 }

@@ -278,18 +278,15 @@ pub(crate) fn reviewed_verifier_presence(
     let mut entry = |path: &str| query(["ls-tree", "--full-tree", treeish, "--", path]);
     let verifier = crate::BUN_ARTIFACT_VERIFIER;
     let leaf = entry(verifier)?;
+    let mut fields = leaf.split_ascii_whitespace();
+    if matches!(
+        (fields.next(), fields.next()),
+        (Some("100644" | "100755"), Some("blob"))
+    ) {
+        return Ok(VerifierPresence::Present);
+    }
     if !leaf.is_empty() {
-        let mut fields = leaf.split_ascii_whitespace();
-        return Ok(
-            if matches!(
-                (fields.next(), fields.next()),
-                (Some("100644" | "100755"), Some("blob"))
-            ) {
-                VerifierPresence::Present
-            } else {
-                VerifierPresence::Indeterminate
-            },
-        );
+        return Ok(VerifierPresence::Indeterminate);
     }
     // ls-tree does not descend through symlinks or gitlinks. An empty leaf
     // lookup is inconclusive across either boundary. Inspect individual
@@ -773,9 +770,53 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_verifier_presence_requires_a_regular_tracked_blob() -> Result<()> {
+        use VerifierPresence::*;
+        for (entry, expected) in [
+            ("100644 blob", Present),
+            ("100755 blob", Present),
+            ("120000 blob", Indeterminate),
+            ("160000 commit", Indeterminate),
+            ("040000 tree", Indeterminate),
+        ] {
+            let presence = reviewed_verifier_presence("reviewed", |args| {
+                assert_eq!(
+                    args,
+                    [
+                        "ls-tree",
+                        "--full-tree",
+                        "reviewed",
+                        "--",
+                        "scripts/verify-bun-review-artifacts.py"
+                    ]
+                );
+                Ok(entry.to_owned())
+            })?;
+            assert_eq!(presence, expected, "{entry}");
+        }
+        for (parent, expected) in [
+            ("", Absent),
+            ("040000 tree", Absent),
+            ("120000 blob", Indeterminate),
+            ("160000 commit", Indeterminate),
+        ] {
+            let presence = reviewed_verifier_presence("reviewed", |args| {
+                Ok(if args[4] == "scripts" { parent } else { "" }.to_owned())
+            })?;
+            assert_eq!(presence, expected, "{parent}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn trusted_verifier_presence_follows_the_derived_tree() -> Result<()> {
         let repo = init_repo()?;
-        let absent = commit_file(&repo, "README.md", "base\n", "base")?;
+        let absent = commit_file(
+            &repo,
+            ".ub-review.toml",
+            "profile = 'gh-runner'\n[profiles.gh-runner.guards]\nmax_load_1m = 1e9\nmin_free_disk_mb = 0\nmin_free_mem_mb = 0\n",
+            "base",
+        )?;
         let present = commit_file(
             &repo,
             crate::BUN_ARTIFACT_VERIFIER,
@@ -786,16 +827,27 @@ mod tests {
             git(&repo, &["checkout", "-q", "--detach", base])?;
             let base_tree = git(&repo, &["rev-parse", "HEAD^{tree}"])?;
             let patch = git(&repo, &["diff", "--binary", base, head])?;
-            let (_, _, discovered) =
-                derive_patched_tree(repo.root(), base_tree.trim(), patch.as_bytes())?;
-            assert_eq!(
-                discovered,
-                if expected {
-                    VerifierPresence::Present
-                } else {
-                    VerifierPresence::Absent
-                }
-            );
+            let temp = tempfile::tempdir()?;
+            let changed = temp.path().join("changed");
+            let patch_path = temp.path().join("patch");
+            fs::write(&changed, crate::BUN_ARTIFACT_VERIFIER)?;
+            fs::write(&patch_path, patch)?;
+            let mut args = crate::tests::test_run_args(temp.path().join("out"));
+            args.review.root = repo.root().to_owned();
+            args.review.config = Some(repo.root().join(".ub-review.toml"));
+            args.review.trusted_base_tree = Some(base_tree.trim().to_owned());
+            // Neither the trusted checkout nor an unresolved head label can
+            // tell us whether this patch adds or removes the verifier.
+            args.review.trusted_head_sha = Some("f".repeat(40));
+            args.review.trusted_changed_files = Some(changed);
+            args.review.trusted_diff_patch = Some(patch_path);
+            let (_, _, _, plan, _) = crate::prepare_plan(&args.review, false, &args.selectors)?;
+            let verifier = plan
+                .sensors
+                .iter()
+                .find(|sensor| sensor.id == "artifact-verifier")
+                .context("missing verifier")?;
+            assert_eq!(verifier.run, expected, "{}", verifier.reason);
             assert_eq!(
                 repo.root().join(crate::BUN_ARTIFACT_VERIFIER).exists(),
                 !expected

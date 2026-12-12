@@ -377,9 +377,123 @@ class Projections(unittest.TestCase):
                         self.assertLessEqual(len(result.stdout), subject.MAX_REPORT_BYTES)
                         self.assertEqual(read_json(root, subject.REPORT_PATH), report if publish else stale)
 
+    def test_malformed_grant_consumers_preserve_the_cli_report(self):
+        path = "review/resource_leases.json"
+        leases = read_json(self.root, path)
+        # A well-formed consumer without a receipt remains an ordinary contradiction.
+        leases.append(dict(leases[0], id="unknown", consumer="another-proof"))
+        write_json(self.root, path, leases)
+        unknown = {"code": "granted_lease_without_receipt", "artifact": path, "identity": "unknown"}
+        report = self.report()
+        self.assertFalse(report["input_unavailable"])
+        self.assertIn(unknown, report["issues"])
+
+        invalid = [dict(leases[0], id="missing")]
+        del invalid[0]["consumer"]
+        for index, consumer in enumerate(([], {}, None, True, 1, "", "  ")):
+            invalid.append(dict(leases[0], id=f"bad-{index}", consumer=consumer))
+        write_json(self.root, path, leases + invalid)
+        self.change("work_queue.json", lambda row: row["tasks"][0].update(status="planned"))
+        command = [sys.executable, str(HERE / "reconcile-task-projections.py"), str(self.root)]
+        for publish in (False, True):
+            with self.subTest(publish=publish):
+                stale = {"schema": subject.SCHEMA, "status": "coherent", "stale": True}
+                write_json(self.root, subject.REPORT_PATH, stale)
+                result = subprocess.run([*command, *(["--write-report"] if publish else [])],
+                                        capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertLessEqual(len(result.stdout), subject.MAX_REPORT_BYTES)
+                report = json.loads(result.stdout)
+                self.assertTrue(report["input_unavailable"])
+                self.assertEqual(report["status"], "contradictory")
+                self.assertEqual(report["coverage"]["task_ledger"], "replay_verified")
+                self.assertEqual(report["counts"]["executed_proof_command_tasks"], 1)
+                self.assertIn("successful_sensor_left_planned", {x["code"] for x in report["issues"]})
+                self.assertEqual([x for x in report["issues"] if x["code"] == unknown["code"]], [unknown])
+                self.assertEqual({x["identity"] for x in report["issues"]
+                                  if x["code"] == "invalid_lease_consumer" and x["artifact"] == path},
+                                 {lease["id"] for lease in invalid})
+                self.assertEqual(read_json(self.root, subject.REPORT_PATH), report if publish else stale)
+
     def test_required_missing_link_under_pass(self):
         self.change("review/proof_receipts.json", lambda x: x[0].update(request_ids=[]))
         self.assertIn("pass_without_required_receipt", self.codes())
+
+    def test_required_doc_capacity_deferral_points_to_the_gate_task(self):
+        # Reduced from #1666, with the fixture's independent, successful receipt.
+        request_id = "proof-0001-d97c389baa65"
+        gate_path = "review/gate_outcome.json"
+        request_path = "review/proof_requests.json"
+        request = {"schema": "ub-review.proof_request.v1", "id": request_id,
+                   "lane": "intelligent-ci-policy", "required": True, "status": "deferred",
+                   "command": "cargo doc --workspace --no-deps --locked"}
+        self.change(request_path, lambda rows: rows.append(request))
+        task = {"task_id": "proof-build-f5e93291b352", "kind": "focused-build",
+                "status": "deferred_by_safe_wind_down", "reason": "proof task capacity is exhausted",
+                "request_ids": [request_id], "receipt_ids": [], "receipts_present": False}
+        self.change(gate_path, lambda gate: gate.update(
+            gate_result="not_proven", required_proof={"matched": 2, "passed": 1, "failed": 0, "skipped": 1},
+            planner_required_proofs={"total": 1, "proven": 0, "unproven": 1, "unproven_tasks": [task]}))
+        code = "required_request_reported_capacity_deferral"
+
+        def observations(report):
+            return [row for row in report["observations"] if row["code"] == code]
+
+        report = self.report()
+        self.assertEqual(observations(report), [
+            {"code": code, "artifact": gate_path + "#/planner_required_proofs/unproven_tasks/0",
+             "identity": request_id}])
+        self.assertIn({"code": "pass_without_required_receipt", "artifact": gate_path,
+                       "identity": request_id}, report["issues"])
+        # A shared task can serve optional and already-receipted requests too.
+        self.change(request_path, lambda rows: rows.append(dict(request, id="optional", required=False)))
+        self.change(gate_path, lambda gate: gate["planner_required_proofs"]["unproven_tasks"][0].update(
+            request_ids=["optional", "request-a", "unrelated", request_id]))
+        self.assertEqual(observations(self.report()), observations(report))
+        for updates in ({"task_id": " "}, {"task_id": None}, {"status": "selected"}, {"reason": "proof-time allocation is exhausted"},
+                        {"request_ids": ["request-a", "optional"]}):
+            with self.subTest(updates=updates):
+                self.change(gate_path, lambda gate: gate["planner_required_proofs"].update(
+                    unproven_tasks=[dict(task, **updates)]))
+                self.assertEqual(observations(self.report()), [])
+        self.change(gate_path, lambda gate: gate["planner_required_proofs"].update(unproven_tasks=[task]))
+        receipt_path = "review/proof_receipts.json"
+        receipts = read_json(self.root, receipt_path)
+        write_json(self.root, receipt_path, [])
+        empty = self.report()
+        self.assertEqual(empty["counts"]["proof_receipts"], 0)
+        self.assertEqual(observations(empty), observations(report))
+        (self.root / receipt_path).unlink()
+        missing = self.report()
+        self.assertIsNone(missing["counts"]["proof_receipts"])
+        self.assertEqual(observations(missing), [])
+        self.assertIn({"code": "missing_projection", "artifact": receipt_path, "identity": ""},
+                      missing["issues"])
+        for invalid in ([None], [dict(receipts[0], request_ids="invalid")], [{}]):
+            with self.subTest(invalid=invalid):
+                write_json(self.root, receipt_path, invalid)
+                self.assertEqual(observations(self.report()), [])
+        write_json(self.root, receipt_path, receipts)
+        self.change(gate_path, lambda gate: gate.update(
+            revision=dict(self.binding, digest="0" * 64), planner_required_proofs={"unproven_tasks": [task]}))
+        self.assertEqual(observations(self.report()), [])
+
+    def test_answered_head_only_task_is_not_a_capacity_deferral(self):
+        # A head-only receipt can answer configured proof without satisfying
+        # planner red/green credit. The recorded status still matters.
+        task = {"task_id": "proof-a", "kind": "focused-head",
+                "status": "answered_by_existing_receipt",
+                "reason": "task already has terminal receipt(s): proof-a",
+                "request_ids": ["request-a"], "receipt_ids": ["proof-a"], "receipts_present": False}
+        self.change("review/gate_outcome.json", lambda gate: gate.update(
+            gate_result="not_proven",
+            planner_required_proofs={"total": 1, "proven": 0, "unproven": 1, "unproven_tasks": [task]}))
+        report = self.report()
+        self.assertFalse(report["input_unavailable"])
+        self.assertEqual(report["counts"]["executed_proof_command_tasks"], 1)
+        self.assertEqual({row["code"] for row in report["issues"]}, {"legacy_pass_with_truthful_not_proven"})
+        self.assertNotIn("required_request_reported_capacity_deferral",
+                         {row["code"] for row in report["observations"]})
 
     def test_accounting_coherence_is_not_a_product_pass(self):
         # A correctly accounted deterministic failure is coherent, not clean.

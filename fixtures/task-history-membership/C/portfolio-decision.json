@@ -1,0 +1,14 @@
+{
+  "task_id": "proof-build-5ad42375afb8",
+  "kind": "focused-build",
+  "status": "answered_by_existing_receipt",
+  "reason": "task already has terminal receipt(s): proof-build-5ad42375afb8",
+  "required": true,
+  "estimated_cost_sec": 30,
+  "request_ids": [
+    "proof-0000-a3b0f2f8cbe0"
+  ],
+  "receipt_ids": [
+    "proof-build-5ad42375afb8"
+  ]
+}
