@@ -645,8 +645,13 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
         joined(lease, lease_path)
         if lease.get("schema") != "ub-review.resource_lease.v1":
             packet.issue("unsupported_lease_schema", lease_path, lease.get("id", ""))
-        if lease.get("status") == "granted" and lease.get("consumer") not in receipt_index:
-            packet.issue("granted_lease_without_receipt", lease_path, lease.get("id", ""))
+        if lease.get("status") == "granted":
+            consumer = lease.get("consumer")
+            if not isinstance(consumer, str) or not consumer.strip():
+                packet.input_unavailable = True
+                packet.issue("invalid_lease_consumer", lease_path, lease.get("id", ""))
+            elif consumer not in receipt_index:
+                packet.issue("granted_lease_without_receipt", lease_path, lease.get("id", ""))
     for proof in proofs:
         if any(owner is proof and c.get("side") == "head"
                and c.get("status") in {"passed", "failed", "timed_out"}
