@@ -17,8 +17,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
 use crate::artifacts::CROSS_LANE_MESSAGE_SCHEMA;
 
@@ -28,7 +28,8 @@ pub(crate) struct CrossLaneMessage {
     pub(crate) schema: String,
     /// Monotonic sequence number (drives ordering/replay, not wall-clock).
     pub(crate) seq: u64,
-    pub(crate) ts: DateTime<Utc>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub(crate) ts: OffsetDateTime,
     pub(crate) kind: CrossLaneMessageKind,
     /// Originating thread/lane/actor ("tests-oracle", "reporter", "proof-broker").
     pub(crate) from: String,
@@ -112,7 +113,7 @@ impl MessageLog {
         let msg = CrossLaneMessage {
             schema: CROSS_LANE_MESSAGE_SCHEMA.to_owned(),
             seq,
-            ts: Utc::now(),
+            ts: OffsetDateTime::now_utc(),
             kind,
             from: from.to_owned(),
             to: to.to_owned(),
@@ -164,6 +165,13 @@ mod tests {
         assert_eq!(lines.len(), 2);
         let m0: CrossLaneMessage = serde_json::from_str(lines[0])?;
         let m1: CrossLaneMessage = serde_json::from_str(lines[1])?;
+        let row: serde_json::Value = serde_json::from_str(lines[0])?;
+        let stamp = row["ts"].as_str().context("message had no timestamp")?;
+        assert!(stamp.ends_with('Z'));
+        assert_eq!(
+            OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)?,
+            m0.ts
+        );
         assert_eq!(m0.kind, CrossLaneMessageKind::LaneReport);
         assert_eq!(m0.from, "tests-oracle");
         assert_eq!(m0.to, "reporter");

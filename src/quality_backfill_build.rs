@@ -159,7 +159,7 @@ pub(crate) fn build_quality_backfill_artifact(
 
     QualityBackfillArtifact {
         schema: QUALITY_BACKFILL_SCHEMA,
-        as_of: Utc::now().date_naive().to_string(),
+        as_of: OffsetDateTime::now_utc().date().to_string(),
         window_scope: "rolling_v1",
         window_days,
         window_runs,
