@@ -1,14 +1,10 @@
 //! Review the exact names returned by Git even when interactive formatting
 //! or the worktree changes between admission and sensor execution.
 
-#[cfg(unix)]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::fs;
 
-#[cfg(unix)]
-use super::commit_file;
-use super::{git, init_repo};
+use super::{commit_file, git, init_repo};
 use crate::{DiffContext, changed_paths_for_tokmd_context};
 
 #[test]
@@ -38,13 +34,18 @@ fn changed_paths_match_git_names_with_quoting_and_renames() -> Result<()> {
     for path in paths {
         fs::write(root.join(path), "// after\n")?;
     }
-    git(&repo, &["mv", "old name.rs", "new 雪.rs"])?;
+    #[cfg(unix)]
+    let destination = "new\t雪.rs";
+    #[cfg(not(unix))]
+    let destination = "new 雪.rs";
+    git(&repo, &["mv", "old name.rs", destination])?;
     fs::remove_file(root.join("deleted.rs"))?;
     git(&repo, &["add", "."])?;
     git(&repo, &["commit", "-qm", "head"])?;
     let mut expected = paths.to_vec();
-    expected.extend(["deleted.rs", "new 雪.rs"]);
+    expected.extend(["deleted.rs", destination]);
     expected.sort_unstable();
+    git(&repo, &["config", "diff.renames", "true"])?;
     for quote in ["true", "false"] {
         git(&repo, &["config", "core.quotePath", quote])?;
         let names = git(&repo, &["diff", "--name-only", "-z", "HEAD~1...HEAD", "--"])?;
@@ -77,6 +78,42 @@ fn changed_paths_match_git_names_with_quoting_and_renames() -> Result<()> {
             .collect();
         assert_eq!(changed_paths_for_tokmd_context(root, &plan), present);
     }
+    Ok(())
+}
+
+#[test]
+fn gitlinks_stay_visible_under_ignored_submodule_defaults() -> Result<()> {
+    let repo = init_repo()?;
+    let base = commit_file(&repo, "file", "base\n", "base")?;
+    git(
+        &repo,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{base},embedded"),
+        ],
+    )?;
+    git(&repo, &["commit", "-qm", "record gitlink"])?;
+    git(&repo, &["config", "diff.ignoreSubmodules", "all"])?;
+    for (base, head) in [("HEAD~1", "HEAD"), ("HEAD~1^{tree}", "HEAD^{tree}")] {
+        let diff = DiffContext::from_git(repo.root(), base, head)?;
+        assert_eq!(diff.changed_files, ["embedded"]);
+        assert!(diff.patch.contains("Subproject commit "));
+    }
+    Ok(())
+}
+
+#[test]
+fn non_utf8_patch_cannot_be_admitted_as_lossy_text() -> Result<()> {
+    let repo = init_repo()?;
+    commit_file(&repo, "file", "base\n", "base")?;
+    fs::write(repo.root().join("file"), b"non-UTF8 \xff\n")?;
+    git(&repo, &["commit", "-qam", "non-UTF8 text"])?;
+    let error = DiffContext::from_git(repo.root(), "HEAD~1", "HEAD")
+        .err()
+        .context("lossy patch accepted")?;
+    assert!(format!("{error:#}").contains("UTF-8"), "{error:#}");
     Ok(())
 }
 

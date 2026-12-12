@@ -288,19 +288,18 @@ impl RevisionIdentity {
     ///
     /// Paths are sorted, de-duplicated, NUL-terminated, and hashed behind a
     /// domain separator, so admission order can never move the digest.
-    pub(crate) fn changed_paths_digest<I, S>(paths: I) -> String
+    pub(crate) fn changed_paths_digest<'a, S>(paths: impl IntoIterator<Item = &'a S>) -> String
     where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
+        S: AsRef<str> + ?Sized + 'a,
     {
-        let mut sorted: Vec<S> = paths.into_iter().collect();
-        sorted.sort_unstable_by(|a, b| a.as_ref().cmp(b.as_ref()));
-        sorted.dedup_by(|a, b| a.as_ref() == b.as_ref());
+        let mut sorted: Vec<&str> = paths.into_iter().map(AsRef::as_ref).collect();
+        sorted.sort_unstable();
+        sorted.dedup();
         let mut hasher = Sha256::new();
         hasher.update(CHANGED_PATHS_DOMAIN);
         hasher.update([0u8]);
         for path in sorted {
-            hasher.update(path.as_ref().as_bytes());
+            hasher.update(path.as_bytes());
             hasher.update([0u8]);
         }
         hex(&hasher.finalize())

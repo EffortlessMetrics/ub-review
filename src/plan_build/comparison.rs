@@ -36,19 +36,20 @@ pub(super) fn read(root: &Path, base: &str, head: &str) -> Result<(Vec<String>, 
 
 fn requires_endpoint_diff(root: &Path, base: &str, head: &str) -> Result<bool> {
     let merge_base = git_output(root, &["merge-base", "--", base, head])?;
-    if let Some(code @ (0 | 1)) = merge_base.status.code() {
-        return Ok(code == 1); // unrelated commit histories
+    match merge_base.status.code() {
+        Some(0) => return Ok(false),
+        Some(1) => return Ok(true), // unrelated commit histories
+        _ => {}
     }
     // A tree paired with another tree or a commit has no merge base.
     // Invalid revisions must still report the original comparison failure.
     let kind = |rev: &str| {
         git_text(root, &["cat-file", "-t", "--", &format!("{rev}^{{}}")])
             .map(|text| text.trim().to_owned())
-            .unwrap_or_default()
     };
     Ok(matches!(
-        (kind(base).as_str(), kind(head).as_str()),
-        ("tree", "tree" | "commit") | ("commit", "tree")
+        (kind(base).as_deref(), kind(head).as_deref()),
+        (Ok("tree"), Ok("tree" | "commit")) | (Ok("commit"), Ok("tree"))
     ))
 }
 
@@ -87,6 +88,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_and_exit_errors_keep_their_distinct_diagnostics() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        // An embedded NUL cannot be passed to a process. Exercise the launch
+        // failure without editing PATH or depending on a missing executable.
+        for result in [
+            read(root, "invalid\0ref", "HEAD").map(|_| String::new()),
+            git_text(root, &["invalid\0ref"]),
+            crate::plan_build::git_text_owned(root, &["invalid\0ref".to_owned()]),
+        ] {
+            let error = result.err().context("invalid argument accepted")?;
+            assert_eq!(error.to_string(), "run git");
+            assert!(error.downcast_ref::<std::io::Error>().is_some());
+        }
+        git_text(root, &["init", "-q"])?;
+        let args = [
+            "rev-parse".to_owned(),
+            "--verify".to_owned(),
+            "missing".to_owned(),
+        ];
+        let error = crate::plan_build::git_text_owned(root, &args)
+            .err()
+            .context("nonzero Git exit accepted")?;
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("git {args:?} failed: "))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn fallback_requires_unrelated_histories_or_tree_endpoints() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -101,9 +134,12 @@ mod tests {
 
         let expected = read(root, "HEAD~1", "HEAD")?;
         assert_eq!(expected.0, ["added"]);
+        let (names, patch) = read(root, "HEAD", "HEAD")?;
+        assert!(names.is_empty() && patch.is_empty());
         assert!(!requires_endpoint_diff(root, "HEAD~1", "HEAD")?);
         assert!(!requires_endpoint_diff(root, "missing", "HEAD")?);
         assert!(!requires_endpoint_diff(root, "HEAD^{tree}", "missing")?);
+        assert!(!requires_endpoint_diff(root, "HEAD:added", "HEAD^{tree}")?);
         for (base, head) in [
             (other.trim(), "HEAD"),
             ("HEAD~1^{tree}", "HEAD"),
