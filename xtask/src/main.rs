@@ -2447,6 +2447,30 @@ mod tests {
     }
 
     #[test]
+    fn pre_pr_check_validates_the_committed_lockfile() -> Result<()> {
+        let script = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/check-pr.sh"),
+        )?;
+        let commands: Vec<_> = script
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("cargo "))
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "fmt --all -- --check",
+                "check --workspace --all-targets --locked",
+                "test --workspace --all-targets --locked",
+                "clippy --workspace --all-targets --locked -- -D warnings",
+                "doc --workspace --no-deps --locked",
+                "run --locked --package xtask -- policy-check",
+                "run --locked --package xtask -- audit",
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn smoke_script_locks_every_cargo_invocation() -> Result<()> {
         let script = fs::read_to_string(
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/smoke-local.sh"),
