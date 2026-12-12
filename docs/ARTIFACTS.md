@@ -125,6 +125,13 @@ target/ub-review/
   running-summary.md
 ```
 
+Use a separate `--out` directory for each concurrent run. When reusing an
+output directory, `run` replaces the generated Markdown packets in `lanes/`
+with the current selection, including an empty selection. Keep personal
+notes elsewhere. A symlink at the lane directory or a packet path, or
+Markdown the writer cannot recognize, stops the refresh before it removes
+any packets. Use a fresh `--out` directory to keep the prior review.
+
 Start with:
 
 ```text
