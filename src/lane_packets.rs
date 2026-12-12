@@ -701,9 +701,12 @@ pub(crate) fn parse_lcov_count(value: &str) -> u64 {
     value.trim().parse().unwrap_or_default()
 }
 
+pub(crate) mod integrity;
+use integrity::{finish_lane_packet, unchanged_lane_packet};
+
 /// Validate the entire packet directory before changing any entry. A previous
 /// preview may already have replaced resolved-plan.json, so use the packet's
-/// own ID, encoded basename and generated instructions to recognize it.
+/// own ID, encoded basename, checksum and closing instructions to recognize it.
 fn previous_lane_packets(
     entries: impl IntoIterator<Item = io::Result<fs::DirEntry>>,
 ) -> Result<Vec<PathBuf>> {
@@ -716,7 +719,7 @@ fn previous_lane_packets(
         }
         let conflict = || {
             format!(
-                "unrecognized lane packet {}. Use a fresh --out directory",
+                "modified or unrecognized lane packet {}. Use a fresh --out directory",
                 path.display()
             )
         };
@@ -729,7 +732,7 @@ fn previous_lane_packets(
             .and_then(|body| body.split_once("`\n\nModel: `"))
             .with_context(conflict)?;
         let name = format!("{}.md", sanitize_artifact_name(id));
-        if entry.file_name() != name.as_str() || !text.ends_with(&lane_packet_instructions(id)) {
+        if entry.file_name() != name.as_str() || !unchanged_lane_packet(&text, id) {
             bail!("{}", conflict());
         }
         previous.push(path);
@@ -754,17 +757,25 @@ mod packet_inventory_tests {
         fs::write(dir.join("notes.txt"), b"unrelated")?;
         assert!(previous_lane_packets(fs::read_dir(dir)?)?.is_empty());
         let header = "# Lane: `demo`\n\nModel: `model`\n";
+        // A recognizable header and closing line alone cannot rule out edits.
         fs::write(
             &path,
             format!("{header}{}", lane_packet_instructions("demo")),
         )?;
+        assert!(previous_lane_packets(fs::read_dir(dir)?).is_err());
+        let mut generated = header.to_owned();
+        finish_lane_packet(&mut generated, "demo");
+        fs::write(&path, &generated)?;
         assert_eq!(
             previous_lane_packets(fs::read_dir(dir)?)?.as_slice(),
             std::slice::from_ref(&path)
         );
         fs::write(
             &path,
-            format!("{header}{}", lane_packet_instructions("different")),
+            generated.replace(
+                &lane_packet_instructions("demo"),
+                &lane_packet_instructions("different"),
+            ),
         )?;
         assert!(previous_lane_packets(fs::read_dir(dir)?).is_err());
         Ok(())
@@ -850,7 +861,7 @@ pub(crate) fn write_lane_packets(
         text.push_str(&render_pr_thread_context(pr_thread_context));
         text.push_str("\n## Review posture\n\n");
         text.push_str(review_posture_for_diff_class(diff.diff_class));
-        text.push_str(&lane_packet_instructions(&lane.id));
+        finish_lane_packet(&mut text, &lane.id);
         let packet_path = lane_dir.join(format!("{}.md", sanitize_artifact_name(&lane.id)));
         File::create_new(&packet_path)
             .and_then(|mut file| file.write_all(text.as_bytes()))

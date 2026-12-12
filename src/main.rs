@@ -4575,6 +4575,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     let profile = config.selected_profile()?;
     apply_runtime_profile_limits(&mut args, profile)?;
     let plan = plan.with_run_lanes(&args)?;
+    lane_packets::integrity::check_lane_output(&args.review.out)?;
     print_plan(&plan, &box_state);
     write_plan_artifacts(
         &args.review.out,

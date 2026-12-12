@@ -260,3 +260,71 @@ fn static_preview_writes_to_the_exact_native_output_path() -> Result<()> {
     assert!(!repo.join("report-\u{fffd}").exists());
     Ok(())
 }
+
+#[test]
+fn reused_output_contains_only_current_packets_and_preserves_other_files() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let root = tempfile::tempdir()?;
+    let repo = root.path();
+    init_minimal_repo(repo)?;
+    write_file(
+        &repo.join(".ub-review.toml"),
+        "[[lanes]]\nid='team.review'\nfocus='Check the contract'\n",
+    )?;
+    let out = tempfile::tempdir()?;
+    let packets = out.path().join("lanes");
+    let check = |selected: &str, count: usize| -> Result<()> {
+        let result = command(repo, "run", out.path())
+            .args(["--lanes", selected])
+            .output()?;
+        ensure!(result.status.success(), "{result:?}");
+        let metrics: Value =
+            serde_json::from_slice(&fs::read(out.path().join("review/metrics.json"))?)?;
+        assert_eq!(metrics["lane_packets"], count);
+        Ok(())
+    };
+    check("team.review,correctness", 2)?;
+    assert!(packets.join("team~2Ereview.md").is_file());
+    fs::write(packets.join("local.txt"), "preserve me")?;
+    check("source-route", 1)?;
+    assert!(!packets.join("correctness.md").exists());
+    assert!(!packets.join("team~2Ereview.md").exists());
+    assert!(packets.join("source-route.md").is_file());
+    assert_eq!(
+        fs::read_to_string(packets.join("local.txt"))?,
+        "preserve me"
+    );
+
+    let resolved = out.path().join("resolved-plan.json");
+    let original = fs::read(&resolved)?;
+    let events = out.path().join("events.ndjson");
+    let prior_events = fs::read(&events)?;
+    let prior = fs::read_to_string(packets.join("source-route.md"))?;
+    let edited = prior.replacen("## Focus", "## Notes", 1);
+    assert_ne!(prior, edited);
+    fs::write(packets.join("source-route.md"), &edited)?;
+    let result = command(repo, "run", out.path())
+        .args(["--lanes", "correctness"])
+        .output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8(result.stderr)?.contains("source-route.md"));
+    assert_eq!(fs::read_to_string(packets.join("source-route.md"))?, edited);
+    assert!(result.stdout.is_empty());
+    assert_eq!(fs::read(&resolved)?, original);
+    assert_eq!(fs::read(&events)?, prior_events);
+    assert!(!packets.join("correctness.md").exists());
+    fs::write(packets.join("source-route.md"), prior)?;
+    let empty = command(repo, "run", out.path())
+        .args(["--lanes", "source-route", "--except-lanes", "source-route"])
+        .output()?;
+    ensure!(empty.status.success(), "{empty:?}");
+    assert!(!packets.join("source-route.md").exists());
+    assert_eq!(
+        fs::read_to_string(packets.join("local.txt"))?,
+        "preserve me"
+    );
+    let metrics: Value =
+        serde_json::from_slice(&fs::read(out.path().join("review/metrics.json"))?)?;
+    assert_eq!(metrics["lane_packets"], 0);
+    Ok(())
+}

@@ -50430,6 +50430,35 @@ finding_id = "probe:src_lane_packets.rs:side_effect:3d637781.2"
 owner = "ub-review/core"
 reason = "reachable_unrevealed static-path gap on PR #1650 revise (src/lane_packets.rs:672); probe );: toolchain-home derivation insert. The derived CARGO_HOME/RUSTUP_HOME values are observed in the quarantined child env probe and exercised for real by the quarantined cargo --version control through the rustup proxy on a host that exports neither home; ambient-exported homes take precedence and the home directory entry itself is never inherited. The quarantine oracle is discriminated end-to-end by the production-spawn sentinel suite (proof_environment_excludes_credentials_and_keeps_toolchain_metadata, fake_proof_cannot_read_actual_parent_credentials, proof_environment_runs_real_toolchain_child_under_allowlist): an independent security-review revert control restoring ambient inheritance (ProofWorkerAllowlist back to AmbientPlusExplicit) failed the sentinel parent with all seven canary credentials, ambient HOME/USERPROFILE entries and a caller-supplied override sentinel leaking, while both sensor sentinels stayed green. RIPR 0.10.0 cannot statically attribute oracles across child-process boundaries (ripr-swarm#1054/#1055). Re-verify after any edit to src/lane_packets.rs."
 
+# #1703 follow-up. Same 47 RIPR 0.10.0 IDs on both roots, 20 unknowns.
+# Only the module declaration changes class. Recheck after format changes.
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_lane_packets.rs:call_deletion:b9f29659"
+owner = "ub-review/core"
+scope = "src/lane_packets.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "Packet integrity module declaration. The relative root reports exposed. Removing the runtime preflight fails reused_output_contains_only_current_packets_and_preserves_other_files on the prior plan and event log even with the publication check intact."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_lane_packets_integrity.rs:return_value:ba005956"
+owner = "ub-review/core"
+scope = "src/lane_packets/integrity.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "Packet checksum reader return. Ignoring the closing instructions fails packet_preflight_checks_disk_contents_without_touching_previous_files on a different lane ID and an edited instruction. Ignoring body edits also fails the native CLI reuse case."
+
 [[suppressions]]
 kind = "exposure_gap"
 finding_id = "probe:src_lane_packets_lifecycle_tests.rs:call_deletion:fe5209ec"
