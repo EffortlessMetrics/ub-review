@@ -15,6 +15,18 @@ use anyhow::Result;
 use crate::test_parse::push_unique;
 use crate::*;
 
+impl ProofBrokerResult {
+    /// Bind this batch before it is embedded in any review or compiler output.
+    pub(crate) fn stamp_revision(&mut self, revision: Option<&RevisionRef>) {
+        for receipt in &mut self.proof_receipts {
+            receipt.revision = revision.cloned();
+        }
+        for lease in &mut self.resource_leases {
+            lease.revision = revision.cloned();
+        }
+    }
+}
+
 fn current_portfolio_runtime(
     profile: &Profile,
     box_state: &BoxState,
@@ -1469,6 +1481,14 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         .collect::<Vec<_>>();
     let (final_budget, final_files) =
         prior_file_capacity(total_budget, final_budget, &all_leases, &catalog);
+    // Even without new requests, settlement may have made room to run
+    // another diff test. Refresh just those receipts, so freed time cannot
+    // mark an undispatched candidate as selected after the final pass.
+    let replan_portfolio = should_replan_follow_up_portfolio(out, proof_requests);
+    if !replan_portfolio {
+        let completed = current_head_receipt_ids(&result.proof_receipts, &diff.head);
+        test_candidates.retain(|task| completed.contains(&task.id));
+    }
     let final_selection = final_proof_portfolio(
         ProofPortfolioInput {
             test_tasks: &test_candidates,
@@ -1481,12 +1501,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         },
         &final_files,
     );
-    // A follow-up pass with no newly requested proof must not replace the
-    // primary broker's authoritative portfolio with an empty/zero-budget
-    // snapshot. The primary portfolio contains the request-to-task decisions
-    // that the proof-intent artifact points at; preserving it keeps those
-    // identities verifiable even when follow-up produced no work.
-    if should_write_follow_up_portfolio(out, proof_requests) {
+    if replan_portfolio || !result.proof_receipts.is_empty() {
         write_proof_portfolio_selection_artifact(
             out,
             diff,
@@ -1500,7 +1515,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
     Ok(result)
 }
 
-fn should_write_follow_up_portfolio(out: &Path, proof_requests: &[ProofRequest]) -> bool {
+fn should_replan_follow_up_portfolio(out: &Path, proof_requests: &[ProofRequest]) -> bool {
     !proof_requests.is_empty() || !out.join("review/proof_portfolio.json").exists()
 }
 
@@ -1643,18 +1658,16 @@ fn merge_proof_portfolio_with_disk(
     if existing.head != head {
         return (candidate_tasks, selected_task_ids, decisions);
     }
-    let speculative_ids = decisions
+    // A fresh decision supersedes the earlier selection for this task.
+    // Keep every untouched selection across partial follow-up writes.
+    let refreshed_ids = decisions
         .iter()
-        .filter(|decision| {
-            decision.status == "deferred_by_safe_wind_down"
-                && decision.reason == "broker phase ended before dispatch"
-        })
         .map(|decision| decision.task_id.as_str())
         .collect::<BTreeSet<_>>();
     let retained_selected = existing
         .selected_task_ids
         .into_iter()
-        .filter(|id| !speculative_ids.contains(id.as_str()))
+        .filter(|id| !refreshed_ids.contains(id.as_str()))
         .collect();
     (
         merge_proof_portfolio_candidate_tasks(existing.candidate_tasks, candidate_tasks),
@@ -3763,15 +3776,62 @@ mod tests {
         fs::create_dir_all(&review_dir)?;
         let portfolio_path = review_dir.join("proof_portfolio.json");
 
-        ensure!(should_write_follow_up_portfolio(temp.path(), &[]));
+        ensure!(should_replan_follow_up_portfolio(temp.path(), &[]));
         fs::write(&portfolio_path, br#"{"phase":"broker-final"}"#)?;
-        ensure!(!should_write_follow_up_portfolio(temp.path(), &[]));
+        ensure!(!should_replan_follow_up_portfolio(temp.path(), &[]));
 
         let request = proof_request("new-follow-up", false);
-        ensure!(should_write_follow_up_portfolio(
+        ensure!(should_replan_follow_up_portfolio(
             temp.path(),
             std::slice::from_ref(&request)
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn late_receipt_retires_only_its_own_selection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let diff = test_diff();
+        let tasks = [
+            focused_test_task("a", Vec::new(), 20),
+            focused_test_task("b", Vec::new(), 20),
+        ];
+        let budget = proof_budget_for_test(2, 120);
+        let write = |candidates: &[FocusedTestTask], receipts: &[ProofReceipt]| {
+            let selection = select_proof_portfolio(ProofPortfolioInput {
+                test_tasks: candidates,
+                build_tasks: &[],
+                proof_requests: &[],
+                proof_receipts: receipts,
+                head: &diff.head,
+                budget,
+                runtime: portfolio_runtime_for_test(300, 4, Some(8192), Some(20000)),
+            });
+            write_proof_portfolio_selection_artifact(
+                root.path(),
+                &diff,
+                budget,
+                candidates,
+                &[],
+                &[],
+                selection,
+            )
+        };
+        let path = root.path().join("review/proof_portfolio.json");
+        write(&tasks, &[])?;
+        let before: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(before["selected_task_ids"], serde_json::json!(["a", "b"]));
+        write(
+            &tasks[..1],
+            &[test_receipt("a", Vec::new(), "discriminating")],
+        )?;
+        let after: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(after["selected_task_ids"], serde_json::json!(["b"]));
+        assert_eq!(
+            after["decisions"][0]["receipt_ids"],
+            serde_json::json!(["a"])
+        );
+        assert_eq!(after["decisions"][1], before["decisions"][1]);
         Ok(())
     }
 
