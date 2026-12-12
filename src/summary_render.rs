@@ -1145,7 +1145,7 @@ mod tests {
                 missing_or_failed_model_evidence: &[],
                 reporter_gate: crate::ReporterGateInput::Absent,
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             });
             assert_eq!(gate.conclusion, expected_gate, "{result}");
             fs::write(

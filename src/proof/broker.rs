@@ -2003,11 +2003,8 @@ fn receipt_matches_task_on_head(receipt: &ProofReceipt, task_id: &str, head: &st
     receipt.id == task_id && receipt.head.eq_ignore_ascii_case(head)
 }
 
-/// Request-identity intersection shared by the broker's head-scoped matcher
-/// and the gate's revision-scoped planner accounting (#4271): a receipt
-/// answers a task's requests when any receipt request id is one of the
-/// task's request ids. Eligibility beyond this intersection (head label vs
-/// revision digest, answered vs proven result class) stays with the caller.
+/// Broker head-scoped matching uses request intersection. The gate
+/// separately indexes only receipts bound to the full admitted revision.
 pub(crate) fn receipt_shares_proof_request(receipt: &ProofReceipt, request_ids: &[String]) -> bool {
     receipt
         .request_ids
@@ -2258,6 +2255,14 @@ mod tests {
     use crate::tests::test_run_args;
     use crate::{CommandStatus, DiffContext, DiffFlags};
 
+    fn portfolio_revision() -> crate::RevisionRef {
+        crate::RevisionRef {
+            digest: "a".repeat(64),
+            semantics: "merge_result".to_owned(),
+            reviewed_commit: "b".repeat(40),
+        }
+    }
+
     #[test]
     fn request_attribution_reuses_only_the_executed_bun_target() -> Result<()> {
         let different_file = ["bun", "bd", "test", "test/parser.test.tsx"];
@@ -2467,7 +2472,7 @@ mod tests {
                 missing_or_failed_model_evidence: &[],
                 reporter_gate: ReporterGateInput::Absent,
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             });
             let gate = serde_json::to_value(&gate)?;
             assert_eq!(gate["required_proof"]["matched"], 1);
@@ -4310,7 +4315,7 @@ mod tests {
             &snapshot,
             &[],
             0,
-            Some("merge-test-digest"),
+            Some(&portfolio_revision()),
         );
         ensure!(accounting.total == 1);
         ensure!(accounting.proven == 0);
@@ -4434,7 +4439,7 @@ mod tests {
             &snapshot,
             &[],
             0,
-            Some("shared-id-digest"),
+            Some(&portfolio_revision()),
         );
         ensure!(accounting.total == 1);
         ensure!(accounting.unproven == 1);
@@ -4718,7 +4723,7 @@ mod tests {
                     &snapshot,
                     &[],
                     0,
-                    Some("constraint-digest"),
+                    Some(&portfolio_revision()),
                 );
                 ensure!(accounting.total == usize::from(required));
                 ensure!(accounting.proven == 0);

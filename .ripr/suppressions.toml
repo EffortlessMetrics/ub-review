@@ -51200,3 +51200,114 @@ expires = "2026-12-22"
 expected_visibility = "suppressed_visible"
 static_class = "weakly_exposed"
 reason = "RIPR 0.10.0 observation_unverified for ProofPlannerArtifactContext.out when republishing after orchestrator follow-up. Tree 088a3225e9a5aba841cce71b3facf949eaaec076. The native orchestrator_follow_up_duplicates_reuse_settled_test_and_build test checks the current packet, both request IDs and absence of misplaced plans. Replacing out with root (patch SHA-256 46dba5d34dc9ab9a) or &review_dir (194005fe290ce525) compiled and failed the corresponding path assertion, exit 101 each. Pristine and restored passed. Recheck on any change to this writer, fixture or analyzer."
+
+# #1457. Tree 92787ac1030a1ac301e5fc6c98057b99ae0241d3 over 26917d86b.
+# RIPR 0.10.0 found the same 127 IDs on both roots. Each row below was
+# exposed with --root . and no_static_path with the absolute root.
+# Six deleted probes (ripr-swarm#3212) and two declaration probes (ripr#1453).
+# The replacement index and its consumers remain checked. Re-evaluate at the
+# next analyzer update or when planner currentness changes.
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_gate.rs:call_deletion:c77925f4"
+owner = "ub-review/core"
+scope = "src/gate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1457, tree 92787ac1, absolute-root attribution in RIPR 0.10.0. The removed digest-only guard has no call at that site in the new index. Restoring a digest-only join makes planner_currentness_requires_the_complete_admitted_revision report false credit for both changed semantics and changed commit."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_gate.rs:field_construction:8994c019"
+owner = "ub-review/core"
+scope = "src/gate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1457, tree 92787ac1, absolute-root attribution in RIPR 0.10.0. The deleted receipt argument never constructed a field. portfolio_cannot_assemble_credit_across_disjoint_receipts rejects credit when eligibility comes from another receipt, including a timed-out base command."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_gate.rs:field_construction:c5dba50e"
+owner = "ub-review/core"
+scope = "src/gate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1457, tree 92787ac1, absolute-root attribution in RIPR 0.10.0. The removed task parameter is a declaration. The new lookup must intersect the task with the eligible IDs. Accepting any receipt fails portfolio_cannot_assemble_credit_across_disjoint_receipts."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_gate.rs:field_construction:a939f4d6"
+owner = "ub-review/core"
+scope = "src/gate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1457, tree 92787ac1, absolute-root attribution in RIPR 0.10.0. The old revision_digest parameter was removed. Ignoring each of digest, semantics and reviewed commit in turn fails planner_currentness_requires_the_complete_admitted_revision on the saved gate and summary."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_gate.rs:return_value:a0417344"
+owner = "ub-review/core"
+scope = "src/gate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1457, tree 92787ac1, absolute-root attribution in RIPR 0.10.0. The deleted digest guard bound an optional string. The replacement requires a valid admission. Dropping validation fails malformed_or_unknown_receipt_identity_cannot_prove_a_task on the null commit."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_gate.rs:return_value:9c824c89"
+owner = "ub-review/core"
+scope = "src/gate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1457, tree 92787ac1, absolute-root attribution in RIPR 0.10.0. The removed false branch now yields an empty request index without admission. Borrowing the receipt revision instead fails unadmitted_gate_cannot_borrow_a_receipt_revision."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_gate.rs:call_deletion:0ffe29b8"
+owner = "ub-review/core"
+scope = "src/gate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1457, tree 92787ac1, absolute-root attribution in RIPR 0.10.0. GateOutcomeInput.admitted_revision is a borrowed field declaration with no call. Passing None instead at the accounting call fails planner_currentness_requires_the_complete_admitted_revision on the full-match control."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_gate.rs:field_construction:a78f79a6"
+owner = "ub-review/core"
+scope = "src/gate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1457, tree 92787ac1, absolute-root attribution in RIPR 0.10.0. The borrowed GateOutcomeInput.admitted_revision type declares the input. Its caller and emitted reference are observed by planner_currentness_requires_the_complete_admitted_revision. Clearing the emitted stamp fails the assertion."
