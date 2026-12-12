@@ -83,21 +83,37 @@ impl ProviderConcurrencyLimits {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn model_assignments(plan: &Plan, args: &RunArgs) -> Result<Vec<ModelAssignment>> {
     model_assignments_with_key_state(plan, args, model_api_key_present(ModelProvider::OpenCodeGo))
 }
 
+#[cfg(test)]
 pub(crate) fn model_assignments_with_key_state(
     plan: &Plan,
     args: &RunArgs,
     opencode_key_present: bool,
 ) -> Result<Vec<ModelAssignment>> {
     let lanes = selected_review_lanes_for_args(plan, args)?;
-    let assignments = lanes
-        .into_iter()
+    Ok(assignments_for_selected_lanes(
+        &lanes,
+        args,
+        opencode_key_present,
+    ))
+}
+
+/// Consume the roster printed and saved before sensors ran. Reselecting
+/// lanes here can reintroduce excluded defaults or repository overrides.
+pub(crate) fn assignments_for_selected_lanes(
+    lanes: &[LanePlan],
+    args: &RunArgs,
+    opencode_key_present: bool,
+) -> Vec<ModelAssignment> {
+    lanes
+        .iter()
+        .cloned()
         .map(|lane| model_assignment_for_lane_with_key_state(lane, args, opencode_key_present))
-        .collect::<Vec<_>>();
-    Ok(assignments)
+        .collect()
 }
 
 pub(crate) fn proof_planner_assignment(args: &RunArgs) -> ModelAssignment {
@@ -416,6 +432,30 @@ pub(crate) fn preflight_matches_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatch_preserves_the_selected_lane_order_and_ownership() {
+        let args = crate::tests::test_run_args("out".into());
+        let mut lanes = vec![
+            model_lane("opposition", "First", &["two"], "Primary"),
+            model_lane("a", "Second", &["one"], "Secondary"),
+        ];
+        for key_present in [true, false] {
+            let assignments = assignments_for_selected_lanes(&lanes, &args, key_present);
+            assert_eq!(assignments.len(), 2);
+            assert_eq!(assignments[0].lane.id, "opposition");
+            assert_eq!(
+                assignments[0].spec.provider == ModelProvider::OpenCodeGo,
+                key_present
+            );
+            assert_eq!(assignments[1].spec.provider, ModelProvider::MiniMaxDirect);
+            assert_eq!(assignments[1].lane.id, "a");
+            assert_eq!(assignments[1].lane.receives, ["one"]);
+            assert_eq!(assignments[0].lane.focus, "Primary");
+        }
+        lanes.clear();
+        assert!(assignments_for_selected_lanes(&lanes, &args, false).is_empty());
+    }
 
     fn ok_preflight(spec: &ProviderSpec) -> ProviderPreflightReceipt {
         ProviderPreflightReceipt {

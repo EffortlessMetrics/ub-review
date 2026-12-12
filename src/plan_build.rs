@@ -2,6 +2,7 @@
 //! building from config + args (cleanup train step 32, pure code motion).
 
 use crate::diff_posture::default_lanes_for_diff_context;
+use crate::lanes::model_lane;
 use crate::*;
 
 pub(crate) fn resolved_plan_artifact(
@@ -11,7 +12,6 @@ pub(crate) fn resolved_plan_artifact(
     plan: &Plan,
     run_args: Option<&RunArgs>,
     selectors: &SelectorArgs,
-    effective_model_lanes: Option<&[LanePlan]>,
 ) -> serde_json::Value {
     let run_pass = run_args
         .map(|args| resolved_run_pass(args.run_pass).key())
@@ -34,7 +34,7 @@ pub(crate) fn resolved_plan_artifact(
         "posting": &config.review,
         "review_body": &config.review_body,
         "gate": &config.gate,
-        "selectors": resolved_selector_artifact(run_args, selectors, effective_model_lanes),
+        "selectors": resolved_selector_artifact(run_args, selectors, &plan.lanes),
         "sensors": &plan.sensors,
         "lanes": &plan.lanes,
         "notes": &plan.notes,
@@ -44,15 +44,16 @@ pub(crate) fn resolved_plan_artifact(
 pub(crate) fn resolved_selector_artifact(
     run_args: Option<&RunArgs>,
     selectors: &SelectorArgs,
-    effective_model_lanes: Option<&[LanePlan]>,
+    effective_model_lanes: &[LanePlan],
 ) -> serde_json::Value {
     let lane_include = selector_values_or_empty(&selectors.lanes);
     let lane_exclude = selector_values_or_empty(&selectors.except_lanes);
     let tool_include = selector_values_or_empty(&selectors.tools);
     let tool_exclude = selector_values_or_empty(&selectors.except_tools);
     let effective_lanes = effective_model_lanes
-        .map(|lanes| lanes.iter().map(|lane| lane.id.clone()).collect::<Vec<_>>())
-        .unwrap_or_default();
+        .iter()
+        .map(|lane| &lane.id)
+        .collect::<Vec<_>>();
     if let Some(args) = run_args {
         serde_json::json!({
             "run_pass": resolved_run_pass(args.run_pass).key(),
@@ -153,7 +154,7 @@ pub(crate) fn apply_plan_selectors(plan: &mut Plan, selectors: &SelectorArgs) ->
     let lane_exclude = parse_selector_set(&selectors.except_lanes, "--except-lanes")?;
     if !lane_include.is_empty() || !lane_exclude.is_empty() {
         plan.notes.push(format!(
-            "lane selectors will filter model assignments: lanes=[{}] except-lanes=[{}]",
+            "lane selectors applied: lanes=[{}] except-lanes=[{}]",
             lane_include
                 .iter()
                 .map(String::as_str)

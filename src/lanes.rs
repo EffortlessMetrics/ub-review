@@ -28,11 +28,8 @@ pub(crate) fn unsafe_review_sensor_lane() -> LanePlan {
     }
 }
 
-/// pass only reached the plan artifact (PR #344's run proved the gap: plan
-/// notes recorded the lanes, the executed set did not contain them).
-/// Merge repo lanes into a selected execution lane set: a repo lane replaces
-/// a same-id builtin, otherwise appends. Applied after lane-width selection
-/// so repo lanes execute at every width and diff class - the first wiring
+/// Merge applicable repository lanes after choosing the native width.
+/// Matching IDs replace a builtin in place. New roles run in config order.
 pub(crate) fn merge_repo_lanes_into(lanes: &mut Vec<LanePlan>, repo_lanes: &[LanePlan]) {
     for repo_lane in repo_lanes {
         if let Some(existing) = lanes.iter_mut().find(|lane| lane.id == repo_lane.id) {
@@ -44,7 +41,14 @@ pub(crate) fn merge_repo_lanes_into(lanes: &mut Vec<LanePlan>, repo_lanes: &[Lan
 }
 
 pub(crate) fn review_lanes_for_args(plan: &Plan, args: &RunArgs) -> Vec<LanePlan> {
-    let mut lanes = match (args.lane_width, args.provider_policy) {
+    routed_lanes(plan, args.lane_width, args.provider_policy)
+}
+
+fn routed_lanes(plan: &Plan, width: usize, policy: ModelProviderPolicy) -> Vec<LanePlan> {
+    let mut lanes = match (width, policy) {
+        // An empty native roster can be deliberate. Width must never
+        // re-enable the defaults disabled in repository configuration.
+        _ if plan.lanes.is_empty() => Vec::new(),
         (20, ModelProviderPolicy::OpencodeGoWide) if plan.diff_class == DiffClass::SourceUb => {
             opencode_go_wide_lanes()
         }
@@ -54,10 +58,29 @@ pub(crate) fn review_lanes_for_args(plan: &Plan, args: &RunArgs) -> Vec<LanePlan
     lanes
 }
 
+impl Plan {
+    /// Apply run-specific width and provider policy once, before writing
+    /// artifacts. Consumers use the resulting ordered lane list verbatim.
+    pub(crate) fn with_run_lanes(mut self, args: &RunArgs) -> Result<Self> {
+        self.lanes = selected_review_lanes_for_args(&self, args)?;
+        Ok(self)
+    }
+}
+
 pub(crate) fn selected_review_lanes_for_args(plan: &Plan, args: &RunArgs) -> Result<Vec<LanePlan>> {
-    let include = parse_selector_set(&args.selectors.lanes, "--lanes")?;
-    let exclude = parse_selector_set(&args.selectors.except_lanes, "--except-lanes")?;
-    filter_lane_plans(review_lanes_for_args(plan, args), &include, &exclude)
+    select_lanes(review_lanes_for_args(plan, args), &args.selectors)
+}
+
+/// Static previews have no depth or provider overrides.
+pub(crate) fn preview_lanes(plan: &Plan, selectors: &SelectorArgs) -> Result<Vec<LanePlan>> {
+    let lanes = routed_lanes(plan, STANDARD_LANE_WIDTH, ModelProviderPolicy::Auto);
+    select_lanes(lanes, selectors)
+}
+
+fn select_lanes(lanes: Vec<LanePlan>, selectors: &SelectorArgs) -> Result<Vec<LanePlan>> {
+    let include = parse_selector_set(&selectors.lanes, "--lanes")?;
+    let exclude = parse_selector_set(&selectors.except_lanes, "--except-lanes")?;
+    filter_lane_plans(lanes, &include, &exclude)
 }
 
 pub(crate) fn review_lanes_for_width(width: usize, plan: &Plan) -> Vec<LanePlan> {
@@ -488,4 +511,31 @@ pub(crate) fn follow_up_provider_lane() -> LanePlan {
         ],
         "Classify routed follow-up evidence without posting, mutating, or running commands.",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_plan;
+
+    #[test]
+    fn disabled_defaults_keep_only_applicable_repo_roles_at_every_width() {
+        let mut plan = test_plan(Vec::new());
+        plan.lanes.clear();
+        for (width, policy) in [
+            (6, ModelProviderPolicy::Auto),
+            (10, ModelProviderPolicy::Auto),
+            (20, ModelProviderPolicy::Auto),
+            (20, ModelProviderPolicy::OpencodeGoWide),
+        ] {
+            assert!(routed_lanes(&plan, width, policy).is_empty());
+            plan.repo_lanes = vec![model_lane("one", "One", &["test"], "Focus")];
+            let selected = routed_lanes(&plan, width, policy);
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].id, "one");
+            assert_eq!(selected[0].role, "One");
+            assert_eq!(selected[0].receives, ["test"]);
+            plan.repo_lanes.clear();
+        }
+    }
 }

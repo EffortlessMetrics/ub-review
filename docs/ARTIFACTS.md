@@ -10,6 +10,24 @@ For a first look, open `target/ub-review/running-summary.md` and
 receipts are separate from a prepared payload. The
 [review body contract](REVIEW_BODY_CONTRACT.md) explains what belongs on GitHub.
 
+## Preview and choose review lanes
+
+Run `ub-review plan --base HEAD~1 --head HEAD` to list the lanes for a
+standard review. Use `--write` to save the plan. The preview runs no model
+or sensor. A run can change the roster through its depth, width and provider
+options.
+
+Applicable `[[lanes]]` entries replace a builtin with the same ID or append a
+new lane. Set `enable_default_lanes = false` under `[review]` to keep only
+repository lanes. Both commands apply `--lanes` first and `--except-lanes`
+second. Unknown IDs fail before either command writes a plan.
+
+The printed roster, `plan.json` and `resolved-plan.json` show the selected
+lanes in execution order. Check `selectors.effective_model_lanes` in
+`resolved-plan.json` for the IDs. A run writes one Markdown packet per
+selected lane, even with `--model-mode off`. The packet records the inputs
+for that role. Check `review/review.json` for actual model activity.
+
 ## Packet layout
 
 ```text

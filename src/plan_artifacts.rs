@@ -160,7 +160,6 @@ pub(crate) fn write_plan_artifacts(
             plan,
             selectors.run_args,
             selectors.selectors,
-            selectors.effective_model_lanes,
         ))?,
     )?;
     write_resolved_tools_artifacts(out, config, profile, plan)?;
@@ -191,7 +190,6 @@ pub(crate) fn write_plan_artifacts(
 pub(crate) struct PlanArtifactSelectors<'a> {
     pub(crate) run_args: Option<&'a RunArgs>,
     pub(crate) selectors: &'a SelectorArgs,
-    pub(crate) effective_model_lanes: Option<&'a [LanePlan]>,
 }
 
 pub(crate) fn resolved_profile_artifact(config: &Config, profile: &Profile) -> serde_json::Value {
