@@ -358,9 +358,13 @@ fn render_available_review_metrics(text: &mut String, metrics: &serde_json::Valu
         "- Loop detail: model `{model_wall}`, local proof `{proof_wall}`, compiler `{compiler_wall}`\n"
     ));
     text.push_str(&format!("- Terminal state: `{terminal_state}`\n"));
-    text.push_str(&format!(
-        "- Model lanes: `{usable_lanes}/{total_lanes}` usable (`{ok_lanes}` ok, `{degraded_lanes}` degraded)\n"
-    ));
+    if metrics["model_mode"] == "off" {
+        text.push_str(&format!(
+            "- Model review: disabled (not performed), `{total_lanes}` lane receipts retained.\n"
+        ));
+    } else {
+        text.push_str(&format!("- Model lanes: `{usable_lanes}/{total_lanes}` usable (`{ok_lanes}` ok, `{degraded_lanes}` degraded)\n"));
+    }
     text.push_str(&format!(
         "- Inline comments: `{inline_comments}/{max_inline_comments}`\n"
     ));
@@ -872,6 +876,29 @@ pub(crate) use tests::bind_gate_fixture;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_available_review_metrics_only_labels_explicit_off_as_disabled() {
+        let render = |mode| {
+            let mut text = String::new();
+            let metrics = serde_json::json!({"model_mode": mode, "models": {"model_lanes": 2}});
+            render_available_review_metrics(&mut text, &metrics);
+            text.lines()
+                .filter(|line| line.starts_with("- Model "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            render(Some("off")),
+            ["- Model review: disabled (not performed), `2` lane receipts retained."]
+        );
+        for mode in [Some("auto"), None] {
+            assert_eq!(
+                render(mode),
+                ["- Model lanes: `0/2` usable (`0` ok, `0` degraded)"]
+            );
+        }
+    }
 
     pub(crate) fn bind_gate_fixture(out: &Path) -> Result<String> {
         use crate::revision_identity::{CommitTree, ReviewSemantics, RevisionIdentity};
