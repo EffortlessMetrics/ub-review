@@ -58,6 +58,15 @@ fn routed_lanes(plan: &Plan, width: usize, policy: ModelProviderPolicy) -> Vec<L
     lanes
 }
 
+impl Plan {
+    /// Apply run-specific width and provider policy once, before writing
+    /// artifacts. Consumers use the resulting ordered lane list verbatim.
+    pub(crate) fn with_run_lanes(mut self, args: &RunArgs) -> Result<Self> {
+        self.lanes = selected_review_lanes_for_args(&self, args)?;
+        Ok(self)
+    }
+}
+
 pub(crate) fn selected_review_lanes_for_args(plan: &Plan, args: &RunArgs) -> Result<Vec<LanePlan>> {
     select_lanes(review_lanes_for_args(plan, args), &args.selectors)
 }

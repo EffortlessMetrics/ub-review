@@ -4556,7 +4556,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         args.prior_resolved_candidates.clear();
     }
     let run_pass = resolved_run_pass(args.run_pass);
-    let (mut config, diff, box_state, mut plan, revision) =
+    let (mut config, diff, box_state, plan, revision) =
         prepare_plan(&args.review, args.allow_heavy, &args.selectors)?;
     if trusted_diff.is_some() {
         args.review.base = diff.base.clone();
@@ -4574,7 +4574,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     args.minimax_prompt_cache = resolved_minimax_prompt_cache(&config);
     let profile = config.selected_profile()?;
     apply_runtime_profile_limits(&mut args, profile)?;
-    plan.lanes = selected_review_lanes_for_args(&plan, &args)?;
+    let plan = plan.with_run_lanes(&args)?;
     print_plan(&plan, &box_state);
     write_plan_artifacts(
         &args.review.out,
@@ -16414,6 +16414,7 @@ required_proof_unprooven = true
         let diff = test_diff();
         let mut args = test_run_args(out.clone());
         args.model_mode = ModelMode::Off;
+        let plan = plan.with_run_lanes(&args)?;
         let event_log = EventLog::open(&out.join("events.ndjson"))?;
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
@@ -16668,6 +16669,7 @@ required_proof_unprooven = true
         let mut args = test_run_args(out.clone());
         args.model_mode = ModelMode::Off;
         args.mode = super::RunMode::IntelligentCi;
+        let plan = plan.with_run_lanes(&args)?;
         let event_log = std::sync::Arc::new(EventLog::open(&out.join("events.ndjson"))?);
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
@@ -19378,6 +19380,7 @@ index 1111111..2222222 100644
         let mut args = test_run_args(out.clone());
         args.run_pass = super::RunPass::Manual;
         args.model_mode = ModelMode::Off;
+        let plan = plan.with_run_lanes(&args)?;
         let event_log = EventLog::open(&out.join("events.ndjson"))?;
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
@@ -19449,6 +19452,7 @@ index 1111111..2222222 100644
         args.run_pass = super::RunPass::Manual;
         args.model_mode = ModelMode::Off;
         args.mode = RunMode::IntelligentCi;
+        let plan = plan.with_run_lanes(&args)?;
         let event_log = EventLog::open(&out.join("events.ndjson"))?;
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
@@ -19525,6 +19529,7 @@ index 1111111..2222222 100644
         args.run_pass = super::RunPass::Synchronize;
         args.posting = PostingMode::Review;
         args.model_mode = ModelMode::Off;
+        let plan = plan.with_run_lanes(&args)?;
         let event_log = EventLog::open(&out.join("events.ndjson"))?;
         let run_started = Instant::now();
         let mut run_loop_tracker = super::RunLoopTracker::new();
