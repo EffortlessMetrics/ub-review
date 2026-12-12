@@ -1971,7 +1971,7 @@ fn ci_audit_artifacts_carry_schema_fields_and_receipts() -> Result<()> {
         &scans,
         Some(&fetch),
         None,
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
     assert_eq!(artifacts.inventory.schema, "ub-review.ci_inventory.v1");
     assert_eq!(artifacts.history.schema, "ub-review.ci_history.v1");
@@ -2162,7 +2162,7 @@ fn ci_audit_artifacts_use_literal_matrix_size_for_inventory_and_costs() -> Resul
         &scans,
         Some(&fetch),
         None,
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
     let inventory_job = artifacts
         .inventory
@@ -2251,7 +2251,7 @@ fn ci_audit_artifacts_record_required_check_receipts_for_setup_ci() -> Result<()
         &scans,
         Some(&fetch),
         None,
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
 
     let inventory_job = |name: &str| -> Result<&crate::CiInventoryJob> {
@@ -2367,7 +2367,7 @@ fn setup_ci_refuses_exact_branch_protection_plan_with_unmatched_required_context
         &scans,
         Some(&fetch),
         None,
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
     assert!(
         artifacts
@@ -2431,7 +2431,7 @@ fn ci_audit_artifacts_record_permissions_secrets_and_flag_sensitive_jobs() -> Re
         &scans,
         Some(&fetch),
         None,
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
 
     let wide = artifacts
@@ -2537,7 +2537,7 @@ fn ci_audit_artifacts_flag_missing_permissions_as_human_review() -> Result<()> {
         &scans,
         Some(&fetch),
         None,
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
     let inventory = artifacts
         .inventory
@@ -2585,7 +2585,7 @@ fn ci_audit_runner_cancellation_receipts_separate_superseded_from_eviction() -> 
         &scans,
         Some(&fetch),
         Some(0),
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
     let eviction = artifacts
         .runner_cancellations
@@ -2632,7 +2632,7 @@ fn ci_audit_runner_cancellation_receipts_separate_superseded_from_eviction() -> 
         &scans,
         Some(&fetch),
         Some(0),
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
     let superseded = artifacts
         .runner_cancellations
@@ -2656,8 +2656,14 @@ fn ci_audit_tokenless_degrades_to_inventory_only() -> Result<()> {
         ".github/workflows/ci.yml",
         CI_FIXTURE_WORKFLOW,
     )];
-    let artifacts =
-        crate::build_ci_audit_artifacts("acme/widgets", 90, &scans, None, None, crate::Utc::now());
+    let artifacts = crate::build_ci_audit_artifacts(
+        "acme/widgets",
+        90,
+        &scans,
+        None,
+        None,
+        crate::OffsetDateTime::now_utc(),
+    );
     assert_eq!(artifacts.inventory.jobs.len(), 3);
     assert!(artifacts.history.jobs.is_empty());
     assert!(artifacts.costs.jobs.is_empty());
@@ -2738,7 +2744,7 @@ fn ci_audit_report_lines_carry_receipts_without_boilerplate() -> Result<()> {
         &scans,
         Some(&fetch),
         None,
-        crate::Utc::now(),
+        crate::OffsetDateTime::now_utc(),
     );
     let report = &artifacts.report;
     assert!(report.contains("Independent-failure rule:"));
@@ -2854,7 +2860,8 @@ fn ci_repair_artifacts(runs: Vec<CiRunWithJobs>, gaps: Vec<String>) -> CiAuditAr
         ".github/workflows/ci.yml",
         "on: [pull_request]\npermissions: read-all\n",
     );
-    build_ci_audit_artifacts("acme/widgets", 30, &[scan], Some(&fetch), None, Utc::now())
+    let now = OffsetDateTime::now_utc();
+    build_ci_audit_artifacts("acme/widgets", 30, &[scan], Some(&fetch), None, now)
 }
 
 #[test]
@@ -2948,8 +2955,9 @@ fn ci_repair_duplicate_display_names_cannot_choose_independent_credit() -> Resul
     Ok(())
 }
 
-#[test]
-fn ci_repair_pagination_uses_raw_page_not_decoded_population() -> Result<()> {
+fn ci_history_fixture(
+    root: &Path,
+) -> Result<(AuditCiArgs, thread::JoinHandle<Result<Vec<String>>>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let api_url = format!("http://{}", listener.local_addr()?);
@@ -3011,17 +3019,41 @@ fn ci_repair_pagination_uses_raw_page_not_decoded_population() -> Result<()> {
             },
         )
     });
-    let temp = tempfile::tempdir()?;
-    let args = AuditCiArgs {
-        root: temp.path().to_owned(),
-        out: temp.path().join("out"),
+    Ok((ci_history_args(root, api_url), handle))
+}
+
+fn ci_history_args(root: &Path, api_url: String) -> AuditCiArgs {
+    AuditCiArgs {
+        root: root.to_owned(),
+        out: root.join("out"),
         repo: Some("acme/widgets".to_owned()),
         github_token: Some("test-token".to_owned()),
         github_api_url: api_url,
         window_days: 90,
         audit_cancel_events: None,
-    };
-    let result = fetch_ci_audit_history(&args, "acme/widgets", "test-token", temp.path());
+    }
+}
+
+#[test]
+fn audit_ci_rejects_failed_history_instead_of_writing_an_empty_receipt() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    // An invalid port makes curl reject the URL before any connection.
+    let args = ci_history_args(temp.path(), "http://127.0.0.1:invalid".to_owned());
+    let history = args.out.join("ci-audit/history.json");
+    let error = cmd_audit_ci(args).err().context("accepted failed fetch")?;
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("/repos/acme/widgets/actions/workflows?per_page=100"));
+    assert!(!diagnostic.contains("test-token"));
+    assert!(!history.exists());
+    Ok(())
+}
+
+#[test]
+fn ci_repair_pagination_uses_raw_page_not_decoded_population() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (args, handle) = ci_history_fixture(temp.path())?;
+    let since = time::Date::from_calendar_date(2024, time::Month::February, 29)?;
+    let result = fetch_ci_audit_history(&args, "acme/widgets", "test-token", temp.path(), since);
     let served = handle
         .join()
         .map_err(|_| anyhow::anyhow!("fixture thread panicked"))?;
@@ -3034,13 +3066,141 @@ fn ci_repair_pagination_uses_raw_page_not_decoded_population() -> Result<()> {
     assert_eq!(fetch.pages_fetched, 2);
     assert!(!fetch.truncated);
     assert!(fetch.evidence_gaps.iter().any(|g| g.contains("99")));
-    assert_eq!(served?.len(), 8);
+    let requests = served?;
+    assert_eq!(requests.len(), 8);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.contains("created=%3E%3D2024-02-29"))
+            .count(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn audit_ci_with_token_fetches_history_for_the_selected_window() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut args, handle) = ci_history_fixture(temp.path())?;
+    args.window_days = 17;
+    let history = args.out.join("ci-audit/history.json");
+    let days = time::SignedDuration::days(17);
+    let before = (OffsetDateTime::now_utc() - days).date();
+    cmd_audit_ci(args)?;
+    let after = (OffsetDateTime::now_utc() - days).date();
+    let requests = handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("fixture thread panicked"))??;
+    let pages = requests
+        .iter()
+        .filter_map(|request| request.split_once("created=%3E%3D"))
+        .filter_map(|(_, tail)| tail.split_whitespace().next())
+        .collect::<Vec<_>>();
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0], pages[1]);
+    assert!(pages[0] == before.to_string() || pages[0] == after.to_string());
+    let receipt: serde_json::Value = serde_json::from_slice(&fs::read(history)?)?;
+    assert_eq!(receipt["window_days"], 17);
+    assert_eq!(receipt["runs_fetched"], 2);
+    assert_eq!(receipt["pages_fetched"], 2);
+    assert_eq!(receipt["truncated"], false);
+    Ok(())
+}
+
+#[test]
+fn ci_history_uses_one_checked_utc_calendar_window() -> Result<()> {
+    let march = time::Date::from_calendar_date(2024, time::Month::March, 1)?;
+    assert_eq!(ci_window_start(march, 0)?, march);
+    assert_eq!(ci_window_start(march, 1)?.to_string(), "2024-02-29");
+    assert_eq!(ci_window_start(march, 61)?.to_string(), "2023-12-31");
+    assert_eq!(
+        ci_window_start(march, u32::MAX)
+            .err()
+            .context("accepted overflow")?
+            .to_string(),
+        "--window-days exceeds the supported date range"
+    );
+    Ok(())
+}
+
+#[test]
+fn ci_job_timestamps_preserve_offsets_and_subsecond_precision() -> Result<()> {
+    let mut runs = ci_fixture_runs(&[(1, vec![("test", "success", 120)])])?;
+    let mut wire = serde_json::json!({
+        "name":"test", "conclusion":"success",
+        "started_at":"2026-01-01T01:00:00.750+01:00",
+        "completed_at":"2026-01-01T00:02:00.125Z"
+    });
+    runs[0].jobs[0] = serde_json::from_value(wire.clone())?;
+    let artifacts = ci_repair_artifacts(runs, Vec::new());
+    assert_eq!(artifacts.costs.jobs[0].duration_p50_sec, Some(119));
+    assert_eq!(artifacts.inventory.window_days, 30);
+    assert!(
+        artifacts
+            .runner_cancellations
+            .evidence_gaps
+            .iter()
+            .any(|gap| gap.contains("audit-log cancellation event count not supplied"))
+    );
+    let inventory = serde_json::to_value(&artifacts.inventory)?;
+    let stamp = inventory["generated_at"]
+        .as_str()
+        .context("UTC timestamp")?;
+    assert!(stamp.ends_with('Z'));
+    assert_eq!(
+        OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)?,
+        artifacts.inventory.generated_at
+    );
+    let mut edited = inventory;
+    edited["generated_at"] = serde_json::json!("2026-01-01X00:00:00Z");
+    assert!(
+        serde_json::from_value::<CiInventoryArtifact>(edited.clone()).is_err(),
+        "accepted a malformed generated_at"
+    );
+    edited["generated_at"] = serde_json::json!("1969-12-31T19:00:00-05:00");
+    let decoded = serde_json::from_value::<CiInventoryArtifact>(edited)?;
+    assert_eq!(decoded.generated_at, OffsetDateTime::UNIX_EPOCH);
+    assert_eq!(decoded.generated_at.offset(), time::UtcOffset::UTC);
+    for field in ["started_at", "completed_at"] {
+        for invalid in [
+            "2026-01-01T00:00:00",
+            "2026-02-29T00:00:00Z",
+            "2026-01-01X00:00:00Z",
+            "2026-01-01000:00:00Z",
+        ] {
+            let mut bad = wire.clone();
+            bad[field] = serde_json::json!(invalid);
+            assert!(
+                serde_json::from_value::<CiApiJob>(bad).is_err(),
+                "accepted {field} = {invalid}"
+            );
+        }
+    }
+    wire["started_at"] = serde_json::json!("2025-12-31 18:00:00.750-06:00");
+    wire["completed_at"] = serde_json::json!("2026-01-01t00:00:00.750z");
+    let same = serde_json::from_value::<CiApiJob>(wire)?;
+    assert_eq!(
+        same.started_at.context("absent start")?,
+        same.completed_at.context("absent end")?
+    );
+    let missing = serde_json::from_value::<CiApiJob>(serde_json::json!({"started_at": null}))?;
+    assert!(missing.started_at.is_none() && missing.completed_at.is_none());
     Ok(())
 }
 
 #[test]
 fn ci_repair_mixed_and_inverted_durations_keep_observed_runtime_only() -> Result<()> {
-    for invalid in [None, Some("2025-12-31T23:59:59Z".parse::<DateTime<Utc>>()?)] {
+    for invalid in [
+        None,
+        Some(OffsetDateTime::parse(
+            "2025-12-31T23:59:59Z",
+            &time::format_description::well_known::Rfc3339,
+        )?),
+        Some(OffsetDateTime::parse(
+            "2025-12-31T23:59:59.999999999Z",
+            &time::format_description::well_known::Rfc3339,
+        )?),
+    ] {
         let mut runs = ci_fixture_runs(&[
             (1, vec![("test", "success", 120)]),
             (2, vec![("test", "timed_out", 60)]),
@@ -3138,7 +3298,14 @@ fn ci_repair_display_name_ambiguity_is_confined_to_its_workflow() -> Result<()> 
         required_checks: ci_no_required_checks(),
         evidence_gaps: Vec::new(),
     };
-    let a = build_ci_audit_artifacts("acme/widgets", 30, &[], Some(&fetch), None, Utc::now());
+    let a = build_ci_audit_artifacts(
+        "acme/widgets",
+        30,
+        &[],
+        Some(&fetch),
+        None,
+        OffsetDateTime::now_utc(),
+    );
     let clean = a
         .correlation
         .jobs
@@ -3172,7 +3339,14 @@ fn ci_repair_display_name_ambiguity_is_confined_to_its_workflow() -> Result<()> 
     for run in &mut fetch.runs {
         run.jobs.reverse();
     }
-    let b = build_ci_audit_artifacts("acme/widgets", 30, &[], Some(&fetch), None, Utc::now());
+    let b = build_ci_audit_artifacts(
+        "acme/widgets",
+        30,
+        &[],
+        Some(&fetch),
+        None,
+        OffsetDateTime::now_utc(),
+    );
     assert_eq!(
         serde_json::to_value(&a.correlation)?,
         serde_json::to_value(&b.correlation)?

@@ -100,10 +100,10 @@ pub(crate) struct CiApiJob {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) conclusion: Option<String>,
-    #[serde(default)]
-    pub(crate) started_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub(crate) completed_at: Option<DateTime<Utc>>,
+    #[serde(default, deserialize_with = "crate::utc_timestamp::optional")]
+    pub(crate) started_at: Option<OffsetDateTime>,
+    #[serde(default, deserialize_with = "crate::utc_timestamp::optional")]
+    pub(crate) completed_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone)]
@@ -172,7 +172,8 @@ pub(crate) struct CiInventoryJob {
 #[derive(Debug, Deserialize, Serialize)]
 pub(crate) struct CiInventoryArtifact {
     pub(crate) schema: String,
-    pub(crate) generated_at: DateTime<Utc>,
+    #[serde(with = "crate::utc_timestamp")]
+    pub(crate) generated_at: OffsetDateTime,
     pub(crate) repo: String,
     pub(crate) window_days: u32,
     pub(crate) jobs: Vec<CiInventoryJob>,
@@ -314,29 +315,31 @@ pub(crate) struct CiAuditArtifacts {
     pub(crate) report: String,
 }
 
+pub(crate) fn ci_window_start(today: time::Date, days: u32) -> Result<time::Date> {
+    today
+        .checked_sub(time::SignedDuration::days(i64::from(days)))
+        .context("--window-days exceeds the supported date range")
+}
+
 pub(crate) fn cmd_audit_ci(args: AuditCiArgs) -> Result<()> {
-    Utc::now()
-        .checked_sub_signed(chrono::Duration::days(i64::from(args.window_days)))
-        .context("--window-days exceeds the supported date range")?;
+    let since = ci_window_start(OffsetDateTime::now_utc().date(), args.window_days)?;
     let out_dir = args.out.join("ci-audit");
     fs::create_dir_all(&out_dir).with_context(|| format!("create {}", out_dir.display()))?;
     let repo = resolve_ci_audit_repo(&args)?;
     let scans = scan_local_workflows(&args.root)?;
-    let token = args
+    let fetch = args
         .github_token
-        .clone()
-        .filter(|value| !value.trim().is_empty());
-    let fetch = match token {
-        Some(token) => Some(fetch_ci_audit_history(&args, &repo, &token, &out_dir)?),
-        None => None,
-    };
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|token| fetch_ci_audit_history(&args, &repo, token, &out_dir, since))
+        .transpose()?;
     let artifacts = build_ci_audit_artifacts(
         &repo,
         args.window_days,
         &scans,
         fetch.as_ref(),
         args.audit_cancel_events,
-        Utc::now(),
+        OffsetDateTime::now_utc(),
     );
     write_ci_audit_artifacts(&out_dir, &artifacts)?;
     println!(
@@ -1551,6 +1554,7 @@ pub(crate) fn fetch_ci_audit_history(
     repo: &str,
     token: &str,
     scratch_dir: &Path,
+    since: time::Date,
 ) -> Result<CiAuditFetch> {
     let workflows_value = ci_github_get_json(
         args,
@@ -1560,11 +1564,6 @@ pub(crate) fn fetch_ci_audit_history(
     )?;
     let (workflows, mut dropped_items): (Vec<CiApiWorkflow>, usize) =
         parse_ci_api_array(&workflows_value, "workflows");
-    let since = Utc::now()
-        .checked_sub_signed(chrono::Duration::days(i64::from(args.window_days)))
-        .context("--window-days exceeds the supported date range")?
-        .format("%Y-%m-%d")
-        .to_string();
     let mut runs: Vec<CiApiRun> = Vec::new();
     let mut pages_fetched = 0;
     let mut truncated = false;
@@ -1712,11 +1711,13 @@ pub(crate) fn compute_ci_job_stats(
                 }
                 _ => {}
             }
-            if let (Some(started), Some(completed)) = (job.started_at, job.completed_at) {
-                let seconds = (completed - started).num_seconds();
-                if seconds >= 0 {
-                    durations.entry(key).or_default().push(seconds as u64);
-                }
+            if let (Some(started), Some(completed)) = (job.started_at, job.completed_at)
+                && completed >= started
+            {
+                durations
+                    .entry(key)
+                    .or_default()
+                    .push((completed - started).whole_seconds() as u64);
             }
         }
     }
@@ -2270,7 +2271,7 @@ pub(crate) fn build_ci_audit_artifacts(
     scans: &[CiWorkflowScan],
     fetch: Option<&CiAuditFetch>,
     audit_cancel_events: Option<usize>,
-    generated_at: DateTime<Utc>,
+    generated_at: OffsetDateTime,
 ) -> CiAuditArtifacts {
     let scan_by_path: BTreeMap<&str, &CiWorkflowScan> = scans
         .iter()

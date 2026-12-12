@@ -6,7 +6,7 @@
 //! Selecting whole files by path prefix cannot express that for Rust, whose
 //! unit tests live in a `#[cfg(test)] mod tests` block inside the production
 //! file, so the patch is assembled from hunk-level classification instead
-//! (see [`rust_test_regions`] and [`crate::proof::patch_split`]).
+//! (see [`rust_test_regions()`] and [`crate::proof::patch_split`]).
 
 use std::collections::BTreeSet;
 use std::fs;

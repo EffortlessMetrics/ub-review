@@ -8,10 +8,10 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const MAX_BYTES: u64 = 65_536;
 const MAIN: &str = "3dbcc2be9768b082c0896dc2360e950ffbd56a65";
@@ -574,8 +574,16 @@ fn validate_sources(corpus: &Corpus) -> Result<()> {
                     steps.insert(number(step, "/number")?),
                     "duplicate source step"
                 );
-                let from = DateTime::parse_from_rfc3339(string(step, "/started_at")?)?;
-                let to = DateTime::parse_from_rfc3339(string(step, "/completed_at")?)?;
+                let timestamp = |key: &str| -> Result<OffsetDateTime> {
+                    let stamp = string(step, key)?;
+                    ensure!(
+                        matches!(stamp.as_bytes().get(10), Some(b'T' | b't' | b' ')),
+                        "invalid step timestamp separator"
+                    );
+                    Ok(OffsetDateTime::parse(stamp, &Rfc3339)?)
+                };
+                let from = timestamp("/started_at")?;
+                let to = timestamp("/completed_at")?;
                 ensure!(to >= from, "negative step wall window");
                 ensure!(
                     string(step, "/status")? == "completed",
@@ -1455,6 +1463,16 @@ fn semantic_source_and_claim_controls_reject_unsupported_joins() -> Result<()> {
     use serde_json::json;
     let corpus = load(&root())?;
     for (pointer, value, reason) in [
+        (
+            "/sources/projections/candidate-jobs/value/0/steps/0/started_at",
+            json!("2026-10-14X06:05:46Z"),
+            "invalid step timestamp",
+        ),
+        (
+            "/sources/projections/candidate-jobs/value/0/steps/0/completed_at",
+            json!("2026-10-14006:05:50Z"),
+            "invalid step timestamp",
+        ),
         (
             "/manifest/workflows/baseline/definition_commit",
             json!("a".repeat(40)),

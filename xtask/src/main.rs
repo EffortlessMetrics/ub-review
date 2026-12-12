@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 
 use anyhow::{Context, Result, bail};
-use chrono::NaiveDate;
 use serde_json::{Value as JsonValue, json};
+use time::{Date, OffsetDateTime};
 use toml::Value;
 use toml::map::Map;
 
@@ -3628,6 +3628,9 @@ reason = "whitespace-only owner violates the suppression-health contract"
         assert!(parse_policy_date("2026-6-3").is_err(), "non-zero-padded");
         assert!(parse_policy_date("2026/06/03").is_err(), "wrong separator");
         assert!(parse_policy_date("20260603").is_err(), "no separators");
+        for signed in ["+026-06-03", "2026-+6-03", "2026-06-+3"] {
+            assert!(parse_policy_date(signed).is_err(), "{signed}");
+        }
         assert!(parse_policy_date("").is_err(), "empty");
         assert!(
             parse_policy_date("2026-13-01").is_err(),
@@ -3677,14 +3680,17 @@ reason = "whitespace-only owner violates the suppression-health contract"
     }
 
     #[test]
-    fn epoch_to_ymd_matches_known_dates() {
+    fn epoch_to_ymd_matches_known_dates() -> Result<()> {
         // 1970-01-01 epoch = 0
-        assert_eq!(epoch_to_ymd(0), (1970, 1, 1));
+        assert_eq!(epoch_to_ymd(0)?, (1970, 1, 1));
         // Stable calendar anchors independent of the machine clock:
         // verify a well-known anchor. 2024-01-01 = epoch 1704067200.
-        assert_eq!(epoch_to_ymd(1_704_067_200), (2024, 1, 1));
+        assert_eq!(epoch_to_ymd(1_704_067_200)?, (2024, 1, 1));
         // 2000-03-01 (the day after the 2000 leap day) = 951868800
-        assert_eq!(epoch_to_ymd(951_868_800), (2000, 3, 1));
+        assert_eq!(epoch_to_ymd(951_868_800)?, (2000, 3, 1));
+        assert_eq!(epoch_to_ymd(-1)?, (1969, 12, 31));
+        assert!(epoch_to_ymd(i64::MAX).is_err());
+        Ok(())
     }
 
     #[test]
@@ -3888,7 +3894,7 @@ path = "src/x.rs"
         let seconds = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .context("system clock is before the Unix epoch")?;
-        let expected = epoch_to_ymd(i64::try_from(seconds.as_secs())?);
+        let expected = epoch_to_ymd(i64::try_from(seconds.as_secs())?)?;
         assert_eq!(
             today()?,
             expected,
@@ -4572,28 +4578,18 @@ fn validate_allow_at<const YEAR: i32, const MONTH: u32, const DAY: u32>(
 /// Parse a `YYYY-MM-DD` policy date into a comparable `(year, month, day)` triple.
 /// Keeps exact Gregorian calendar validation in the established date library.
 fn parse_policy_date(value: &str) -> Result<(i32, u32, u32)> {
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+    // A signed year is valid for the date library but outside this wire format.
+    if value.len() != 10 || !value.as_bytes()[0].is_ascii_digit() {
         bail!("expected YYYY-MM-DD, got `{value}`");
     }
-    let year: i32 = value[0..4]
-        .parse()
-        .with_context(|| format!("year not numeric in `{value}`"))?;
-    let month: u32 = value[5..7]
-        .parse()
-        .with_context(|| format!("month not numeric in `{value}`"))?;
-    let day: u32 = value[8..10]
-        .parse()
-        .with_context(|| format!("day not numeric in `{value}`"))?;
-    if !(1..=12).contains(&month) {
-        bail!("month {month} out of range in `{value}`");
-    }
-    if !(1..=31).contains(&day) {
-        bail!("day {day} out of range in `{value}`");
-    }
-    NaiveDate::from_ymd_opt(year, month, day)
-        .with_context(|| format!("invalid calendar date `{value}`"))?;
-    Ok((year, month, day))
+    let format = time::macros::format_description!("[year]-[month]-[day]");
+    let date =
+        Date::parse(value, format).with_context(|| format!("invalid calendar date `{value}`"))?;
+    Ok(date_parts(date))
+}
+
+fn date_parts(date: Date) -> (i32, u32, u32) {
+    (date.year(), date.month() as u32, u32::from(date.day()))
 }
 
 /// Read the actual wall-clock date for blocking policy decisions.
@@ -4603,25 +4599,13 @@ fn today() -> Result<(i32, u32, u32)> {
         .context("system clock is before the Unix epoch")?;
     let seconds =
         i64::try_from(duration.as_secs()).context("system clock duration does not fit in i64")?;
-    Ok(epoch_to_ymd(seconds))
+    epoch_to_ymd(seconds)
 }
 
-/// Convert a Unix epoch second count to a (year, month, day) triple using the
-/// proleptic Gregorian calendar. Algorithm from Howard Hinnant's date library
-/// (civil_from_days), simplified to day resolution.
-fn epoch_to_ymd(secs: i64) -> (i32, u32, u32) {
-    let days = secs.div_euclid(86400);
-    // Days since 1970-01-01 -> civil date (Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
-    (if m <= 2 { y + 1 } else { y } as i32, m as u32, d as u32)
+fn epoch_to_ymd(seconds: i64) -> Result<(i32, u32, u32)> {
+    Ok(date_parts(
+        OffsetDateTime::from_unix_timestamp(seconds)?.date(),
+    ))
 }
 
 fn validate_ci_budget(path: &Path) -> Result<()> {

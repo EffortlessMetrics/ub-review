@@ -13,11 +13,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use clap::Parser;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
 use wait_timeout::ChildExt;
 
 mod cli;
@@ -107,6 +107,7 @@ pub(crate) use lane_packets::*;
 mod lane_threads;
 pub(crate) use lane_threads::*;
 mod cross_lane_messages;
+mod utc_timestamp;
 pub(crate) use cross_lane_messages::*;
 mod reporter;
 pub(crate) use reporter::*;
@@ -3674,7 +3675,8 @@ struct RefuterDecision {
 
 #[derive(Serialize)]
 struct Event<'a, T> {
-    ts: DateTime<Utc>,
+    #[serde(serialize_with = "crate::utc_timestamp::serialize")]
+    ts: OffsetDateTime,
     kind: &'a str,
     payload: T,
 }
@@ -4101,7 +4103,7 @@ impl EventLog {
 
     fn append<T: Serialize>(&self, kind: &str, payload: T) -> Result<()> {
         let event = Event {
-            ts: Utc::now(),
+            ts: OffsetDateTime::now_utc(),
             kind,
             payload,
         };
@@ -8919,6 +8921,7 @@ max_new_unsuppressed_findings = 0
     #[test]
     fn events_ndjson_appends_across_reopen() -> Result<()> {
         let temp = tempfile::tempdir()?;
+        let before = time::OffsetDateTime::now_utc();
         let path = temp.path().join("events.ndjson");
         let log = EventLog::open(&path)?;
         log.append("first", serde_json::json!({"n": 1}))?;
@@ -8926,13 +8929,21 @@ max_new_unsuppressed_findings = 0
         let log = EventLog::open(&path)?;
         log.append("second", serde_json::json!({"n": 2}))?;
 
+        let after = time::OffsetDateTime::now_utc();
         let text = fs::read_to_string(path)?;
-        assert_eq!(text.lines().count(), 2);
-        assert!(text.lines().any(|line| line.contains("\"kind\":\"first\"")));
-        assert!(
-            text.lines()
-                .any(|line| line.contains("\"kind\":\"second\""))
-        );
+        let events = text
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
+        assert_eq!(events.len(), 2);
+        for (event, kind) in events.iter().zip(["first", "second"]) {
+            assert_eq!(event["kind"], kind);
+            let stamp = event["ts"].as_str().context("event had no timestamp")?;
+            assert!(stamp.ends_with('Z'));
+            let ts =
+                time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)?;
+            assert!((before..=after).contains(&ts));
+        }
         Ok(())
     }
 
