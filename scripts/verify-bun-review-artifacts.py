@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 import contextlib
 import hashlib
 import io
@@ -9686,6 +9686,106 @@ def require_tool_registry_artifacts(root: pathlib.Path) -> None:
     require_tool_gate_outcome_artifacts(root, resolved_by_id, status_by_id, runtime_profile)
 
 
+class _RiprProjectionReader:
+    """Read a pinned RIPR envelope, retaining only the fields used for reconciliation.
+
+    The findings array can be gigabytes of repeated evidence. Frame just the
+    outer object and that array here. The stdlib still validates every value,
+    including discarded evidence, without assuming a particular layout.
+    """
+
+    _space = re.compile(r"[ \t\r\n]*")
+
+    def __init__(self, stream: io.TextIOBase, chunk_size: int = 1024 * 1024):
+        self.stream = stream
+        self.chunk_size = chunk_size
+        self.decoder = json.JSONDecoder()
+        self.buffer = ""
+        self.pos = 0
+        self.eof = False
+
+    def _fill(self) -> None:
+        # Grow geometrically while decoding a single unusually large value.
+        rest = self.buffer[self.pos:]
+        chunk = self.stream.read(max(self.chunk_size, len(rest)))
+        self.buffer = rest + chunk
+        self.pos = 0
+        self.eof = not chunk
+
+    def _peek(self) -> str:
+        while True:
+            self.pos = self._space.match(self.buffer, self.pos).end()
+            if self.pos < len(self.buffer) or self.eof:
+                return self.buffer[self.pos:self.pos + 1]
+            self._fill()
+
+    def _expect(self, char: str) -> None:
+        if self._peek() != char:
+            raise ValueError(f"expected {char!r} in RIPR report")
+        self.pos += 1
+
+    def _value(self) -> Any:
+        self._peek()
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.pos)
+            except json.JSONDecodeError as error:
+                # A split literal, escape, or exponent can start just before
+                # the boundary. An unterminated string can start much earlier.
+                if self.eof or (
+                    len(self.buffer) - error.pos > len("-Infinity")
+                    and not error.msg.startswith("Unterminated string")
+                ):
+                    raise
+            else:
+                # A number may still continue in the next chunk (e.g. 1e+2).
+                if self.eof or (end < len(self.buffer) and self.buffer[end] in ",]} \n\t\r:"):
+                    self.pos = end
+                    return value
+                if len(self.buffer) - end > 2:
+                    raise ValueError("missing delimiter in RIPR report")
+            self._fill()
+
+    def _items(self, opening: str, closing: str) -> Iterator[None]:
+        self._expect(opening)
+        if self._peek() != closing:
+            while True:
+                yield
+                if self._peek() == closing:
+                    break
+                self._expect(",")
+        self._expect(closing)
+
+    def _finding(self) -> Any:
+        finding = self._value()
+        if not isinstance(finding, dict):
+            return None  # Preserve a malformed entry for the shape check.
+        return {key: finding.get(key) for key in ("id", "classification")}
+
+    def read(self) -> dict:
+        result = {}
+        for _ in self._items("{", "}"):
+            key = self._value()
+            if not isinstance(key, str):
+                raise ValueError("expected a string key in RIPR report")
+            self._expect(":")
+            if key == "findings" and self._peek() == "[":
+                result[key] = [self._finding() for _ in self._items("[", "]")]
+            else:
+                result[key] = self._value()
+        if self._peek():
+            raise ValueError("trailing data in RIPR report")
+        return result
+
+
+def load_ripr_projection(path: pathlib.Path) -> dict:
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return _RiprProjectionReader(stream).read()
+    except (ValueError, RecursionError) as error:
+        fail(f"invalid JSON in {path}: {error}")
+
+
 def load_ripr_source_json(path: pathlib.Path) -> Any:
     """Reject ambiguous authority keys in the new source-comparison contract."""
     def unique_fields(pairs: list[tuple[str, Any]]) -> dict:
@@ -9883,7 +9983,8 @@ def require_ripr_exposure_gap_details(
         "mode": "ready",
     }:
         fail("exposure-gaps.json has incompatible pinned RIPR detail source")
-    raw_stdout = read_json(root / raw_outputs["stdout"])
+    raw_path = root / raw_outputs["stdout"]
+    raw_stdout = read_json(raw_path) if source_comparison else load_ripr_projection(raw_path)
     if not isinstance(raw_stdout, dict):
         fail("preserved RIPR stdout must be an object")
     if raw_stdout.get("schema_version") != "0.2" or raw_stdout.get("tool") != "ripr" or raw_stdout.get("mode") != "ready":
@@ -12370,6 +12471,50 @@ def self_test_ripr_source_comparison() -> None:
         expect_self_test_failure("changed input", "input", require)
         (root / "input/diff.patch").write_bytes(patch)
         require()
+
+
+def self_test_ripr_projection_reader() -> None:
+    """Compare split tokens with json.loads, including data we never retain."""
+    finding = {
+        "id": 'probe:λ, } ] " \\ 🦀',
+        "classification": "weakly_exposed",
+        "evidence": [{"nested": [None, True, False, -1.25e-34, "X" * 200]}],
+    }
+    report = {
+        "summary": {"findings": 2},
+        "findings": [finding, {"id": "other", "classification": "exposed"}],
+        "mode": "ready",
+    }
+    examples = [
+        json.dumps(report, indent=2),
+        json.dumps(report, ensure_ascii=False, separators=(",", ":")),
+        ' \n {"findings":[], "findings":[null,{},{"id":"a","id":"b"}],"n":1e+2}\t',
+        '{"findings":false}',
+        '{}',
+    ]
+    for text in examples:
+        expected = json.loads(text)
+        if isinstance(expected.get("findings"), list):
+            expected["findings"] = [
+                {"id": item.get("id"), "classification": item.get("classification")}
+                if isinstance(item, dict) else None
+                for item in expected["findings"]
+            ]
+        for size in range(1, 65):
+            if _RiprProjectionReader(io.StringIO(text), size).read() != expected:
+                fail(f"RIPR raw projection changed across a {size}-character boundary")
+    for text in [
+        "", "[]", "{1:2}", "{}{}", '{"findings":[', '{"findings":[],}',
+        '{"findings":[{},]}', '{"findings":[{} {}]}', '{"findings":[0.]}',
+        '{"findings":[{"discard":[1,]}]}', '{"findings":[{"bad":"\\uQQQQ"}]}',
+        '{"findings":[{"evidence":"unterminated}]}', '{"a":1 "b":false}',
+    ]:
+        for size in (1, 7, 1024):
+            try:
+                _RiprProjectionReader(io.StringIO(text), size).read()
+            except ValueError:
+                continue
+            fail(f"RIPR raw projection accepted invalid input {text!r}")
 
 
 def self_test_ripr_exposure_gap_contract() -> None:
@@ -17296,6 +17441,7 @@ def run_self_tests() -> None:
     self_test_ci_audit_runner_cancellations_contract()
     self_test_issue_capture_contract()
     self_test_issue_broker_contract()
+    self_test_ripr_projection_reader()
     self_test_ripr_exposure_gap_contract()
     self_test_ripr_source_comparison()
     self_test_cost_receipt_contract()

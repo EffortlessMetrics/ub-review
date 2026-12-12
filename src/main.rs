@@ -614,10 +614,10 @@ fn worker_lease(
 fn prepare_worker_attempt(out: &Path, request_id: &str) -> Result<()> {
     fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     crate::task_ledger_artifact::remove_task_ledger_artifacts(out)?;
-    remove_optional_worker_file(&out.join("proof_receipt.json"))?;
-    remove_optional_worker_file(&out.join("resource_lease.json"))?;
-    remove_optional_worker_file(&out.join("proof_receipt.json.tmp"))?;
-    remove_optional_worker_file(&out.join("resource_lease.json.tmp"))?;
+    remove_stale_file(&out.join("proof_receipt.json"))?;
+    remove_stale_file(&out.join("resource_lease.json"))?;
+    remove_stale_file(&out.join("proof_receipt.json.tmp"))?;
+    remove_stale_file(&out.join("resource_lease.json.tmp"))?;
     let proof_dir = out.join("proof").join(sanitize_artifact_name(request_id));
     match fs::remove_dir_all(&proof_dir) {
         Ok(()) => Ok(()),
@@ -626,7 +626,7 @@ fn prepare_worker_attempt(out: &Path, request_id: &str) -> Result<()> {
     }
 }
 
-fn remove_optional_worker_file(path: &Path) -> Result<()> {
+fn remove_stale_file(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -648,8 +648,8 @@ fn publish_worker_artifacts(
         !lease_path.exists() && !receipt_path.exists(),
         "standalone worker canonical outputs were not cleared before publication"
     );
-    remove_optional_worker_file(&lease_tmp)?;
-    remove_optional_worker_file(&receipt_tmp)?;
+    remove_stale_file(&lease_tmp)?;
+    remove_stale_file(&receipt_tmp)?;
     fs::write(&lease_tmp, serde_json::to_vec_pretty(lease)?)
         .with_context(|| format!("write {}", lease_tmp.display()))?;
     if let Err(error) = fs::write(&receipt_tmp, serde_json::to_vec_pretty(receipt)?) {
@@ -698,7 +698,7 @@ fn invalidate_worker_artifacts(out: &Path) -> Vec<String> {
     let mut diagnostics = Vec::new();
     for name in ["proof_receipt.json", "resource_lease.json"] {
         let path = out.join(name);
-        if let Err(error) = remove_optional_worker_file(&path) {
+        if let Err(error) = remove_stale_file(&path) {
             diagnostics.push(format!("invalidate {}: {error:#}", path.display()));
         }
     }
@@ -5274,11 +5274,8 @@ fn write_review_artifacts(
     fs::create_dir_all(&review_dir)?;
     // Broker passes merge decisions within this run. A symbolic head such
     // as HEAD cannot distinguish a previous invocation in the same output.
-    if let Err(error) = fs::remove_file(review_dir.join("proof_portfolio.json"))
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        return Err(error).context("clear previous proof portfolio");
-    }
+    remove_stale_file(&review_dir.join("proof_portfolio.json"))
+        .context("clear previous proof portfolio")?;
     // Order 8 (#678): cross-lane message queue — the lossless working-memory
     // surface the reporter (Order 9) reads from. Sibling to the event log.
     let message_log = MessageLog::open(&review_dir.join("messages.ndjson"))?;
