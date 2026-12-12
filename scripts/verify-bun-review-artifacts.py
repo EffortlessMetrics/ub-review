@@ -6190,12 +6190,28 @@ def append_unique(values: list[str], value: str) -> None:
         values.append(value)
 
 
+def observation_directory_present(path: pathlib.Path, *, required: bool) -> bool:
+    """Workflow archives can omit empty directories, but never required lane files."""
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        if required:
+            fail(f"missing {path.name} directory")
+        return False
+    except OSError as error:
+        fail(f"cannot inspect {path.name} directory: {error}")
+    if not stat.S_ISDIR(mode):
+        fail(f"{path.name} path is not a directory")
+    return True
+
+
 def require_observation_files(
     root: pathlib.Path, observations: list[dict], follow_up_tasks: list[dict]
 ) -> None:
     observation_dir = root / "observations"
-    if not observation_dir.is_dir():
-        fail("missing observations directory")
+    present = observation_directory_present(observation_dir, required=bool(observations))
+    if present and not observations and any(observation_dir.iterdir()):
+        fail("unexpected observations entry in an empty observation set")
     for observation in observations:
         require_observation_schema(observation)
     lanes = {observation["lane"] for observation in observations}
@@ -6224,8 +6240,8 @@ def require_question_observation_files(
     root: pathlib.Path, observations: list[dict], follow_up_tasks: list[dict]
 ) -> None:
     questions_dir = root / "questions"
-    if not questions_dir.is_dir():
-        fail("missing questions directory")
+    if not observation_directory_present(questions_dir, required=bool(observations or follow_up_tasks)):
+        return
 
     expected: dict[str, dict[str, dict]] = {}
     for observation in observations:
@@ -16402,7 +16418,60 @@ def self_test_proof_planner_resolution_contract() -> None:
     )
 
 
+def self_test_empty_observation_directories() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        observations = root / "observations"
+        questions = root / "questions"
+
+        def verify_empty() -> None:
+            require_observation_files(root, [], [])
+
+        # Workflow ZIPs omit empty directory entries. Local packets retain them.
+        verify_empty()
+        expect_self_test_failure(
+            "missing lane evidence", "missing observations directory",
+            lambda: require_observation_files(root, [{}], []),
+        )
+        expect_self_test_failure(
+            "missing questions for a lane", "missing questions directory",
+            lambda: require_question_observation_files(root, [{}], []),
+        )
+        expect_self_test_failure(
+            "follow-up without observations", "missing questions directory",
+            lambda: require_observation_files(root, [], [{"id": "follow-up"}]),
+        )
+        for path in (observations, questions):
+            path.touch()
+            expect_self_test_failure(
+                "file in place of directory", f"{path.name} path is not a directory", verify_empty
+            )
+            path.unlink()
+            path.symlink_to(root / "missing", target_is_directory=True)
+            expect_self_test_failure(
+                "dangling directory link", f"{path.name} path is not a directory", verify_empty
+            )
+            path.unlink()
+            path.mkdir()
+            verify_empty()
+            stale = path / "stale.ndjson"
+            stale.touch()
+            expect_self_test_failure(
+                "stale lane in empty packet", f"unexpected {path.name} entry", verify_empty
+            )
+            stale.unlink()
+            path.rmdir()
+        observations.mkdir()
+        questions.mkdir()
+        verify_empty()
+        (questions / "orchestrator-follow-up").mkdir()
+        expect_self_test_failure(
+            "orphan follow-up", "questions directory entries do not match", verify_empty
+        )
+
+
 def run_self_tests() -> None:
+    self_test_empty_observation_directories()
     self_test_cache_artifact_integrity()
     require_run_mode("review-byok", "self-test review-byok mode")
     require_run_mode("intelligent-ci", "self-test intelligent-ci mode")

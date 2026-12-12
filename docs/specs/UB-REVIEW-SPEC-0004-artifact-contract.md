@@ -557,6 +557,11 @@ the skip statuses, and `github_review_body_bytes` and
   tolerated when the array is empty (`require_candidate_artifacts`).
 - `proof_requests/` follows the same rule against
   `review/proof_requests.json` (`require_proof_request_files`).
+- Workflow archives can omit empty directories. With zero observations,
+  `observations/` may be absent or empty. With zero observations and no
+  preliminary follow-up tasks, the same holds for `questions/`. Otherwise
+  the packet must include the corresponding lane and question files.
+  A file or symbolic link in place of either directory fails verification.
 - `questions/orchestrator-follow-up/` exists iff the orchestrator plan has
   follow-up tasks, with exact file-set and content match (next section).
 
