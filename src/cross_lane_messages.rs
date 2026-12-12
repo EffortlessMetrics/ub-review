@@ -11,8 +11,7 @@
 //! cross-lane contribution stays visible until the reporter consumes it.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -71,7 +70,6 @@ pub(crate) enum CrossLaneMessageKind {
 /// numbers are monotonic across the run.
 pub(crate) struct MessageLog {
     file: Mutex<File>,
-    path: PathBuf,
     seq: AtomicU64,
 }
 
@@ -87,7 +85,6 @@ impl MessageLog {
             .with_context(|| format!("open message log {}", path.display()))?;
         Ok(Self {
             file: Mutex::new(file),
-            path: path.to_path_buf(),
             seq: AtomicU64::new(0),
         })
     }
@@ -121,15 +118,8 @@ impl MessageLog {
             references,
             payload,
         };
-        serde_json::to_writer(&mut *file, &msg)?;
-        writeln!(&mut *file)?;
+        crate::ndjson::append(&mut *file, &msg)?;
         Ok(seq)
-    }
-
-    /// Path of the underlying ndjson file (for tests/inspection).
-    #[allow(dead_code)]
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
     }
 }
 
