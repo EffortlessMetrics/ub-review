@@ -1,5 +1,32 @@
 schema_version = 1
 
+# PR #1672. Pinned RIPR 0.10.0 loses the inline test path with an absolute root.
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_validate.rs:call_deletion:5d729c2b"
+owner = "ub-review/core"
+reason = "#1672, tree 9c6969cb, src/validate.rs:91 MODEL_FAILED_OBJECTION_SOURCE. This string constant is not a call. The private observation serializes its literal tag even when a finding shares its key. Absolute-root no_static_path only (ripr-swarm#3213). Changing the tag to changed-objection fails same_key_failed_objection_preserves_public_finding_payload on the serialized source. Restoring it passes all 40 controls. Recheck on source or analyzer change."
+scope = "src/validate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_validate.rs:field_construction:722c55a0"
+owner = "ub-review/core"
+reason = "#1672, tree 9c6969cb, src/validate.rs:91 MODEL_FAILED_OBJECTION_SOURCE. The declaration does not construct a field. The producer writes the literal source value and the public payload excludes the private row in both orders. Absolute-root no_static_path only (ripr-swarm#3213). Changing the tag to changed-objection fails same_key_failed_objection_preserves_public_finding_payload on the serialized source. Restoring it passes all 40 controls. Recheck on source or analyzer change."
+scope = "src/validate.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+
 # PR #1401: test-helper attribution limits, calibrated on current-main adoption.
 # Raw classifications and unknowns remain visible; these are exact dispositions.
 [[suppressions]]

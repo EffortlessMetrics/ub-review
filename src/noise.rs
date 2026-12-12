@@ -1076,6 +1076,11 @@ mod human_output_admission_tests {
             1,
         );
         assert_eq!(finding.dedupe_key, audit.dedupe_key);
+        // The private artifact also has consumers that do not share our Rust constant.
+        assert_eq!(
+            serde_json::to_value(&audit)?["source"],
+            "model-failed-objection"
+        );
         let summaries = [collision_finding(claim)];
         let baseline = collision_review(&[], std::slice::from_ref(&finding))?;
         assert!(baseline.should_prepare_github_review);
