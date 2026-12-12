@@ -374,6 +374,17 @@ mod campaign {
     fn sha(bytes: &[u8]) -> String {
         format!("{:x}", Sha256::digest(bytes))
     }
+
+    fn candidate_sha256(program: &Path) -> Result<String> {
+        ensure!(
+            fs::symlink_metadata(program)?.is_file(),
+            "selected binary must remain regular"
+        );
+        let mut digest = Sha256::new();
+        std::io::copy(&mut fs::File::open(program)?, &mut digest)?;
+        Ok(format!("{:x}", digest.finalize()))
+    }
+
     fn read(path: &Path) -> Result<Value> {
         Ok(serde_json::from_slice(&fs::read(path)?)?)
     }
@@ -509,11 +520,7 @@ sys.exit(22 if status >= 400 else 0)
         ) -> Result<(bool, String)> {
             if program == self.bin {
                 ensure!(
-                    fs::symlink_metadata(program)?.is_file(),
-                    "selected binary must remain regular"
-                );
-                ensure!(
-                    sha(&fs::read(program)?) == self.binary_sha256,
+                    candidate_sha256(program)? == self.binary_sha256,
                     "selected candidate binary moved"
                 );
             }
@@ -1465,7 +1472,7 @@ sys.exit(22 if status >= 400 else 0)
         let _cli_subprocess_guard = cli_subprocess_test_lock()?;
         let root = tempfile::tempdir()?;
         let bin = PathBuf::from(env!("CARGO_BIN_EXE_ub-review"));
-        let binary_sha256 = sha(&fs::read(&bin)?);
+        let binary_sha256 = candidate_sha256(&bin)?;
         let scenarios = RUN_SCENARIOS
             .iter()
             .chain(["post-error", "mismatched-identity"].iter())
@@ -1489,6 +1496,43 @@ sys.exit(22 if status >= 400 else 0)
             result.as_ref().err().map(|error| format!("{error:#}")),
         )?;
         result
+    }
+
+    #[test]
+    fn candidate_identity_covers_the_last_byte_on_every_invocation() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bin = root.path().join("candidate");
+        let mut bytes = vec![0x5a; 256 * 1024 + 1];
+        fs::write(&bin, &bytes)?;
+        let binary_sha256 = candidate_sha256(&bin)?;
+        assert_eq!(binary_sha256, sha(&bytes));
+        let mut campaign = Campaign {
+            root: root.path().to_owned(),
+            bin: bin.clone(),
+            binary_sha256,
+            fixture_head: String::new(),
+            commands: vec![],
+            scenarios: json!({}),
+        };
+        *bytes.last_mut().context("candidate tail")? ^= 1;
+        fs::write(&bin, &bytes)?;
+        let error = campaign
+            .invoke(&bin, root.path(), &[], &[])
+            .err()
+            .context("changed binary accepted")?;
+        assert_eq!(error.to_string(), "selected candidate binary moved");
+        assert!(campaign.commands.is_empty());
+
+        let link = root.path().join("candidate-link");
+        symlink(&bin, &link)?;
+        assert_eq!(
+            candidate_sha256(&link)
+                .err()
+                .context("symlink accepted")?
+                .to_string(),
+            "selected binary must remain regular"
+        );
+        Ok(())
     }
 
     #[test]

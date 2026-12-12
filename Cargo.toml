@@ -33,6 +33,11 @@ tempfile = "3.12"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "1.1", features = ["process"] }
 
+# Archive qualification rechecks the entire debug binary before each invocation.
+# Keep every identity check while using optimized SHA-256 in the test harness.
+[profile.test.package.sha2]
+opt-level = 3
+
 [lints.rust]
 unsafe_code = "forbid"
 unsafe_op_in_unsafe_fn = "deny"
