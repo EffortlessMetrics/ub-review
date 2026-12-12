@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use crate::task_ledger::TaskNonExecutionDisposition;
 use crate::*;
@@ -238,7 +238,23 @@ where
         task_ledger,
         execution_phase,
         runner,
-        prepare_base_plus_tests,
+        &mut |root, out, diff| {
+            // rustc can panic before running a test in a non-UTF-8 directory.
+            // Cargo returns 101 for both that failure and a failed assertion.
+            let spec = proof_task_command_spec(task, "base-plus-tests");
+            if spec.argv.first().is_some_and(|program| program == "cargo") {
+                let worktrees = out.join("proof-worktrees");
+                let parent = if worktrees.try_exists()? {
+                    &worktrees
+                } else {
+                    out
+                };
+                parent.canonicalize()?.to_str().context(
+                    "Cargo needs a UTF-8 base checkout. Retry with an absolute --out in a UTF-8 directory.",
+                )?;
+            }
+            prepare_base_plus_tests(root, out, diff)
+        },
         &mut cleanup_base_plus_tests_worktree,
     )
 }
@@ -763,6 +779,69 @@ mod tests {
             assert_eq!(proof.result, expected);
             assert!(proof_receipt_is_test_proof_result(proof));
             assert_eq!(witness_status_for_proof_receipt(proof), "tool-confirmed");
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cargo_cannot_earn_credit_from_a_non_utf8_base_checkout() -> Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+
+        let repo = tempfile::tempdir()?;
+        let diff = same_file_fix_and_test_repo(repo.path())?;
+        // A UTF-8 --out may point to a non-UTF-8 directory directly or
+        // through the dedicated worktree directory.
+        for nested in [false, true] {
+            let packet = tempfile::tempdir()?;
+            let physical = packet
+                .path()
+                .join(std::ffi::OsStr::from_bytes(b"packet-\xff"));
+            fs::create_dir(&physical)?;
+            let out = packet.path().join("out");
+            if nested {
+                fs::create_dir(&out)?;
+                std::os::unix::fs::symlink(&physical, out.join("proof-worktrees"))?;
+            } else {
+                std::os::unix::fs::symlink(&physical, &out)?;
+            }
+            let mut calls = 0;
+            let result = run_focused_red_green_proof_tasks_with_runner(
+                repo.path(),
+                &out,
+                &diff,
+                &Profile::default(),
+                &test_run_args(out.clone()),
+                ProofBudget {
+                    max_focused_test_files: 1,
+                    max_focused_tests: 1,
+                    per_command_timeout_sec: 60,
+                    max_total_seconds: 120,
+                },
+                vec![cargo_test_task()],
+                None,
+                ProofExecutionPhase::ModelRequest,
+                |_, _, _, _, _, _, _| {
+                    calls += 1;
+                    Ok(CommandStatus {
+                        exit_code: Some(if calls == 1 { 0 } else { 101 }),
+                        timed_out: false,
+                        success: calls == 1,
+                        reason: "completed".to_owned(),
+                        duration_ms: 1,
+                    })
+                },
+                prepare_base_plus_tests_worktree,
+            )?;
+
+            let receipt = &result.proof_receipts[0];
+            assert_eq!(receipt.result, "base_patch_failed", "{receipt:?}");
+            assert!(receipt.reason.contains("UTF-8") && receipt.reason.contains("--out"));
+            assert_eq!(calls, 1);
+            assert_eq!(receipt.commands[1].status, "skipped");
+            assert!(!proof_receipt_is_test_proof_result(receipt));
+            assert!(!out.join("proof-worktrees/base-plus-tests").exists());
+            assert!(proof_receipt_is_missing_evidence(receipt));
         }
         Ok(())
     }
