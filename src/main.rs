@@ -1611,12 +1611,10 @@ struct Plan {
     #[serde(default)]
     language_mix: LanguageMix,
     sensors: Vec<SensorPlan>,
+    /// Builtins during construction, then the effective ordered roster in
+    /// every printed or serialized plan.
     lanes: Vec<LanePlan>,
-    /// Repo-declared `[[lanes]]` whose diff_classes matched this run,
-    /// converted at plan time. Kept separate from `lanes` (the builtin
-    /// planning view) so lane-width selection can merge them into the
-    /// EXECUTED set at every width and diff class - the first wiring pass
-    /// only reached the plan artifact, not execution.
+    /// Applicable repository declarations before include/exclude filtering.
     #[serde(default)]
     repo_lanes: Vec<LanePlan>,
     docs_only: bool,
@@ -4489,13 +4487,14 @@ fn cmd_cache_warm(args: CacheWarmArgs) -> Result<()> {
 }
 
 fn cmd_plan(args: PlanArgs) -> Result<()> {
-    let (config, diff, box_state, plan, revision) =
+    let (config, diff, box_state, mut plan, revision) =
         prepare_plan(&args.review, args.allow_heavy, &args.selectors)?;
     let diagnostic =
         preflight_diagnostics::config_diagnostic(&config, args.review.config.as_deref());
     if let Some(diagnostic) = &diagnostic {
         eprintln!("{diagnostic}");
     }
+    plan.lanes = preview_lanes(&plan, &args.selectors)?;
     print_plan(&plan, &box_state);
     if args.write {
         let artifact_config = preflight_diagnostics::diagnostic_artifact_config(&config);
@@ -4509,7 +4508,6 @@ fn cmd_plan(args: PlanArgs) -> Result<()> {
             PlanArtifactSelectors {
                 run_args: None,
                 selectors: &args.selectors,
-                effective_model_lanes: None,
             },
         )?;
     }
@@ -4558,7 +4556,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         args.prior_resolved_candidates.clear();
     }
     let run_pass = resolved_run_pass(args.run_pass);
-    let (mut config, diff, box_state, plan, revision) =
+    let (mut config, diff, box_state, mut plan, revision) =
         prepare_plan(&args.review, args.allow_heavy, &args.selectors)?;
     if trusted_diff.is_some() {
         args.review.base = diff.base.clone();
@@ -4576,7 +4574,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     args.minimax_prompt_cache = resolved_minimax_prompt_cache(&config);
     let profile = config.selected_profile()?;
     apply_runtime_profile_limits(&mut args, profile)?;
-    let selected_model_lanes = selected_review_lanes_for_args(&plan, &args)?;
+    plan.lanes = selected_review_lanes_for_args(&plan, &args)?;
     print_plan(&plan, &box_state);
     write_plan_artifacts(
         &args.review.out,
@@ -4588,7 +4586,6 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         PlanArtifactSelectors {
             run_args: Some(&args),
             selectors: &args.selectors,
-            effective_model_lanes: Some(&selected_model_lanes),
         },
     )?;
 
@@ -4681,7 +4678,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         &args.review.out,
         &diff,
         &plan,
-        &selected_model_lanes,
+        &plan.lanes,
         &pr_thread_context,
         &event_log,
     )?;
@@ -5316,7 +5313,11 @@ fn write_review_artifacts(
     )?;
     let prior_resolved_candidates = load_prior_resolved_candidates(root, out, args)?;
     let line_map = right_side_diff_lines(&diff.patch);
-    let assignments = model_assignments(plan, args)?;
+    let assignments = assignments_for_selected_lanes(
+        &plan.lanes,
+        args,
+        model_api_key_present(ModelProvider::OpenCodeGo),
+    );
     let mut provider_preflights = build_provider_preflight_receipts(&assignments, args);
     if should_run_proof_planner_model_lane(args, diff) {
         ensure_provider_preflight_receipts_for_assignment(
@@ -7733,7 +7734,6 @@ mod tests {
             &plan,
             None,
             &SelectorArgs::default(),
-            None,
         );
         assert_eq!(resolved_plan["gate"], resolved_profile["gate"]);
         Ok(())

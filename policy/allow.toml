@@ -2,6 +2,16 @@ schema_version = "1"
 tool = "cargo-allow"
 
 [[exception]]
+id = "review-plan-cli-controls"
+kind = "process-spawn"
+path = "tests/cli_run/lanes.rs"
+owner = "ub-review/core"
+reason = "Exercise native plan and model-off dry runs on temporary Git fixtures with the existing environment-cleared CLI test adapter. No provider, posting, or external sensor execution."
+created = "2026-12-12"
+review_after = "2027-03-12"
+expires = "2027-06-12"
+
+[[exception]]
 id = "precommit-staged-subject-checks"
 kind = "process-spawn"
 glob = "{xtask/src/main.rs,xtask/tests/precommit_subject_binding.rs}"

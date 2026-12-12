@@ -36334,6 +36334,181 @@ reason = "PR #1587 local RIPR 0.10.0 preview on base bc976f2 and head 72f24b7: p
 
 # PR #1602: twelve exact source-bound dispositions after compiled oracle controls.
 
+# #1449. Source f7645be4a8f27a4d5dc952ac6d7666a89a1288ce over 5ec9beddd.
+# Both root forms identify the same 174 probes. Only the removed optional
+# PlanArtifactSelectors declaration changes classification (two IDs).
+# Local before/after CLI tests and 17 individual compiled controls cover
+# the selection and serialization path. Re-evaluate on analyzer or roster changes.
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_lanes.rs:match_arm:f2c6dd45"
+owner = "ub-review/core"
+scope = "src/lanes.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Width and policy routing. native_preview_uses_the_standard_width_and_run_honors_disabled_defaults checks all ten native IDs in order and catches the old width of six through the real CLI."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_lanes.rs:match_arm:535c1f43"
+owner = "ub-review/core"
+scope = "src/lanes.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Removing the empty-roster guard fails disabled_defaults_keep_only_applicable_repo_roles_at_every_width. The CLI also checks widths 6, 10 and 20 with disabled defaults and an opt-in role."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_main.rs:field_construction:37084907"
+owner = "ub-review/core"
+scope = "src/main.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Deleted static None field. preview_and_run_merge_repo_lanes_then_select_in_roster_order checks printed roles and both saved plans. Omitting preview selection fails on the builtin list."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_main.rs:return_value:8e3f5a7c"
+owner = "ub-review/core"
+scope = "src/main.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). The old None value was removed. Emitting empty effective IDs instead of the selected list fails preview_and_run_merge_repo_lanes_then_select_in_roster_order in resolved-plan.json."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_main.rs:field_construction:b08f6f91"
+owner = "ub-review/core"
+scope = "src/main.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Deleted run-only roster field. Bypassing run selection fails preview_and_run_merge_repo_lanes_then_select_in_roster_order on the run after the matching plan."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_main.rs:return_value:f4b5f5bc"
+owner = "ub-review/core"
+scope = "src/main.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). The removed Some value duplicated the roster. Passing no roles at provider dispatch fails preview_and_run_merge_repo_lanes_then_select_in_roster_order when it compares stored model lanes to the two selected IDs."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:call_deletion:c8a72685"
+owner = "ub-review/core"
+scope = "src/plan_artifacts.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Deleted PlanArtifactSelectors optional field declaration, with no call. An empty replacement list fails the exact effective_model_lanes assertion in preview_and_run_merge_repo_lanes_then_select_in_roster_order."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_artifacts.rs:field_construction:8ea7857f"
+owner = "ub-review/core"
+scope = "src/plan_artifacts.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Deleted optional field type. Reversing the replacement ID list fails preview_and_run_merge_repo_lanes_then_select_in_roster_order while the plan and stdout still preserve order."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_build.rs:field_construction:ed72edc1"
+owner = "ub-review/core"
+scope = "src/plan_build.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). The borrowed slice parameter is a declaration. preview_and_run_merge_repo_lanes_then_select_in_roster_order reads the serialized IDs from resolved-plan.json and rejects swapped order."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_plan_build.rs:call_deletion:b39c336b"
+owner = "ub-review/core"
+scope = "src/plan_build.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Removed fallback on an optional lane list. Empty emitted IDs fail the positive selection in preview_and_run_merge_repo_lanes_then_select_in_roster_order. Excluding the only included ID still produces a valid empty roster."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_providers.rs:field_construction:e083d0b5"
+owner = "ub-review/core"
+scope = "src/providers.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Provider key-state parameter declaration. dispatch_preserves_the_selected_lane_order_and_ownership checks both key states on the opposition lane and rejects forcing the key absent."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_providers.rs:return_value:641dc684"
+owner = "ub-review/core"
+scope = "src/providers.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). The dispatch iterator clones ordered roles for owned assignments. Reversing this iterator fails dispatch_preserves_the_selected_lane_order_and_ownership. Passing an empty slice at the production call fails the CLI model-lane assertions."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:tests_cli_run_lanes.rs:predicate:73c0a5dc"
+owner = "ub-review/core"
+scope = "tests/cli_run/lanes.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "weakly_exposed"
+reason = "#1449, RIPR 0.10.0 attribution (ripr#1453). Test-only plan versus run branch. Reversing the condition fails preview_and_run_merge_repo_lanes_then_select_in_roster_order when it requests run evidence from a static plan. The run branch separately checks model status, IDs, packet names and count."
+
 [[suppressions]]
 kind = "exposure_gap"
 finding_id = "probe:src_github_delivery.rs:match_arm:5e62d35d"

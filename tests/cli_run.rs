@@ -9,6 +9,9 @@ use anyhow::Result;
 mod common;
 use common::*;
 
+#[path = "cli_run/lanes.rs"]
+mod lanes;
+
 #[test]
 fn summary_reports_unavailable_review_receipt() -> Result<()> {
     let _cli_subprocess_guard = cli_subprocess_test_lock()?;
