@@ -1,7 +1,7 @@
 //! ripr gate-receipt detail: the second bounded pass and the pure
 //! projection behind sensors/ripr/exposure-gaps.json (#347).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -9,12 +9,14 @@ use anyhow::{Context, Result, bail};
 
 use crate::*;
 
-/// Path to a run input artifact (`<out>/input/<name>`) derived from a sensor
-/// dir (`<out>/sensors/<id>`), for sensors that consume the run's own inputs.
-/// Gap classes the detail artifact records: the classifications the
-/// `[tools.ripr.gate]` threshold counts as exposure gaps.
-pub(crate) const RIPR_GAP_CLASSIFICATIONS: &[&str] =
-    &["weakly_exposed", "reachable_unrevealed", "no_static_path"];
+mod input;
+
+/// Read the projection inputs without allocating ripr's per-probe assertion
+/// index. Only the original raw files carry the full analyzer report.
+fn read_ripr_exposure_gap_details(path: &Path) -> Result<serde_json::Value> {
+    let report = input::read_report(path)?;
+    ripr_exposure_gap_details_from_value(&report)
+}
 
 /// Project pinned ripr 0.10.0's full `--format json` output into complete raw,
 /// pre-policy gap detail. The badge receipt remains the sole source of the
@@ -22,15 +24,7 @@ pub(crate) const RIPR_GAP_CLASSIFICATIONS: &[&str] =
 pub(crate) fn ripr_exposure_gap_details_from_value(
     value: &serde_json::Value,
 ) -> Result<serde_json::Value> {
-    if value
-        .get("schema_version")
-        .and_then(serde_json::Value::as_str)
-        != Some("0.2")
-        || value.get("tool").and_then(serde_json::Value::as_str) != Some("ripr")
-        || value.get("mode").and_then(serde_json::Value::as_str) != Some("ready")
-    {
-        bail!("ripr detail envelope is incompatible with pinned ripr 0.10.0");
-    }
+    let input::GapSet { raw_count, gaps } = input::validated_gaps(value)?;
     let clip = |text: &str, max: usize| -> String {
         if text.len() <= max {
             text.to_owned()
@@ -42,73 +36,6 @@ pub(crate) fn ripr_exposure_gap_details_from_value(
             format!("{}...", &text[..end])
         }
     };
-    let findings = value
-        .get("findings")
-        .and_then(serde_json::Value::as_array)
-        .context("ripr detail omitted findings array")?;
-    let summary_count = value
-        .get("summary")
-        .and_then(|summary| summary.get("findings"))
-        .and_then(serde_json::Value::as_u64)
-        .context("ripr detail omitted summary.findings")?;
-    if summary_count != findings.len() as u64 {
-        bail!(
-            "ripr detail summary.findings={summary_count} does not match findings length {}",
-            findings.len()
-        );
-    }
-    let mut finding_ids = BTreeSet::new();
-    for (index, finding) in findings.iter().enumerate() {
-        let object = finding
-            .as_object()
-            .with_context(|| format!("ripr finding[{index}] must be an object"))?;
-        let id = object
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .filter(|id| !id.trim().is_empty())
-            .with_context(|| format!("ripr finding[{index}] omitted id"))?;
-        if !finding_ids.insert(id) {
-            bail!("ripr detail contains duplicate finding id `{id}`");
-        }
-        let classification = object
-            .get("classification")
-            .and_then(serde_json::Value::as_str)
-            .with_context(|| format!("ripr finding `{id}` omitted classification"))?;
-        // Validate the pinned vocabulary before filtering: an unfamiliar
-        // class cannot establish a complete zero-gap projection. Known
-        // uncertainty classes remain non-gaps under the existing policy.
-        if !RIPR_GAP_CLASSIFICATIONS.contains(&classification)
-            && !matches!(
-                classification,
-                "exposed" | "infection_unknown" | "propagation_unknown" | "static_unknown"
-            )
-        {
-            bail!("ripr finding `{id}` has unsupported classification {classification:?}");
-        }
-        let probe = object
-            .get("probe")
-            .and_then(serde_json::Value::as_object)
-            .with_context(|| format!("ripr finding `{id}` omitted probe object"))?;
-        probe
-            .get("file")
-            .and_then(serde_json::Value::as_str)
-            .filter(|path| !path.trim().is_empty())
-            .with_context(|| format!("ripr finding `{id}` omitted probe.file"))?;
-        probe
-            .get("line")
-            .and_then(serde_json::Value::as_u64)
-            .filter(|line| *line > 0)
-            .with_context(|| format!("ripr finding `{id}` has invalid probe.line"))?;
-    }
-    let gaps: Vec<&serde_json::Value> = findings
-        .iter()
-        .filter(|finding| {
-            finding
-                .get("classification")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|class| RIPR_GAP_CLASSIFICATIONS.contains(&class))
-        })
-        .collect();
     let total = gaps.len();
     let entries: Vec<serde_json::Value> = gaps
         .iter()
@@ -170,16 +97,16 @@ pub(crate) fn ripr_exposure_gap_details_from_value(
             "schema_version": "0.2",
             "mode": "ready",
         },
-        "total_raw_findings": findings.len(),
+        "total_raw_findings": raw_count,
         "total_raw_gap_findings": total,
         "entries": entries,
     }))
 }
 
 /// Run the second, detail-producing ripr pass and persist
-/// `sensors/ripr/exposure-gaps.json`. Infallible by design: any failure
-/// writes a `detail_unavailable` artifact naming the error, so absence of
-/// detail is itself receipted and the sensor status never changes.
+/// `sensors/ripr/exposure-gaps.json`. A failed tool or invalid report becomes
+/// a `detail_unavailable` receipt. Stale outputs and unconfirmed process
+/// completion must still propagate to the sensor.
 pub(crate) fn write_ripr_exposure_gap_details(
     root: &Path,
     dir: &Path,
@@ -229,12 +156,23 @@ fn write_ripr_exposure_gap_details_with_runner(
     let artifact_path = dir.join("exposure-gaps.json");
     let raw_stdout_path = dir.join("exposure-gaps.ripr.stdout");
     let raw_stderr_path = dir.join("exposure-gaps.ripr.stderr");
-    // Sidecars are part of the v3 contract even when detail fails before
-    // producing output; empty files preserve that absence explicitly.
-    let _ = fs::write(&raw_stdout_path, []);
-    let _ = fs::write(&raw_stderr_path, []);
     let stdout_path = dir.join("exposure-gaps.stdout.tmp");
     let stderr_path = dir.join("exposure-gaps.stderr.tmp");
+    // A retry cannot inherit an earlier successful projection. Unlink known
+    // outputs before creating files so stale hard links cannot be truncated.
+    for path in [
+        &artifact_path,
+        &raw_stdout_path,
+        &raw_stderr_path,
+        &stdout_path,
+        &stderr_path,
+    ] {
+        remove_stale_file(path)?;
+    }
+    // Sidecars are part of the v3 contract even when detail fails before
+    // producing output; empty files preserve that absence explicitly.
+    fs::File::create_new(&raw_stdout_path).context("initialize raw ripr stdout")?;
+    fs::File::create_new(&raw_stderr_path).context("initialize raw ripr stderr")?;
     let argv = vec![
         command.to_owned(),
         "check".to_owned(),
@@ -248,26 +186,33 @@ fn write_ripr_exposure_gap_details_with_runner(
         "json".to_owned(),
     ];
     let mut completion_unconfirmed = false;
-    let detail_result = (|| -> Result<serde_json::Value> {
-        let mut observe_detail_process = |observation| {
+    let result = run_command(
+        root,
+        &argv,
+        &BTreeMap::new(),
+        timeout_sec,
+        &stdout_path,
+        &stderr_path,
+        &mut |observation| {
             if observation == CommandProcessObservation::CompletionUnconfirmed {
                 completion_unconfirmed = true;
             }
             observe_process(observation);
-        };
-        let result = run_command(
-            root,
-            &argv,
-            &BTreeMap::new(),
-            timeout_sec,
-            &stdout_path,
-            &stderr_path,
-            &mut observe_detail_process,
-        )?;
-        let stdout = fs::read(&stdout_path).with_context(|| "read detail stdout")?;
-        fs::write(&raw_stdout_path, &stdout).with_context(|| "write raw detail stdout")?;
-        let stderr = fs::read(&stderr_path).with_context(|| "read detail stderr")?;
-        fs::write(&raw_stderr_path, &stderr).with_context(|| "write raw detail stderr")?;
+        },
+    );
+    // The subprocess could still be writing. Even a successful exit report
+    // cannot authorize promoting these captures after an unconfirmed wait.
+    if completion_unconfirmed {
+        let _ = fs::remove_file(&stdout_path);
+        let _ = fs::remove_file(&stderr_path);
+        result.context("ripr detail subprocess completion remains unconfirmed")?;
+        bail!("ripr detail subprocess completion remains unconfirmed");
+    }
+    let detail_result = result.and_then(|result| {
+        // Promote the finished captures within the same directory, even on
+        // a nonzero exit. The report can be several GiB.
+        fs::rename(&stdout_path, &raw_stdout_path).context("preserve raw ripr stdout")?;
+        fs::rename(&stderr_path, &raw_stderr_path).context("preserve raw ripr stderr")?;
         if result.timed_out || !result.success {
             bail!(
                 "detail pass {}: {}",
@@ -279,18 +224,8 @@ fn write_ripr_exposure_gap_details_with_runner(
                 result.reason
             );
         }
-        let value: serde_json::Value =
-            serde_json::from_slice(&stdout).with_context(|| "parse ripr --format json output")?;
-        ripr_exposure_gap_details_from_value(&value)
-    })();
-    if completion_unconfirmed {
-        let _ = fs::remove_file(&stdout_path);
-        let _ = fs::remove_file(&stderr_path);
-        return Err(detail_result
-            .err()
-            .unwrap_or_else(|| anyhow::anyhow!("ripr detail completion remains unconfirmed")))
-        .context("ripr detail subprocess completion remains unconfirmed");
-    }
+        read_ripr_exposure_gap_details(&raw_stdout_path)
+    });
     let detail = detail_result.unwrap_or_else(|err| {
         serde_json::json!({
             "schema": RIPR_EXPOSURE_GAPS_V3_SCHEMA,
@@ -326,7 +261,71 @@ mod tests {
 
     use anyhow::{Context as _, Result, ensure};
 
+    use super::input::read_projection_fields;
     use crate::{CommandProcessObservation, CommandStatus};
+    use serde_json::json;
+    use std::io::BufReader;
+
+    #[test]
+    fn preserves_projection_fields_and_drops_repeated_metadata_at_any_buffer_boundary() -> Result<()>
+    {
+        let expected = json!({
+            "schema_version": "0.2", "tool": "ripr", "mode": "ready",
+            "summary": {"findings": 2},
+            "findings": [
+                {
+                    "id": "known", "classification": "weakly_exposed",
+                    "probe": {"file": "./src/lib.rs", "line": 34, "family": "match_arm",
+                              "expression": "分岐 => 42"},
+                    "ripr": {"reach": {"summary": "reached"}, "discriminate": {"summary": "weak"}}
+                },
+                {"id": "other", "classification": "exposed", "probe": {"file": "ok.rs", "line": 1}}
+            ]
+        });
+        let mut raw = expected.clone();
+        raw["root"] = json!("./");
+        raw["preview_languages"] = json!([null, false, -1, 5, 1.25, {"x":"🦀"}]);
+        raw["findings"][0]["assertion_texts"] = json!({"1": "a\\b\"c\n".repeat(1024)});
+        raw["findings"][1]["assertion_texts"] = json!({"2": "ignore the nested findings name"});
+        raw["findings"][1]["findings"] = json!(true);
+        let bytes = serde_json::to_vec(&raw)?;
+        for size in [1, 17, 4096] {
+            let fields = read_projection_fields(BufReader::with_capacity(size, bytes.as_slice()))?;
+            assert_eq!(fields, expected);
+            assert_eq!(
+                super::ripr_exposure_gap_details_from_value(&fields)?,
+                super::ripr_exposure_gap_details_from_value(&raw)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn non_projected_fields_cannot_hide_malformed_json() {
+        let deep = format!("{}{}", "[".repeat(150), "]".repeat(150));
+        for invalid in [
+            b"\"\xff\"".as_slice(),
+            br#""\uD800""#,
+            br#""\q""#,
+            br#"{"unterminated": ["#,
+            b"1e9999",
+            deep.as_bytes(),
+        ] {
+            for (before, after) in [
+                (br#"{"other":"#.as_slice(), b"}".as_slice()),
+                (br#"{"findings":[{"assertion_texts":{"1":"#, b"}}]}"),
+            ] {
+                let input = [before, invalid, after].concat();
+                assert!(
+                    read_projection_fields(input.as_slice()).is_err(),
+                    "{input:?}"
+                );
+            }
+        }
+        for invalid in [b"{} trailing".as_slice(), br#"{"findings":[1]}"#, b"[]"] {
+            assert!(read_projection_fields(invalid).is_err(), "{invalid:?}");
+        }
+    }
 
     #[test]
     fn ripr_exposure_gap_detail_pass_failure_writes_detail_unavailable() -> Result<()> {
@@ -366,41 +365,67 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("sensors/ripr");
         std::fs::create_dir_all(&dir)?;
-        let mut observations = Vec::new();
-        let mut run_command = |_root: &Path,
-                               _argv: &[String],
-                               _env: &BTreeMap<String, String>,
-                               _timeout_sec: u64,
-                               _stdout_path: &Path,
-                               _stderr_path: &Path,
-                               observe_process: &mut dyn FnMut(CommandProcessObservation)|
-         -> Result<CommandStatus> {
-            observe_process(CommandProcessObservation::Spawned);
-            observe_process(CommandProcessObservation::CompletionUnconfirmed);
-            Err(anyhow::anyhow!("injected unconfirmed detail completion"))
-        };
+        for reports_success in [false, true] {
+            std::fs::write(dir.join("exposure-gaps.json"), r#"{"status":"ok"}"#)?;
+            let mut observations = Vec::new();
+            let mut run_command = |_root: &Path,
+                                   _argv: &[String],
+                                   _env: &BTreeMap<String, String>,
+                                   _timeout_sec: u64,
+                                   stdout_path: &Path,
+                                   stderr_path: &Path,
+                                   observe_process: &mut dyn FnMut(CommandProcessObservation)|
+             -> Result<CommandStatus> {
+                observe_process(CommandProcessObservation::Spawned);
+                std::fs::write(stdout_path, "possibly incomplete")?;
+                std::fs::write(stderr_path, "partial diagnostic")?;
+                observe_process(CommandProcessObservation::CompletionUnconfirmed);
+                if reports_success {
+                    return Ok(CommandStatus {
+                        exit_code: Some(0),
+                        timed_out: false,
+                        success: true,
+                        reason: "completed".to_owned(),
+                        duration_ms: 1,
+                    });
+                }
+                Err(anyhow::anyhow!("injected unconfirmed detail completion"))
+            };
 
-        let result = super::write_ripr_exposure_gap_details_with_runner(
-            temp.path(),
-            &dir,
-            "ripr",
-            30,
-            &mut |event| observations.push(event),
-            &mut run_command,
-        );
+            let result = super::write_ripr_exposure_gap_details_with_runner(
+                temp.path(),
+                &dir,
+                "ripr",
+                30,
+                &mut |event| observations.push(event),
+                &mut run_command,
+            );
 
-        let error = result
-            .err()
-            .context("unconfirmed detail completion must propagate")?;
-        ensure!(format!("{error:#}").contains("injected unconfirmed detail completion"));
-        ensure!(
-            observations
-                == [
-                    CommandProcessObservation::Spawned,
-                    CommandProcessObservation::CompletionUnconfirmed,
-                ]
-        );
-        ensure!(!dir.join("exposure-gaps.json").exists());
+            let error = result
+                .err()
+                .context("unconfirmed detail completion must propagate")?;
+            assert_eq!(
+                error.to_string(),
+                "ripr detail subprocess completion remains unconfirmed"
+            );
+            if !reports_success {
+                ensure!(format!("{error:#}").contains("injected unconfirmed detail completion"));
+            }
+            ensure!(
+                observations
+                    == [
+                        CommandProcessObservation::Spawned,
+                        CommandProcessObservation::CompletionUnconfirmed,
+                    ]
+            );
+            ensure!(!dir.join("exposure-gaps.json").exists());
+            for stream in ["stdout", "stderr"] {
+                assert!(!dir.join(format!("exposure-gaps.{stream}.tmp")).exists());
+                assert!(
+                    std::fs::read(dir.join(format!("exposure-gaps.ripr.{stream}")))?.is_empty()
+                );
+            }
+        }
         Ok(())
     }
 
@@ -455,7 +480,9 @@ mod tests {
             })
         );
         assert_eq!(detail["source"]["schema_version"], "0.2");
-        // `exposed` is not a gap class and is filtered out.
+        // Count the exposed finding in the raw population even though the
+        // entries below include only the three canonical gaps.
+        assert_eq!(detail["total_raw_findings"], 4);
         assert_eq!(detail["total_raw_gap_findings"], 3);
         let entries = detail["entries"].as_array().context("entries")?;
         assert_eq!(entries.len(), 3);
@@ -610,6 +637,17 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("sensors/ripr");
         std::fs::create_dir_all(&dir)?;
+        let prior = temp.path().join("prior-report");
+        std::fs::write(&prior, "unrelated data")?;
+        for name in [
+            "exposure-gaps.json",
+            "exposure-gaps.ripr.stdout",
+            "exposure-gaps.ripr.stderr",
+            "exposure-gaps.stdout.tmp",
+            "exposure-gaps.stderr.tmp",
+        ] {
+            std::fs::hard_link(&prior, dir.join(name))?;
+        }
         // Reuse one output directory to distinguish unavailable detail from
         // both a valid empty projection and stale results of a prior write.
         for (class, expected_gaps) in [
@@ -658,6 +696,7 @@ mod tests {
                 &mut |_| {},
                 &mut runner,
             )?;
+            assert_eq!(std::fs::read_to_string(&prior)?, "unrelated data");
             let detail: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(dir.join("exposure-gaps.json"))?)?;
             assert_eq!(
@@ -711,6 +750,12 @@ mod tests {
                 "probe": {"file": "src/x.rs", "line": 1},
             }],
         });
+        let mut scalar = valid.clone();
+        scalar["findings"][0] = json!(1);
+        let error = super::ripr_exposure_gap_details_from_value(&scalar)
+            .err()
+            .context("accepted a scalar finding")?;
+        assert_eq!(error.to_string(), "ripr finding[0] must be an object");
         for (name, malformed) in [
             ("version", serde_json::json!({"schema_version": "0.1"})),
             (

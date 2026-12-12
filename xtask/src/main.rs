@@ -13,6 +13,11 @@ use toml::map::Map;
 use xtask::install_proof;
 use xtask::release_publish;
 
+// Keep the local preview and installed sensor on one pinned detail contract.
+// xtask is workspace-only. The installed CLI has no dependency on xtask.
+#[path = "../../src/sensors/ripr/input.rs"]
+mod ripr_input;
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("error: {error:#}");
@@ -430,18 +435,19 @@ impl RiprInvocation {
 }
 
 fn run_local_ripr(root: &Path, options: RiprOptions) -> Result<()> {
-    run_local_ripr_with(root, options, |program, args, cwd| {
-        Command::new(program)
-            .args(args)
-            .current_dir(cwd)
-            .output()
-            .map(RiprInvocation::from_output)
+    run_local_ripr_using(root, options, |program, args, cwd, output| {
+        let mut command = Command::new(program);
+        command.args(args).current_dir(cwd);
+        if let Some(file) = output {
+            command.stdout(file);
+        }
+        command.output().map(RiprInvocation::from_output)
     })
 }
 
-fn run_local_ripr_with<F>(root: &Path, options: RiprOptions, mut invoke: F) -> Result<()>
+fn run_local_ripr_using<F>(root: &Path, options: RiprOptions, mut invoke: F) -> Result<()>
 where
-    F: FnMut(&str, &[String], &Path) -> std::io::Result<RiprInvocation>,
+    F: FnMut(&str, &[String], &Path, Option<fs::File>) -> std::io::Result<RiprInvocation>,
 {
     let out_dir = root.join("target/xtask/ripr");
     fs::create_dir_all(&out_dir)
@@ -530,7 +536,7 @@ where
     )?;
     fs::write(&diff_path, diff).with_context(|| format!("write {}", diff_path.display()))?;
 
-    let version = invoke("ripr", &["--version".to_owned()], root).map_err(|error| {
+    let version = invoke("ripr", &["--version".to_owned()], root, None).map_err(|error| {
         anyhow::anyhow!(
             "could not invoke ripr ({error}); install with `cargo install ripr --locked --version {LOCAL_RIPR_VERSION} --force`"
         )
@@ -563,7 +569,7 @@ where
     ];
     let mut badge_args = common.to_vec();
     badge_args.push("badge-json".to_owned());
-    let badge = invoke("ripr", &badge_args, root)
+    let badge = invoke("ripr", &badge_args, root, None)
         .map_err(|error| anyhow::anyhow!("invoke pinned ripr ready-mode badge pass: {error}"))?;
     fs::write(&badge_path, &badge.stdout)
         .with_context(|| format!("write verbatim {}", badge_path.display()))?;
@@ -575,19 +581,21 @@ where
 
     let mut detail_args = common.to_vec();
     detail_args.push("json".to_owned());
-    let detail = invoke("ripr", &detail_args, root)
+    // The raw detail can be several GiB. Capture it verbatim once, including
+    // failed or malformed runs, without a second copy in Command::output.
+    let output = fs::File::create_new(&detail_path)
+        .with_context(|| format!("create {}", detail_path.display()))?;
+    let detail = invoke("ripr", &detail_args, root, Some(output))
         .map_err(|error| anyhow::anyhow!("invoke pinned ripr ready-mode detail pass: {error}"))?;
-    fs::write(&detail_path, &detail.stdout)
-        .with_context(|| format!("write verbatim {}", detail_path.display()))?;
     if !detail.success {
         bail!("ripr detail pass failed: {}", bounded_text(&detail.stderr));
     }
-    let detail_json: JsonValue = serde_json::from_slice(&detail.stdout)
+    let detail_json = ripr_input::read_report(&detail_path)
         .context("parse ripr JSON detail output; installed tool may be stale or incompatible")?;
     let summary = validate_local_ripr_outputs(&badge_json, &detail_json)?;
     let mut human_args = common.to_vec();
     human_args.push("human".to_owned());
-    let human = invoke("ripr", &human_args, root)
+    let human = invoke("ripr", &human_args, root, None)
         .map_err(|error| anyhow::anyhow!("invoke pinned ripr ready-mode human pass: {error}"))?;
     fs::write(&feedback_path, &human.stdout)
         .with_context(|| format!("write verbatim {}", feedback_path.display()))?;
@@ -650,12 +658,6 @@ fn validate_local_ripr_outputs(badge: &JsonValue, detail: &JsonValue) -> Result<
     {
         bail!("ripr badge-json envelope is incompatible with pinned ripr 0.10.0");
     }
-    if detail.get("schema_version").and_then(JsonValue::as_str) != Some("0.2")
-        || detail.get("tool").and_then(JsonValue::as_str) != Some("ripr")
-        || detail.get("mode").and_then(JsonValue::as_str) != Some("ready")
-    {
-        bail!("ripr detail envelope is incompatible with pinned ripr 0.10.0");
-    }
     let counts = badge
         .get("counts")
         .and_then(JsonValue::as_object)
@@ -669,41 +671,13 @@ fn validate_local_ripr_outputs(badge: &JsonValue, detail: &JsonValue) -> Result<
     let unsuppressed = count("unsuppressed_exposure_gaps")?;
     let suppressed = count("suppressed_exposure_gaps")?;
     let analyzed = count("analyzed_findings")?;
-    let findings = detail
-        .get("findings")
-        .and_then(JsonValue::as_array)
-        .context("ripr JSON omitted findings array")?;
-    if analyzed != findings.len() as u64 {
+    let ripr_input::GapSet { raw_count, gaps } = ripr_input::validated_gaps(detail)?;
+    if analyzed != raw_count as u64 {
         bail!(
-            "ripr badge/detail mismatch: analyzed_findings={analyzed}, detail findings={}",
-            findings.len()
+            "ripr badge/detail mismatch: analyzed_findings={analyzed}, detail findings={raw_count}"
         );
     }
-    let mut canonical_gaps = 0u64;
-    for (index, finding) in findings.iter().enumerate() {
-        let object = finding
-            .as_object()
-            .with_context(|| format!("ripr finding[{index}] must be an object"))?;
-        let id = object
-            .get("id")
-            .and_then(JsonValue::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .with_context(|| format!("ripr finding[{index}] omitted id"))?;
-        let class = object
-            .get("classification")
-            .and_then(JsonValue::as_str)
-            .with_context(|| format!("ripr finding `{id}` omitted classification"))?;
-        object
-            .get("probe")
-            .and_then(JsonValue::as_object)
-            .with_context(|| format!("ripr finding `{id}` omitted probe object"))?;
-        if matches!(
-            class,
-            "weakly_exposed" | "reachable_unrevealed" | "no_static_path"
-        ) {
-            canonical_gaps = canonical_gaps.saturating_add(1);
-        }
-    }
+    let canonical_gaps = gaps.len() as u64;
     if canonical_gaps != unsuppressed.saturating_add(suppressed) {
         bail!(
             "ripr badge/detail mismatch: canonical gaps={canonical_gaps}, unsuppressed+suppressed={}",
@@ -713,7 +687,7 @@ fn validate_local_ripr_outputs(badge: &JsonValue, detail: &JsonValue) -> Result<
     Ok(LocalRiprSummary {
         unsuppressed,
         suppressed,
-        findings: findings.len(),
+        findings: raw_count,
     })
 }
 
@@ -1539,7 +1513,11 @@ fn affected_packages(
     let mut affected = BTreeSet::new();
     for file in changed {
         let normalized = file.path.as_str();
-        if normalized == "Cargo.lock" || normalized == "Cargo.toml" {
+        // The pinned RIPR input reader is compiled by both workspace binaries.
+        if matches!(
+            normalized,
+            "Cargo.lock" | "Cargo.toml" | "src/sensors/ripr/input.rs"
+        ) {
             affected.extend(packages.iter().map(|package| package.name.clone()));
             continue;
         }
@@ -2102,6 +2080,21 @@ mod tests {
     use std::cell::RefCell;
     use std::io;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn run_local_ripr_with<F>(root: &Path, options: RiprOptions, mut fixture: F) -> Result<()>
+    where
+        F: FnMut(&str, &[String], &Path) -> io::Result<RiprInvocation>,
+    {
+        use std::io::Write;
+        run_local_ripr_using(root, options, |program, args, cwd, output| {
+            let mut result = fixture(program, args, cwd)?;
+            if let Some(mut file) = output {
+                file.write_all(&result.stdout)?;
+                result.stdout.clear();
+            }
+            Ok(result)
+        })
+    }
 
     fn git_test(root: &Path, args: &[&str]) -> Result<()> {
         let output = Command::new("git").args(args).current_dir(root).output()?;
@@ -2895,6 +2888,35 @@ mod tests {
     }
 
     #[test]
+    fn local_ripr_rejects_incomplete_or_ambiguous_detail_even_at_zero_gaps() -> Result<()> {
+        let badge = serde_json::from_slice(&fake_badge(0, 0, 2))?;
+        let detail: JsonValue =
+            serde_json::from_slice(&fake_detail(&["exposed", "propagation_unknown"]))?;
+        assert_eq!(validate_local_ripr_outputs(&badge, &detail)?.findings, 2);
+        for (pointer, bad_value, reason) in [
+            (
+                "/findings/1/classification",
+                json!("future"),
+                "unsupported classification",
+            ),
+            ("/findings/1/id", json!("finding-0"), "duplicate finding id"),
+            ("/findings/0/probe/file", json!(" "), "probe.file"),
+            ("/findings/0/probe/line", json!(0), "probe.line"),
+            ("/summary/findings", json!(0), "summary.findings"),
+        ] {
+            let mut invalid = detail.clone();
+            *invalid
+                .pointer_mut(pointer)
+                .context("missing fixture field")? = bad_value;
+            let error = validate_local_ripr_outputs(&badge, &invalid)
+                .err()
+                .with_context(|| format!("accepted malformed detail at {pointer}"))?;
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn local_ripr_schema_reconciles_suppressed_and_exposed_findings() -> Result<()> {
         let badge = serde_json::from_slice(&fake_badge(1, 1, 3))?;
         let detail = serde_json::from_slice(&fake_detail(&[
@@ -2922,6 +2944,7 @@ mod tests {
             "schema_version": "0.2",
             "tool": "ripr",
             "mode": "ready",
+            "summary": {"findings": 1},
             "findings": [{"id": "missing-probe", "classification": "exposed"}],
         });
         let malformed_badge = serde_json::from_slice(&fake_badge(0, 0, 1))?;
@@ -3533,7 +3556,7 @@ reason = "whitespace-only owner violates the suppression-health contract"
     }
 
     #[test]
-    fn affected_packages_include_all_packages_for_root_manifest_and_lockfile() -> Result<()> {
+    fn affected_packages_include_both_consumers_of_workspace_inputs() -> Result<()> {
         let root = temp_repo_root("workspace")?;
         let xtask_dir = root.join("xtask");
         fs::create_dir_all(&xtask_dir)
@@ -3548,6 +3571,12 @@ reason = "whitespace-only owner violates the suppression-health contract"
 
         assert_eq!(changed_names(manifest_affected), vec!["ub-review", "xtask"]);
         assert_eq!(changed_names(lock_affected), vec!["ub-review", "xtask"]);
+        let reader = affected_packages(
+            &root,
+            &packages,
+            &[changed("src/sensors/ripr/input.rs", &[1])],
+        )?;
+        assert_eq!(changed_names(reader), vec!["ub-review", "xtask"]);
         fs::remove_dir_all(&root).with_context(|| format!("remove {}", root.display()))?;
         Ok(())
     }
