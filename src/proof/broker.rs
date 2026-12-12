@@ -425,7 +425,10 @@ pub(crate) fn run_seeded_proof_stream_v0(
         .resource_leases
         .extend(initial_result.resource_leases);
 
-    if has_unreceipted_proof_request_tasks(
+    // Auto mode gives the next round to the combined model and policy
+    // portfolio. Model-off has no later model pass. Settle each configured
+    // round here until no eligible work remains or no command was admitted.
+    while has_unreceipted_proof_request_tasks(
         seeded_proof_requests,
         &proof_result.proof_receipts,
         &diff.head,
@@ -459,12 +462,16 @@ pub(crate) fn run_seeded_proof_stream_v0(
             request_result,
             &mut phases,
         )?;
+        let progress = !request_result.proof_receipts.is_empty();
         proof_result
             .proof_receipts
             .extend(request_result.proof_receipts);
         proof_result
             .resource_leases
             .extend(request_result.resource_leases);
+        if matches!(args.model_mode, ModelMode::Auto) || !progress {
+            break;
+        }
     }
 
     Ok((proof_result, phases))

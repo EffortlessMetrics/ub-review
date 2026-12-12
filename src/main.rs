@@ -5671,11 +5671,13 @@ fn write_review_artifacts(
         proof_requests: &proof_requests,
         additional_intents: &proof_intents,
     })?;
-    if has_unreceipted_proof_request_tasks(
-        &proof_requests,
-        &proof_result.proof_receipts,
-        &diff.head,
-    ) {
+    if matches!(args.model_mode, ModelMode::Auto)
+        && has_unreceipted_proof_request_tasks(
+            &proof_requests,
+            &proof_result.proof_receipts,
+            &diff.head,
+        )
+    {
         let prior_catalog = prior_proof_test_catalog(diff, &proof_requests, impact_plan_ref);
         let request_proof_result =
             run_model_request_proof_phase(event_log, run_started, run_loop_tracker, || {
