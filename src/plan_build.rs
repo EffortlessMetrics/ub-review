@@ -316,7 +316,10 @@ pub(crate) fn git_text(root: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-pub(crate) fn git_text_owned(root: &Path, args: &[String]) -> Result<String> {
+pub(crate) fn git_text_owned(
+    root: &Path,
+    args: &[impl AsRef<std::ffi::OsStr> + std::fmt::Debug],
+) -> Result<String> {
     let output = ProcessCommand::new("git")
         .arg("-C")
         .arg(root)

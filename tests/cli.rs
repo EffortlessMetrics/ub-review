@@ -4093,7 +4093,8 @@ test("no-finalizer toBuffer keeps caller memory alive", () => {
     let fake_bin = temp.path().join("fake-bin");
     write_fake_bun(&fake_bin)?;
     let path = prepend_to_path(&fake_bin)?;
-    let out = temp.path().join("packet");
+    // Resolve the packet from the launch directory, separate from --root.
+    let out = temp.path().join("target/ub-review");
     let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/bun-ub-v0.toml");
     let bin = env!("CARGO_BIN_EXE_ub-review");
     run_with_env(
@@ -4110,7 +4111,7 @@ test("no-finalizer toBuffer keeps caller memory alive", () => {
             "--head",
             "HEAD",
             "--out",
-            path_str(&out)?,
+            "target/ub-review",
             "--model-mode",
             "off",
             "--no-github-summary",
@@ -4490,6 +4491,9 @@ test("no-finalizer toBuffer keeps caller memory alive", () => {
     assert!(head_stdout.contains("fake bun"));
     let base_stderr = fs::read_to_string(out.join(json_str_field(&commands[1], "stderr")?))?;
     assert!(base_stderr.contains("base failure"));
+    let patch = fs::read_to_string(out.join("proof/base-plus-tests.patch"))?;
+    assert!(patch.contains("no-finalizer toBuffer keeps caller memory alive"));
+    assert!(!repo.join("target/ub-review/proof-worktrees").exists());
     assert!(!out.join("proof-worktrees/base-plus-tests").exists());
     let event_kinds = event_kinds(&out.join("events.ndjson"))?;
     assert!(event_kinds.iter().any(|kind| kind == "proof_loop_started"));
