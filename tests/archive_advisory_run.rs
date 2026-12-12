@@ -1502,6 +1502,15 @@ sys.exit(22 if status >= 400 else 0)
     fn candidate_identity_covers_the_last_byte_on_every_invocation() -> Result<()> {
         let root = tempfile::tempdir()?;
         let bin = root.path().join("candidate");
+        let missing = candidate_sha256(&bin)
+            .err()
+            .context("missing file accepted")?;
+        assert_eq!(
+            missing
+                .downcast_ref::<std::io::Error>()
+                .map(std::io::Error::kind),
+            Some(std::io::ErrorKind::NotFound)
+        );
         let mut bytes = vec![0x5a; 256 * 1024 + 1];
         fs::write(&bin, &bytes)?;
         let binary_sha256 = candidate_sha256(&bin)?;
@@ -1525,6 +1534,9 @@ sys.exit(22 if status >= 400 else 0)
 
         let link = root.path().join("candidate-link");
         symlink(&bin, &link)?;
+        // A following metadata check would incorrectly admit this alias.
+        assert!(fs::metadata(&link)?.is_file());
+        assert!(!fs::symlink_metadata(&link)?.is_file());
         assert_eq!(
             candidate_sha256(&link)
                 .err()

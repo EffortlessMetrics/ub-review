@@ -813,15 +813,15 @@ fn audit_command(root: &Path) -> Command {
     command
 }
 
-fn audit_summary(status: Option<i32>, stderr: &str) -> String {
-    if status == Some(0) {
-        return "cargo audit completed. Review any warnings above.".to_owned();
-    }
-    if stderr.contains("no such command: `audit`")
+fn audit_unavailable(stderr: &str) -> bool {
+    stderr.contains("no such command: `audit`")
         || stderr.contains("no such command: `cargo-audit`")
         || stderr.contains("`cargo-audit` is not installed")
-    {
-        return "notice: `cargo audit` is not installed. Run `cargo install cargo-audit` to enable RUSTSEC monitoring".to_owned();
+}
+
+fn audit_summary(status: Option<i32>) -> String {
+    if status == Some(0) {
+        return "cargo audit completed. Review any warnings above.".to_owned();
     }
     // The same exit code can mean a finding, a database failure or a
     // malformed lockfile. Only the tool's report identifies the cause.
@@ -833,7 +833,8 @@ fn audit_summary(status: Option<i32>, stderr: &str) -> String {
 /// Advisory monitoring (#621 / UB-40). Preserve the report and command
 /// diagnostics, including when the optional cargo-audit tool is unavailable.
 fn run_cargo_audit(root: &Path) -> Result<()> {
-    let output = match audit_command(root).output() {
+    let result = audit_command(root).output();
+    let output = match result {
         Ok(output) => output,
         Err(error) => {
             eprintln!("notice: could not invoke `cargo audit` ({error})");
@@ -843,11 +844,17 @@ fn run_cargo_audit(root: &Path) -> Result<()> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     print!("{}", String::from_utf8_lossy(&output.stdout));
     eprint!("{stderr}");
-    let summary = audit_summary(output.status.code(), &stderr);
-    if output.status.success() {
-        println!("{summary}");
+    if !output.status.success() && audit_unavailable(&stderr) {
+        eprintln!(
+            "notice: `cargo audit` is not installed; \
+             run `cargo install cargo-audit` to enable RUSTSEC monitoring"
+        );
+        return Ok(());
+    }
+    if !output.status.success() {
+        eprintln!("{}", audit_summary(output.status.code()));
     } else {
-        eprintln!("{summary}");
+        println!("{}", audit_summary(output.status.code()));
     }
     Ok(())
 }
@@ -2128,6 +2135,17 @@ mod tests {
     }
 
     #[test]
+    fn cargo_audit_spawn_failure_is_advisory() -> Result<()> {
+        let root = temp_repo_root("audit-spawn-failure")?;
+        let missing = root.join("no such workspace");
+        // Trigger a genuine pre-exec failure without consulting a registry.
+        assert!(audit_command(&missing).output().is_err());
+        assert!(run_cargo_audit(&missing).is_ok());
+        fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
     fn cargo_audit_reads_the_lockfile_and_preserves_diagnostic_uncertainty() {
         let root = Path::new("workspace with spaces");
         let command = audit_command(root);
@@ -2136,21 +2154,25 @@ mod tests {
             command.get_args().collect::<Vec<_>>(),
             ["--locked", "audit", "--file", "Cargo.lock"]
         );
-        assert!(
-            audit_summary(Some(101), "error: no such command: `audit`")
-                .contains("install cargo-audit")
-        );
+        for diagnostic in [
+            "error: no such command: `audit`",
+            "error: no such command: `cargo-audit`",
+            "`cargo-audit` is not installed",
+        ] {
+            assert!(audit_unavailable(diagnostic));
+        }
         for (status, diagnostic) in [
             (Some(2), "unexpected argument '--locked'"),
             (Some(1), "could not fetch advisory database"),
             (Some(1), "error: 3 vulnerabilities found!"),
             (None, "interrupted"),
         ] {
-            let message = audit_summary(status, diagnostic);
+            assert!(!audit_unavailable(diagnostic));
+            let message = audit_summary(status);
             assert!(message.starts_with("warning: cargo audit exited"));
             assert!(!message.contains("reported vulnerabilities"));
         }
-        let message = audit_summary(Some(0), "warning: 1 allowed warning found");
+        let message = audit_summary(Some(0));
         assert!(message.contains("completed"));
         assert!(!message.contains("no advisories"));
     }
