@@ -239,8 +239,9 @@ where
         execution_phase,
         runner,
         &mut |root, out, diff| {
-            // rustc can panic before running a test in a non-UTF-8 directory.
-            // Cargo returns 101 for both that failure and a failed assertion.
+            // rustc needs a UTF-8 checkout and Cargo adds its target directory
+            // to the library search path. Either setup error can look like a
+            // failed assertion, so check the physical path before launching.
             let spec = proof_task_command_spec(task, "base-plus-tests");
             if spec.argv.first().is_some_and(|program| program == "cargo") {
                 let worktrees = out.join("proof-worktrees");
@@ -249,8 +250,12 @@ where
                 } else {
                     out
                 };
-                parent.canonicalize()?.to_str().context(
+                let checkout_parent = parent.canonicalize()?;
+                checkout_parent.to_str().context(
                     "Cargo needs a UTF-8 base checkout. Retry with an absolute --out in a UTF-8 directory.",
+                )?;
+                std::env::join_paths([checkout_parent]).context(
+                    "Cargo cannot add this checkout to its library search path. Retry with an absolute --out that contains no path list separator (such as ':' on Unix).",
                 )?;
             }
             prepare_base_plus_tests(root, out, diff)
@@ -785,18 +790,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn cargo_cannot_earn_credit_from_a_non_utf8_base_checkout() -> Result<()> {
+    fn cargo_cannot_earn_credit_from_an_unsupported_base_checkout() -> Result<()> {
         use std::os::unix::ffi::OsStrExt;
 
         let repo = tempfile::tempdir()?;
         let diff = same_file_fix_and_test_repo(repo.path())?;
-        // A UTF-8 --out may point to a non-UTF-8 directory directly or
-        // through the dedicated worktree directory.
-        for nested in [false, true] {
+        // A usable-looking --out can lead to an unsupported checkout via
+        // either the output directory or the worktree directory.
+        for (name, nested, diagnostic) in [
+            (&b"packet-\xff"[..], false, "UTF-8"),
+            (b"packet-\xff", true, "UTF-8"),
+            (b"packet:probe", false, "search path"),
+            (b"packet:probe", true, "search path"),
+        ] {
             let packet = tempfile::tempdir()?;
-            let physical = packet
-                .path()
-                .join(std::ffi::OsStr::from_bytes(b"packet-\xff"));
+            let physical = packet.path().join(std::ffi::OsStr::from_bytes(name));
             fs::create_dir(&physical)?;
             let out = packet.path().join("out");
             if nested {
@@ -836,7 +844,7 @@ mod tests {
 
             let receipt = &result.proof_receipts[0];
             assert_eq!(receipt.result, "base_patch_failed", "{receipt:?}");
-            assert!(receipt.reason.contains("UTF-8") && receipt.reason.contains("--out"));
+            assert!(receipt.reason.contains(diagnostic) && receipt.reason.contains("--out"));
             assert_eq!(calls, 1);
             assert_eq!(receipt.commands[1].status, "skipped");
             assert!(!proof_receipt_is_test_proof_result(receipt));
