@@ -1646,6 +1646,25 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn reserved_test_targets_survive_broker_classification() {
+        for command in [
+            "cargo test --locked --package proof-fixture --test database",
+            "cargo test --locked --test red-green",
+            "bun test test/js/bun/database.test.ts -t red-green",
+        ] {
+            let request = focused_test_request("compare", command, 60);
+            let reserved = focused_test_candidates_from_requests(std::slice::from_ref(&request));
+            let dispatched = focused_test_candidates_from_v2(&[proof_request_to_v2(&request)]);
+            assert_eq!(reserved.len(), 1, "{command}");
+            assert_eq!(dispatched.len(), 1, "{command}");
+            assert_eq!(dispatched[0].id, reserved[0].id);
+            assert_eq!(dispatched[0].mode, FocusedProofMode::RedGreen);
+            assert_eq!(dispatched[0].request_ids, ["compare"]);
+            assert!(dispatched[0].required);
+        }
+    }
+
     /// Native v2 flow (Order 4b): a v2 `FocusedTest` request yields the SAME
     /// focused-test candidate the v1 extractor produces for the equivalent v1
     /// command. This pins the v2→v1 normalization so the security boundary
