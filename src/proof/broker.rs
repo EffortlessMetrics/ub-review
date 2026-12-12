@@ -5156,11 +5156,7 @@ mod tests {
                 assert_eq!(error.to_string(), "broker collision");
             } else if log_fails {
                 let error = result.err().context("expected terminal log error")?;
-                assert!(
-                    error
-                        .downcast_ref::<serde_json::Error>()
-                        .is_some_and(|e| e.is_io())
-                );
+                crate::ndjson::assert_append_error(&error);
             } else {
                 result?;
                 assert_eq!(phases.len(), 1);
@@ -5194,11 +5190,7 @@ mod tests {
         })
         .err()
         .context("missing model phase start error")?;
-        assert!(
-            error
-                .downcast_ref::<serde_json::Error>()
-                .is_some_and(|e| e.is_io())
-        );
+        crate::ndjson::assert_append_error(&error);
         assert!(!called);
         assert!(tracker.phases.is_empty());
 
@@ -5227,11 +5219,7 @@ mod tests {
             )
             .err()
             .context("missing seeded phase start error")?;
-            assert!(
-                error
-                    .downcast_ref::<serde_json::Error>()
-                    .is_some_and(|e| e.is_io())
-            );
+            crate::ndjson::assert_append_error(&error);
             assert!(!out.exists());
         }
         Ok(())
@@ -5298,12 +5286,7 @@ mod tests {
                 );
                 assert_eq!(error.to_string(), "broker fixture");
             } else {
-                assert!(
-                    error
-                        .downcast_ref::<serde_json::Error>()
-                        .is_some_and(|e| e.is_io()),
-                    "{error:#}"
-                );
+                crate::ndjson::assert_append_error(&error);
             }
             assert!(fs::read_to_string(path)?.contains("proof_loop_started"));
         }

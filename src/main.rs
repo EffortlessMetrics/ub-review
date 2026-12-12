@@ -109,6 +109,7 @@ pub(crate) use lane_threads::*;
 mod cross_lane_messages;
 mod utc_timestamp;
 pub(crate) use cross_lane_messages::*;
+mod ndjson;
 mod reporter;
 pub(crate) use reporter::*;
 mod calibration;
@@ -4111,10 +4112,7 @@ impl EventLog {
             .file
             .lock()
             .map_err(|_| anyhow::anyhow!("event log mutex poisoned"))?;
-        serde_json::to_writer(&mut *file, &event)?;
-        use std::io::Write as _;
-        writeln!(&mut *file)?;
-        Ok(())
+        ndjson::append(&mut *file, &event)
     }
 
     fn sync(&self) -> Result<()> {
@@ -16644,11 +16642,7 @@ required_proof_unprooven = true
             let result = super::join_late_sensors_before_proof(Some(phase), &log, &started);
             if fail_write {
                 let error = result.err().context("missing late phase log error")?;
-                assert!(
-                    error
-                        .downcast_ref::<serde_json::Error>()
-                        .is_some_and(|e| e.is_io())
-                );
+                crate::ndjson::assert_append_error(&error);
             } else {
                 let phase = result?.context("missing joined phase")?;
                 assert_eq!(phase.stage, "late-sensors");
