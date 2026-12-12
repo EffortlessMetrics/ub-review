@@ -57,6 +57,9 @@ pub(crate) fn prepare_base_plus_tests_worktree(
     if let Some(refusal) = &selection.refusal {
         bail!("{refusal}");
     }
+    // Git adds the worktree from the repository and applies the patch from
+    // the new checkout. Both paths belong to the caller's output directory.
+    let out = std::path::absolute(out)?;
     let worktrees_dir = out.join("proof-worktrees");
     fs::create_dir_all(&worktrees_dir)
         .with_context(|| format!("create {}", worktrees_dir.display()))?;
