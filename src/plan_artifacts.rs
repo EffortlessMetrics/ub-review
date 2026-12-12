@@ -25,8 +25,9 @@ pub(crate) fn prepare_plan(
     let prepared: Result<_> = (|| {
         let profile = config.selected_profile()?;
         let box_state = BoxState::detect()?;
-        let (diff, revision) = if let Some(admission) = trusted_admission {
-            admission
+        let trusted_verifier = trusted_admission.as_ref().map(|(_, _, presence)| *presence);
+        let (diff, revision) = if let Some((diff, revision, _)) = trusted_admission {
+            (diff, revision)
         } else {
             let diff = DiffContext::from_git(&args.root, &args.base, &args.head)?;
             // A1.2 (#949): admit the exact reviewed revision next to the diff so the
@@ -52,6 +53,14 @@ pub(crate) fn prepare_plan(
         revision.validate()?;
         let mut plan = build_plan(&config, profile, &box_state, &diff, &args.root, allow_heavy);
         apply_plan_selectors(&mut plan, selectors)?;
+        apply_repository_verifier_default(&mut plan, &config, selectors, || {
+            if let Some(presence) = trusted_verifier {
+                return Ok(presence);
+            }
+            reviewed_verifier_presence(&revision.reviewed_commit_oid, |query| {
+                git_text(&args.root, &query)
+            })
+        })?;
         Ok((diff, box_state, plan, revision))
     })();
     let (diff, box_state, plan, revision) = prepared.map_err(|error| {
@@ -64,6 +73,39 @@ pub(crate) fn prepare_plan(
         }
     })?;
     Ok((config, diff, box_state, plan, revision))
+}
+
+pub(crate) const VERIFIER_INDETERMINATE_REASON: &str = "repository verifier availability is indeterminate: the reviewed verifier is not a regular file or its path crosses a tracked link";
+
+/// An explicitly configured or selected verifier owns its normal execution
+/// result, including a missing-script failure. Only infer applicability for
+/// the built-in default in generic gh-runner repositories.
+fn apply_repository_verifier_default(
+    plan: &mut Plan,
+    config: &Config,
+    selectors: &SelectorArgs,
+    lookup: impl FnOnce() -> Result<VerifierPresence>,
+) -> Result<()> {
+    if plan.profile_name != "gh-runner" || !selector_values_or_empty(&selectors.tools).is_empty() {
+        return Ok(());
+    }
+    if let Some(tool) = config.tools.get("artifact-verifier")
+        && !tool.provided.table
+        && let Some(sensor) = plan
+            .sensors
+            .iter_mut()
+            .find(|sensor| sensor.id == "artifact-verifier")
+    {
+        sensor.reason = match lookup()? {
+            VerifierPresence::Present => return Ok(()),
+            VerifierPresence::Absent => format!(
+                "repository verifier {BUN_ARTIFACT_VERIFIER} is absent from the reviewed tree"
+            ),
+            VerifierPresence::Indeterminate => VERIFIER_INDETERMINATE_REASON.to_owned(),
+        };
+        sensor.run = false;
+    }
+    Ok(())
 }
 
 pub(crate) fn trusted_diff_inputs(args: &ReviewArgs) -> Result<Option<TrustedDiffInputs>> {
@@ -283,6 +325,42 @@ pub(crate) struct RepairQueueFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verifier_defaults_distinguish_absence_from_unknown_and_query_errors() -> Result<()> {
+        use crate::tests::{sensor_plan, test_plan};
+        let config = Config::default();
+        let selectors = SelectorArgs::default();
+        let sensor = sensor_plan("artifact-verifier", "python", true);
+        let mut plan = test_plan(vec![sensor.clone()]);
+        for (presence, expected_run, reason) in [
+            (VerifierPresence::Present, true, "test reason"),
+            (
+                VerifierPresence::Absent,
+                false,
+                "repository verifier scripts/verify-bun-review-artifacts.py is absent from the reviewed tree",
+            ),
+            (
+                VerifierPresence::Indeterminate,
+                false,
+                VERIFIER_INDETERMINATE_REASON,
+            ),
+        ] {
+            plan.sensors[0] = sensor.clone();
+            apply_repository_verifier_default(&mut plan, &config, &selectors, || Ok(presence))?;
+            assert_eq!(plan.sensors[0].run, expected_run, "{presence:?}");
+            assert_eq!(plan.sensors[0].reason, reason);
+        }
+        plan.sensors[0] = sensor;
+        let Err(error) = apply_repository_verifier_default(&mut plan, &config, &selectors, || {
+            bail!("ls-tree failed")
+        }) else {
+            bail!("failed git lookup became a verifier decision");
+        };
+        assert_eq!(error.to_string(), "ls-tree failed");
+        assert!(plan.sensors[0].run);
+        Ok(())
+    }
 
     #[test]
     fn trusted_diff_inputs_are_absent_or_complete() -> Result<()> {

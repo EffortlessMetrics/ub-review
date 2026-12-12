@@ -230,10 +230,12 @@ pub(crate) struct ProofRequestV2 {
     pub(crate) head: String,
 }
 
-/// Classify an existing v1 ProofRequest into a ProofKind for the v2 shadow.
-/// This is a best-effort mapping from cost + command pattern to typed intent.
+/// Classify a v1 request for the v2 broker and its shadow artifacts.
 pub(crate) fn classify_proof_kind(cost: &str, command: &str) -> ProofKind {
     match cost {
+        // An admitted target can itself be named "database" or "red-green".
+        // Keep it eligible for the same comparison the broker reserved.
+        "focused-test" if proof_request_allowed_v0(command, cost) => ProofKind::FocusedTest,
         "focused-test" => {
             if command.contains("base") || command.contains("red-green") {
                 ProofKind::BasePlusTests

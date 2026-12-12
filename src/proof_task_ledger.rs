@@ -31,7 +31,9 @@ use crate::{
 /// remaining distinct execution sources.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ProofExecutionPhase {
+    SeededRequired,
     InitialImpact,
+    SeededRequest,
     ModelRequest,
     FollowUp,
     Worker,
@@ -40,7 +42,9 @@ pub(crate) enum ProofExecutionPhase {
 impl ProofExecutionPhase {
     fn consumer_id(self) -> &'static str {
         match self {
+            Self::SeededRequired => "proof-phase:seeded-required",
             Self::InitialImpact => "proof-phase:initial-impact",
+            Self::SeededRequest => "proof-phase:seeded-request",
             Self::ModelRequest => "proof-phase:model-request",
             Self::FollowUp => "proof-phase:follow-up",
             Self::Worker => "proof-phase:worker",
@@ -99,7 +103,7 @@ impl ProofCommandTask {
         timeout_sec: u64,
         execution_phase: ProofExecutionPhase,
     ) -> Self {
-        let required = task.required || is_configured_proof(&task.requested_by);
+        let required = task.required;
         Self {
             receipt_id: task.id.clone(),
             side: side.to_owned(),
@@ -107,7 +111,7 @@ impl ProofCommandTask {
             requested_by: task.requested_by.clone(),
             request_ids: task.request_ids.clone(),
             timeout_sec,
-            source: proof_command_source(required, execution_phase),
+            source: proof_command_source(required, execution_phase, &task.requested_by),
             required,
             execution_phase,
         }
@@ -119,7 +123,7 @@ impl ProofCommandTask {
         timeout_sec: u64,
         execution_phase: ProofExecutionPhase,
     ) -> Self {
-        let required = task.required || is_configured_proof(&task.requested_by);
+        let required = task.required;
         Self {
             receipt_id: task.id.clone(),
             side: "head".to_owned(),
@@ -127,7 +131,7 @@ impl ProofCommandTask {
             requested_by: task.requested_by.clone(),
             request_ids: task.request_ids.clone(),
             timeout_sec,
-            source: proof_command_source(required, execution_phase),
+            source: proof_command_source(required, execution_phase, &task.requested_by),
             required,
             execution_phase,
         }
@@ -649,17 +653,28 @@ fn proof_request_task_id(request_id: &str) -> Result<TaskId> {
     ))
 }
 
-fn proof_command_source(required: bool, phase: ProofExecutionPhase) -> TaskSource {
+fn proof_command_source(
+    required: bool,
+    phase: ProofExecutionPhase,
+    requested_by: &[String],
+) -> TaskSource {
     if required {
         return TaskSource::Required;
     }
-    match phase {
-        ProofExecutionPhase::InitialImpact => TaskSource::Impact,
-        ProofExecutionPhase::ModelRequest | ProofExecutionPhase::FollowUp => {
-            TaskSource::ReviewerTurn { model_on: true }
-        }
-        ProofExecutionPhase::Worker => TaskSource::Worker,
+    if phase == ProofExecutionPhase::Worker {
+        return TaskSource::Worker;
     }
+    // Budget settlement can move configured work into a later request pass,
+    // even with model mode off. A merged reviewer request still owns a turn.
+    let mut source = TaskSource::Impact;
+    for requester in requested_by {
+        if is_policy_requester(requester) {
+            source = TaskSource::Configured;
+        } else if !matches!(requester.as_str(), "proof-broker" | "impact-planner") {
+            return TaskSource::ReviewerTurn { model_on: true };
+        }
+    }
+    source
 }
 
 /// Recompute the ordinary immutable revision admission from exact worker git
@@ -768,7 +783,10 @@ fn proof_reservations(
 fn proof_request_source(request: &ProofRequest) -> TaskSource {
     if request.required {
         TaskSource::Required
-    } else if is_configured_proof(&request.requested_by)
+    } else if request
+        .requested_by
+        .iter()
+        .any(|id| is_policy_requester(id))
         || request.lane == crate::REQUIRED_PROOF_POLICY_LANE
     {
         TaskSource::Configured
@@ -832,10 +850,8 @@ fn source_request_disposition(
     )
 }
 
-fn is_configured_proof(requested_by: &[String]) -> bool {
-    requested_by
-        .iter()
-        .any(|id| id == crate::REQUIRED_PROOF_POLICY_LANE || id.starts_with("proof-policy:"))
+fn is_policy_requester(id: &str) -> bool {
+    id == crate::REQUIRED_PROOF_POLICY_LANE || id.starts_with("proof-policy:")
 }
 
 fn canonical_reason(value: &str) -> String {
@@ -897,23 +913,22 @@ mod tests {
         request_ids: &[&str],
         execution_phase: ProofExecutionPhase,
     ) -> ProofCommandTask {
-        let required = requested_by
+        let required = requested_by.iter().any(|id| is_policy_requester(id));
+        let requested_by = requested_by
             .iter()
-            .any(|id| *id == crate::REQUIRED_PROOF_POLICY_LANE || id.starts_with("proof-policy:"));
+            .map(|id| (*id).to_owned())
+            .collect::<Vec<_>>();
         ProofCommandTask {
             receipt_id: receipt_id.to_owned(),
             side: side.to_owned(),
             kind: "focused-test".to_owned(),
-            requested_by: requested_by
-                .iter()
-                .map(|value| (*value).to_owned())
-                .collect(),
+            source: proof_command_source(required, execution_phase, &requested_by),
+            requested_by,
             request_ids: request_ids
                 .iter()
                 .map(|value| (*value).to_owned())
                 .collect(),
             timeout_sec: 7,
-            source: proof_command_source(required, execution_phase),
             required,
             execution_phase,
         }
@@ -1000,6 +1015,65 @@ mod tests {
             .snapshot()
             .cloned()
             .with_context(|| format!("snapshot omitted {}", task_id.as_str()))
+    }
+
+    #[test]
+    fn seeded_command_source_and_phase_are_independent_of_model_work() {
+        assert_eq!(
+            ProofExecutionPhase::SeededRequired.consumer_id(),
+            "proof-phase:seeded-required"
+        );
+        assert_eq!(
+            ProofExecutionPhase::SeededRequest.consumer_id(),
+            "proof-phase:seeded-request"
+        );
+        let policy = [
+            crate::REQUIRED_PROOF_POLICY_LANE.to_owned(),
+            "proof-policy:smoke".to_owned(),
+        ];
+        for phase in [
+            ProofExecutionPhase::SeededRequired,
+            ProofExecutionPhase::SeededRequest,
+            ProofExecutionPhase::ModelRequest,
+            ProofExecutionPhase::FollowUp,
+        ] {
+            assert_eq!(
+                proof_command_source(true, phase, &policy),
+                TaskSource::Required
+            );
+            assert_eq!(
+                proof_command_source(false, phase, &policy),
+                TaskSource::Configured
+            );
+        }
+        assert_eq!(
+            proof_command_source(false, ProofExecutionPhase::Worker, &policy),
+            TaskSource::Worker
+        );
+        let impact = ["impact-planner".to_owned(), "proof-broker".to_owned()];
+        assert_eq!(
+            proof_command_source(false, ProofExecutionPhase::InitialImpact, &impact),
+            TaskSource::Impact
+        );
+        let mut merged = policy.to_vec();
+        merged.extend(impact);
+        let phase = ProofExecutionPhase::ModelRequest;
+        assert_eq!(
+            proof_command_source(false, phase, &merged),
+            TaskSource::Configured
+        );
+        merged.push("opposition".to_owned());
+        for _ in 0..2 {
+            assert_eq!(
+                proof_command_source(false, phase, &merged),
+                TaskSource::ReviewerTurn { model_on: true }
+            );
+            assert_eq!(
+                proof_command_source(true, phase, &merged),
+                TaskSource::Required
+            );
+            merged.reverse();
+        }
     }
 
     #[test]

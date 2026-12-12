@@ -361,7 +361,7 @@ pub(crate) fn focused_test_candidates_from_diff(
             merge_focused_test_task(&mut tasks, task);
         }
     }
-    merge_focused_test_request_group_tasks(&mut tasks, &request_groups);
+    merge_focused_test_request_group_tasks(&mut tasks, &request_groups, proof_requests);
     tasks
 }
 
@@ -370,7 +370,7 @@ pub(crate) fn focused_test_candidates_from_requests(
 ) -> Vec<FocusedTestTask> {
     let request_groups = proof_request_groups(proof_requests);
     let mut tasks = Vec::new();
-    merge_focused_test_request_group_tasks(&mut tasks, &request_groups);
+    merge_focused_test_request_group_tasks(&mut tasks, &request_groups, proof_requests);
     tasks
 }
 
@@ -515,12 +515,34 @@ pub(crate) fn focused_build_candidates_from_requests(
         };
         merge_focused_build_task(&mut tasks, task);
     }
+    let required_timeout = required_timeout_lookup(proof_requests);
+    for task in &mut tasks {
+        if let Some(timeout) = required_timeout(&task.request_ids) {
+            task.timeout_sec = timeout;
+        }
+    }
     tasks
+}
+
+// Price the final merged command, after equivalent targets and all consumers
+// have been collected. Optional timeouts only compete on optional-only tasks.
+fn required_timeout_lookup(proof_requests: &[ProofRequest]) -> impl Fn(&[String]) -> Option<u64> {
+    let policy_timeouts: BTreeMap<_, _> = proof_requests
+        .iter()
+        .filter(|request| request.status == "requested" && proof_request_is_gate_required(request))
+        .map(|request| (request.id.as_str(), request.timeout_sec))
+        .collect();
+    move |ids| {
+        ids.iter()
+            .filter_map(|id| policy_timeouts.get(id.as_str()).copied())
+            .max()
+    }
 }
 
 fn merge_focused_test_request_group_tasks(
     tasks: &mut Vec<FocusedTestTask>,
     request_groups: &[ProofRequestGroup],
+    proof_requests: &[ProofRequest],
 ) {
     for group in request_groups {
         let Some(target) = focused_test_request_target(group) else {
@@ -545,6 +567,12 @@ fn merge_focused_test_request_group_tasks(
                 request_ids: group.request_ids.clone(),
             },
         );
+    }
+    let required_timeout = required_timeout_lookup(proof_requests);
+    for task in tasks {
+        if let Some(timeout) = required_timeout(&task.request_ids) {
+            task.timeout_sec = Some(timeout);
+        }
     }
 }
 
@@ -829,6 +857,48 @@ fn strip_matching_quotes(value: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_build_reserves_the_longest_repository_required_timeout() {
+        let command = "cargo check --workspace --all-targets --locked";
+        let request = |lane: &str, required, timeout, index| {
+            build_proof_request(
+                lane,
+                vec![lane.to_owned()],
+                command,
+                "shared build",
+                "",
+                Some("focused-build"),
+                Some(timeout),
+                required,
+                index,
+            )
+        };
+        let mut requests = vec![
+            request(REQUIRED_PROOF_POLICY_LANE, false, 3, 0),
+            request(REQUIRED_PROOF_POLICY_LANE, false, 11, 1),
+            request("model-lane", true, 12, 2),
+        ];
+        for (expected, extra) in [(12, None), (8, Some(8)), (10, Some(10))] {
+            if let Some(timeout) = extra {
+                requests.push(request(
+                    REQUIRED_PROOF_POLICY_LANE,
+                    true,
+                    timeout,
+                    requests.len(),
+                ));
+            }
+            let v2 = requests.iter().map(proof_request_to_v2).collect::<Vec<_>>();
+            for tasks in [
+                focused_build_candidates_from_requests(&requests),
+                focused_build_candidates_from_v2(&v2),
+            ] {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].timeout_sec, expected);
+                assert_eq!(tasks[0].request_ids.len(), requests.len());
+            }
+        }
+    }
 
     #[test]
     fn mixed_unselectable_tests_require_a_whole_file_candidate() {
@@ -1351,6 +1421,37 @@ mod tests {
     }
 
     #[test]
+    fn shared_test_pricing_respects_policy_owners_after_bun_alias_merging() {
+        let path = "test/example.test.ts";
+        let diff = focused_test_diff(&[path]);
+        let policy = |id: &str, timeout, required| ProofRequest {
+            lane: REQUIRED_PROOF_POLICY_LANE.to_owned(),
+            requested_by: vec![REQUIRED_PROOF_POLICY_LANE.to_owned()],
+            required,
+            ..focused_test_request(id, "bun test test/example.test.ts", timeout)
+        };
+        let mut requests = vec![
+            policy("optional", 11, false),
+            focused_test_request("model", "bun bd test test/example.test.ts", 12),
+        ];
+        for (expected, extra) in [(12, None), (8, Some(8)), (10, Some(10))] {
+            if let Some(timeout) = extra {
+                requests.push(policy(&format!("required-{timeout}"), timeout, true));
+            }
+            let v2 = requests.iter().map(proof_request_to_v2).collect::<Vec<_>>();
+            for tasks in [
+                focused_test_candidates_from_requests(&requests),
+                focused_test_candidates_from_v2(&v2),
+                focused_test_candidates_from_diff(&diff, &requests, None),
+            ] {
+                assert_eq!(tasks.len(), 1);
+                assert_eq!(tasks[0].timeout_sec, Some(expected));
+                assert_eq!(tasks[0].request_ids.len(), requests.len());
+            }
+        }
+    }
+
+    #[test]
     fn focused_test_tasks_from_diff_continues_after_time_rejection() -> Result<()> {
         let diff = focused_test_diff(&[]);
         let requests = [
@@ -1543,6 +1644,25 @@ mod tests {
             "one required source request must make the merged build candidate required"
         );
         Ok(())
+    }
+
+    #[test]
+    fn reserved_test_targets_survive_broker_classification() {
+        for command in [
+            "cargo test --locked --package proof-fixture --test database",
+            "cargo test --locked --test red-green",
+            "bun test test/js/bun/database.test.ts -t red-green",
+        ] {
+            let request = focused_test_request("compare", command, 60);
+            let reserved = focused_test_candidates_from_requests(std::slice::from_ref(&request));
+            let dispatched = focused_test_candidates_from_v2(&[proof_request_to_v2(&request)]);
+            assert_eq!(reserved.len(), 1, "{command}");
+            assert_eq!(dispatched.len(), 1, "{command}");
+            assert_eq!(dispatched[0].id, reserved[0].id);
+            assert_eq!(dispatched[0].mode, FocusedProofMode::RedGreen);
+            assert_eq!(dispatched[0].request_ids, ["compare"]);
+            assert!(dispatched[0].required);
+        }
     }
 
     /// Native v2 flow (Order 4b): a v2 `FocusedTest` request yields the SAME
