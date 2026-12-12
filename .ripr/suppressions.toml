@@ -37295,6 +37295,37 @@ kind = "exposure_gap"
 finding_id = "probe:src_proof_patch_split.rs:error_path:ef22daae"
 owner = "ub-review/core"
 reason = "weakly_exposed static-path gap on PR #1596; probe )?: Discriminator unconfirmed: no assertion text references this probe's changed expression (observation_unverified). Reached by change_slices_carry_surrounding_context, change_slices_split_at_context_between_runs, hunk_line_numbers_handle_boundaries. Re-verify after any edit to src/proof/patch_split.rs."
+# PatchHunk body counters, tree a20d5685250afc4cfaa9fbb5c489e3c5a2da8d82 over 1be90c27d.
+# Both roots identify the same 115 probes in RIPR 0.10.0. Only these two
+# field declarations change from exposed with --root . to no_static_path
+# with an absolute root. Re-evaluate with any coordinate or analyzer change.
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_proof_patch_split.rs:field_construction:2d337609"
+owner = "ub-review/core"
+scope = "src/proof/patch_split.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "ripr#1453, absolute-root attribution. This old_count type declaration has no construction. Initializing it to one fails parsed_offsets_start_empty_and_count_only_their_side. Deletion advances only the old offset. Skipping old lines in a withheld gap fails alternating_slices_round_trip_with_exact_coordinates_and_crlf_content."
+
+[[suppressions]]
+kind = "exposure_gap"
+finding_id = "probe:src_proof_patch_split.rs:field_construction:019074bc"
+owner = "ub-review/core"
+scope = "src/proof/patch_split.rs"
+created_at = "2026-12-12"
+last_seen = "2026-12-12"
+review_by = "2026-12-19"
+expires = "2026-12-22"
+expected_visibility = "suppressed_visible"
+static_class = "no_static_path"
+reason = "ripr#1453, absolute-root attribution. This new_count type declaration has no construction. Initializing it to one fails parsed_offsets_start_empty_and_count_only_their_side. An extra addition advances only the new offset. A wrapped coordinate exceeds the supported range in hunk_line_numbers_handle_boundaries."
+
 [[suppressions]]
 kind = "exposure_gap"
 finding_id = "probe:src_gate_watchdog.rs:return_value:bd3eb949.2"

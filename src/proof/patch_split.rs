@@ -41,6 +41,10 @@ pub(crate) struct PatchHunk {
     /// Line counts the hunk header declared, checked against the body.
     declared_old_count: usize,
     declared_new_count: usize,
+    /// Body counters are also zero-based offsets of the next line on
+    /// each side. Never rescan the growing hunk to assign coordinates.
+    old_count: usize,
+    new_count: usize,
     /// Text following the closing `@@`, kept verbatim.
     pub(crate) section: String,
     pub(crate) lines: Vec<PatchLine>,
@@ -80,7 +84,8 @@ impl PatchFile {
 pub(crate) fn parse_unified_diff(patch: &str) -> Result<Vec<PatchFile>> {
     let mut files: Vec<PatchFile> = Vec::new();
     let mut current: Option<PatchFile> = None;
-    for line in patch_lines(patch) {
+    // Preserve CR bytes that belong to the file, dropping only LF framing.
+    for line in patch.split_terminator('\n') {
         if line.starts_with("diff --git ") {
             if let Some(file) = current.take() {
                 files.push(finish_file(file)?);
@@ -114,14 +119,6 @@ pub(crate) fn parse_unified_diff(patch: &str) -> Result<Vec<PatchFile>> {
         files.push(finish_file(file)?);
     }
     Ok(files)
-}
-
-fn patch_lines(patch: &str) -> impl Iterator<Item = &str> {
-    let mut pieces: Vec<&str> = patch.split('\n').collect();
-    if pieces.last() == Some(&"") {
-        pieces.pop();
-    }
-    pieces.into_iter()
 }
 
 fn parse_diff_git_paths(line: &str) -> Result<(String, String)> {
@@ -175,6 +172,8 @@ fn parse_hunk_header(rest: &str) -> Result<PatchHunk> {
         new_start,
         declared_old_count,
         declared_new_count,
+        old_count: 0,
+        new_count: 0,
         section: section.to_owned(),
         lines: Vec::new(),
     })
@@ -208,23 +207,25 @@ fn push_hunk_body_line(hunk: &mut PatchHunk, line: &str) -> Result<()> {
         Some('+') => PatchLineKind::Addition,
         Some(_) => bail!("unexpected hunk body line `{line}`"),
     };
-    let line_number = |start: usize, side: PatchLineKind| {
-        start
-            .checked_add(count_side_lines(&hunk.lines, side))
-            .ok_or_else(|| anyhow::anyhow!("hunk line number exceeds supported range"))
+    let line_number = |start: usize, count: &mut usize| -> Result<usize> {
+        let number = start
+            .checked_add(*count)
+            .ok_or_else(|| anyhow::anyhow!("hunk line number exceeds supported range"))?;
+        *count += 1;
+        Ok(number)
     };
     let (old_line, new_line) = match kind {
         PatchLineKind::Context => (
-            Some(line_number(hunk.old_start, PatchLineKind::Deletion)?),
-            Some(line_number(hunk.new_start, PatchLineKind::Addition)?),
+            Some(line_number(hunk.old_start, &mut hunk.old_count)?),
+            Some(line_number(hunk.new_start, &mut hunk.new_count)?),
         ),
         PatchLineKind::Deletion => (
-            Some(line_number(hunk.old_start, PatchLineKind::Deletion)?),
+            Some(line_number(hunk.old_start, &mut hunk.old_count)?),
             None,
         ),
         PatchLineKind::Addition => (
             None,
-            Some(line_number(hunk.new_start, PatchLineKind::Addition)?),
+            Some(line_number(hunk.new_start, &mut hunk.new_count)?),
         ),
     };
     hunk.lines.push(PatchLine {
@@ -235,15 +236,6 @@ fn push_hunk_body_line(hunk: &mut PatchHunk, line: &str) -> Result<()> {
         new_line,
     });
     Ok(())
-}
-
-/// Number of lines already present on the side that `changed` does not belong
-/// to, i.e. context lines plus lines of that side's own kind.
-fn count_side_lines(lines: &[PatchLine], changed: PatchLineKind) -> usize {
-    lines
-        .iter()
-        .filter(|line| line.kind == PatchLineKind::Context || line.kind == changed)
-        .count()
 }
 
 fn finish_file(mut file: PatchFile) -> Result<PatchFile> {
@@ -265,16 +257,7 @@ fn finish_file(mut file: PatchFile) -> Result<PatchFile> {
             hunk.old_start,
             file.new_path
         );
-        let old_count = hunk
-            .lines
-            .iter()
-            .filter(|line| line.kind != PatchLineKind::Addition)
-            .count();
-        let new_count = hunk
-            .lines
-            .iter()
-            .filter(|line| line.kind != PatchLineKind::Deletion)
-            .count();
+        let (old_count, new_count) = (hunk.old_count, hunk.new_count);
         ensure!(
             old_count == hunk.declared_old_count && new_count == hunk.declared_new_count,
             "hunk at old line {} of {} declared -{},{} +{},{} but its body holds -{old_count} +{new_count} lines",
@@ -360,6 +343,11 @@ pub(crate) fn render_selected_slices(
         out.push('\n');
     }
     let mut delta = 0_isize;
+    // Advance only over the gap since the previous slice. Inserted lines
+    // in a withheld gap do not advance the old side.
+    let mut current_hunk = 0;
+    let mut next_line = 0;
+    let mut old_before = 0;
     for slice in selected {
         let Some(hunk) = file.hunks.get(slice.hunk) else {
             bail!("selected hunk {} is out of range", slice.hunk);
@@ -371,13 +359,20 @@ pub(crate) fn render_selected_slices(
                 slice.hunk
             );
         };
-        let old_before = hunk
-            .lines
-            .get(..slice.lines.start)
-            .unwrap_or_default()
-            .iter()
-            .filter(|line| line.kind != PatchLineKind::Addition)
-            .count();
+        ensure!(!lines.is_empty(), "selected slice is empty");
+        ensure!(
+            slice.hunk >= current_hunk,
+            "selected hunks are out of order"
+        );
+        if slice.hunk != current_hunk {
+            current_hunk = slice.hunk;
+            next_line = 0;
+            old_before = 0;
+        }
+        let Some(gap) = hunk.lines.get(next_line..slice.lines.start) else {
+            bail!("selected slices overlap or are out of order");
+        };
+        old_before += gap.iter().filter(|line| line.old_line.is_some()).count();
         let old_count = lines
             .iter()
             .filter(|line| line.kind != PatchLineKind::Addition)
@@ -386,22 +381,22 @@ pub(crate) fn render_selected_slices(
             .iter()
             .filter(|line| line.kind != PatchLineKind::Deletion)
             .count();
-        let old_start = hunk
+        // Git numbers a zero-length range by the preceding line. Use
+        // that boundary for both sides, then advance on nonempty sides.
+        let boundary = hunk
             .old_start
-            .checked_add(old_before)
-            .ok_or_else(|| anyhow::anyhow!("hunk old line exceeds supported range"))?;
-        let new_start = if new_count == 0 {
-            offset_line(old_start.saturating_sub(1), delta)?
-        } else if old_count == 0 {
-            offset_line(
-                old_start
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("hunk new line exceeds supported range"))?,
-                delta,
-            )?
-        } else {
-            offset_line(old_start, delta)?
+            .checked_sub(usize::from(hunk.declared_old_count != 0))
+            .and_then(|n| n.checked_add(old_before))
+            .ok_or_else(|| anyhow::anyhow!("hunk boundary exceeds supported range"))?;
+        let start = |count: usize| {
+            boundary
+                .checked_add(usize::from(count != 0))
+                .ok_or_else(|| anyhow::anyhow!("hunk line exceeds supported range"))
         };
+        let old_start = start(old_count)?;
+        let new_start = offset_line(start(new_count)?, delta)?;
+        next_line = slice.lines.end;
+        old_before += old_count;
         out.push_str(&format!(
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@{}\n",
             hunk.section
@@ -473,6 +468,25 @@ mod tests {
     }
 
     #[test]
+    fn parsed_offsets_start_empty_and_count_only_their_side() -> Result<()> {
+        let mut hunk = parse_hunk_header(" -12,2 +50,3 @@ heading")?;
+        assert_eq!(hunk.old_count, 0);
+        assert_eq!(hunk.new_count, 0);
+        push_hunk_body_line(&mut hunk, "-before")?;
+        assert_eq!((hunk.old_count, hunk.new_count), (1, 0));
+        push_hunk_body_line(&mut hunk, "+after")?;
+        push_hunk_body_line(&mut hunk, "+extra")?;
+        assert_eq!((hunk.old_count, hunk.new_count), (1, 2));
+        push_hunk_body_line(&mut hunk, " context")?;
+        push_hunk_body_line(&mut hunk, "\\ No newline at end of file")?;
+        assert_eq!((hunk.old_count, hunk.new_count), (2, 3));
+        let last = &hunk.lines[3];
+        assert_eq!((last.old_line, last.new_line), (Some(13), Some(52)));
+        assert!(last.no_newline);
+        Ok(())
+    }
+
+    #[test]
     fn change_slices_carry_surrounding_context() -> Result<()> {
         let file = only_file(TWO_HUNK_PATCH)?;
         let first = file
@@ -537,6 +551,127 @@ mod tests {
         )?;
         assert!(rendered.contains("@@ -1,3 +1,4 @@\n"), "{rendered}");
         assert!(rendered.contains("@@ -10,2 +11,3 @@\n"), "{rendered}");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_length_ranges_use_the_preceding_line() -> Result<()> {
+        let header = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n";
+        let file = only_file(&format!(
+            "{header}@@ -1,2 +1,4 @@\n+start\n base\n+middle\n end\n"
+        ))?;
+        let first = SelectedSlice {
+            hunk: 0,
+            lines: 0..1,
+        };
+        let second = SelectedSlice {
+            hunk: 0,
+            lines: 2..3,
+        };
+        assert_eq!(
+            render_selected_slices(&file, std::slice::from_ref(&second))?,
+            format!("{header}@@ -1,0 +2,1 @@\n+middle\n")
+        );
+        assert_eq!(
+            render_selected_slices(&file, &[first, second])?,
+            format!("{header}@@ -0,0 +1,1 @@\n+start\n@@ -1,0 +3,1 @@\n+middle\n")
+        );
+        let removed = only_file(&format!(
+            "{header}@@ -1,4 +1,2 @@\n-start\n base\n-middle\n end\n"
+        ))?;
+        assert_eq!(
+            render_selected_slices(
+                &removed,
+                &[
+                    SelectedSlice {
+                        hunk: 0,
+                        lines: 0..1
+                    },
+                    SelectedSlice {
+                        hunk: 0,
+                        lines: 2..3
+                    },
+                ]
+            )?,
+            format!("{header}@@ -1,1 +0,0 @@\n-start\n@@ -3,1 +1,0 @@\n-middle\n")
+        );
+        for range in ["-0,0 +1,1", "-4,0 +5,1"] {
+            let patch = format!("{header}@@ {range} @@\n+only\n");
+            let inserted = only_file(&patch)?;
+            assert_eq!(
+                render_selected_slices(
+                    &inserted,
+                    &[SelectedSlice {
+                        hunk: 0,
+                        lines: 0..1
+                    }]
+                )?,
+                patch
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rendering_rejects_reused_reversed_or_empty_slices() -> Result<()> {
+        let file = only_file(TWO_HUNK_PATCH)?;
+        let first = SelectedSlice {
+            hunk: 0,
+            lines: 0..5,
+        };
+        let second = SelectedSlice {
+            hunk: 1,
+            lines: 0..5,
+        };
+        assert!(render_selected_slices(&file, &[first.clone(), second.clone()]).is_ok());
+        for invalid in [
+            vec![first.clone(), first.clone()],
+            vec![second, first],
+            vec![SelectedSlice {
+                hunk: 0,
+                lines: 1..1,
+            }],
+        ] {
+            assert!(
+                render_selected_slices(&file, &invalid).is_err(),
+                "{invalid:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn alternating_slices_round_trip_with_exact_coordinates_and_crlf_content() -> Result<()> {
+        let changes = 1024;
+        let count = changes * 2;
+        let patch = format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -2,{count} +2,{count} @@ demo\n{}",
+            "--- old\r\n+++ new\r\n context\r\n".repeat(changes)
+        );
+        let file = only_file(&patch)?;
+        let hunk = &file.hunks[0];
+        for (i, chunk) in hunk.lines.chunks_exact(3).enumerate() {
+            let n = 2 + 2 * i;
+            assert_eq!((chunk[0].old_line, chunk[0].new_line), (Some(n), None));
+            assert_eq!((chunk[1].old_line, chunk[1].new_line), (None, Some(n)));
+            assert_eq!(
+                (chunk[2].old_line, chunk[2].new_line),
+                (Some(n + 1), Some(n + 1))
+            );
+        }
+        let slices = hunk_change_slices(hunk)
+            .into_iter()
+            .step_by(2)
+            .map(|lines| SelectedSlice { hunk: 0, lines })
+            .collect::<Vec<_>>();
+        let rendered = render_selected_slices(&file, &slices)?;
+        assert_eq!(rendered.matches("+++ new\r\n").count(), changes / 2);
+        let parsed = only_file(&rendered)?;
+        assert_eq!(parsed.hunks.len(), changes / 2);
+        for (i, hunk) in parsed.hunks.iter().enumerate() {
+            let expected = if i == 0 { 2 } else { 1 + 4 * i };
+            assert_eq!((hunk.old_start, hunk.new_start), (expected, expected));
+        }
         Ok(())
     }
 
