@@ -1386,6 +1386,12 @@ mod tests {
             .arg("lane_packets::tests::fake_proof_cannot_read_actual_parent_credentials")
             .arg("--nocapture")
             .env("UB_REVIEW_PROOF_ENV_PROBE_CHILD", "1")
+            // Sensors can launch Cargo without any home variables. Exercise
+            // both an explicit path and a derived path in the probe itself.
+            .env("HOME", "fixture-home")
+            .env("USERPROFILE", "fixture-home")
+            .env("CARGO_HOME", "fixture-cargo")
+            .env_remove("RUSTUP_HOME")
             .env("UB_REVIEW_MINIMAX_API_KEY", "sentinel-minimax")
             .env("UB_REVIEW_OPENCODE_API_KEY", "sentinel-opencode")
             .env("UB_REVIEW_ACTION_GITHUB_TOKEN", "sentinel-github")
@@ -1442,17 +1448,24 @@ mod tests {
         let observed = fs::read_to_string(stdout)?;
         let lowered = observed.to_ascii_lowercase();
         // Positive control: the allowlist keeps the child executable. The
-        // child must still see its ambient PATH value verbatim and at least
-        // one explicitly resolved toolchain home.
+        // child must still see its ambient PATH and both toolchain paths.
         let expected_path = std::env::var("PATH").context("ambient PATH fixture missing")?;
         let expected_path_line = format!("path={}", expected_path.to_ascii_lowercase());
         ensure!(
             lowered.lines().any(|line| line == expected_path_line),
             "quarantined child did not observe the ambient PATH value verbatim: {observed:?}"
         );
+        let rustup = std::path::Path::new("fixture-home").join(".rustup");
+        let expected_rustup = format!("rustup_home={}", rustup.display());
         ensure!(
-            lowered.contains("cargo_home=") || lowered.contains("rustup_home="),
-            "quarantined child lost its toolchain home: {observed:?}"
+            lowered
+                .lines()
+                .any(|line| line == "cargo_home=fixture-cargo"),
+            "quarantined child lost its explicit Cargo home: {observed:?}"
+        );
+        ensure!(
+            lowered.lines().any(|line| line == expected_rustup),
+            "quarantined child lost its derived rustup home: {observed:?}"
         );
         // Sentinel negatives: provider keys, GitHub write tokens, and OIDC or
         // runner authority must not cross the spawn boundary.
