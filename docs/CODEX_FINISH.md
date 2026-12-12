@@ -102,7 +102,6 @@ growth. Keep reproducible artifacts, tests, fixtures, and receipts.
 Before finishing any PR, run:
 
 ```bash
-cargo generate-lockfile
 cargo fmt --all --check
 cargo check --workspace --all-targets --locked
 cargo test --workspace --all-targets --locked

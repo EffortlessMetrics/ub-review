@@ -47,7 +47,7 @@ fn run() -> Result<()> {
         }
         "audit" => {
             reject_extra_args(args)?;
-            run_cargo_audit(&root)?;
+            run_cargo_audit(&root);
         }
         "precommit" => {
             let options = PrecommitOptions::parse(args)?;
@@ -803,63 +803,46 @@ impl PrecommitOptions {
     }
 }
 
-/// Run `cargo audit` to check the dependency tree for RUSTSEC advisories.
-/// Advisory (non-blocking) by default: the function reports findings but does
-/// not bail on them — the repo's cost-discipline doctrine treats supply-chain
-/// advisories as a monitored signal, not a merge gate. A missing `cargo-audit`
-/// install is a notice, not an error, so the xtask stays runnable without it.
-/// See issue #621 / tracker UB-40.
-fn run_cargo_audit(root: &Path) -> Result<()> {
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let result = Command::new(&cargo)
-        .arg("audit")
-        .arg("--locked")
+fn cargo_audit_command(root: &Path) -> Command {
+    // --locked belongs to cargo run. cargo-audit accepts a lockfile path.
+    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command
         .current_dir(root)
-        .output();
-    let output = match result {
+        .args(["audit", "--file", "Cargo.lock"]);
+    command
+}
+
+/// Advisory only (#621 / UB-40). Preserve the auditor's own diagnostics.
+/// A failed fetch or CLI error can also produce a nonzero exit status.
+fn run_cargo_audit(root: &Path) {
+    let output = match cargo_audit_command(root).output() {
         Ok(output) => output,
         Err(error) => {
-            eprintln!(
-                "notice: could not invoke `cargo audit` ({error}); \
-                 install with `cargo install cargo-audit` to enable RUSTSEC monitoring"
-            );
-            return Ok(());
+            eprintln!("notice: could not invoke `cargo audit` ({error})");
+            return;
         }
     };
-    // cargo-audit exits 0 if clean, non-zero if vulnerabilities found. We
-    // surface the output either way but do not propagate the failure — the
-    // caller decides whether to act. Print stdout/stderr verbatim so the
-    // advisory detail is visible.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stdout.is_empty() {
-        print!("{stdout}");
+    print!("{stdout}");
+    eprint!("{stderr}");
+    if output.status.success() {
+        return;
     }
-    if !stderr.is_empty() {
-        eprint!("{stderr}");
-    }
-    // Detect "command not found" style errors (older cargo emits to stderr).
-    let combined = format!("{stdout}{stderr}");
-    if combined.contains("no such command: `audit`")
-        || combined.contains("no such command: `cargo-audit`")
-        || combined.contains("is not installed")
-    {
+    if [stdout, stderr].iter().any(|text| {
+        text.contains("no such command: `audit`")
+            || text.contains("no such command: `cargo-audit`")
+            || text.contains("cargo-audit is not installed")
+    }) {
         eprintln!(
-            "notice: `cargo audit` is not installed; \
-             run `cargo install cargo-audit` to enable RUSTSEC monitoring"
-        );
-        return Ok(());
-    }
-    if !output.status.success() {
-        eprintln!(
-            "warning: cargo audit reported vulnerabilities (exit {:?}); \
-             review the output above and update affected dependencies",
-            output.status.code()
+            "notice: install `cargo-audit` with `cargo install cargo-audit` to enable RustSec monitoring"
         );
     } else {
-        println!("cargo audit: no advisories found");
+        eprintln!(
+            "warning: cargo audit returned {}. Review its diagnostics above.",
+            output.status
+        );
     }
-    Ok(())
 }
 
 #[derive(Debug)]
@@ -2105,6 +2088,14 @@ mod tests {
     use std::cell::RefCell;
     use std::io;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn audit_checks_the_workspace_lockfile_with_cargo_audit_arguments() {
+        let root = Path::new("fixture with spaces");
+        let command = cargo_audit_command(root);
+        assert_eq!(command.get_current_dir(), Some(root));
+        assert!(command.get_args().eq(["audit", "--file", "Cargo.lock"]));
+    }
 
     fn git_test(root: &Path, args: &[&str]) -> Result<()> {
         let output = Command::new("git").args(args).current_dir(root).output()?;

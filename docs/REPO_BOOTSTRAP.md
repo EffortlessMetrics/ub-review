@@ -16,7 +16,6 @@ For non-Bun Rust repos adopting the same operating baseline, use
 Before opening a PR, run:
 
 ```bash
-cargo generate-lockfile
 cargo fmt --all --check
 cargo check --workspace --all-targets --locked
 cargo test --workspace --all-targets --locked
