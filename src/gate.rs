@@ -6,13 +6,14 @@
 //! 0003 owns the field contract and the verifier audits the artifact.
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::artifacts::GATE_OUTCOME_SCHEMA;
+use crate::artifacts::{GATE_OUTCOME_SCHEMA, PROOF_RECEIPT_SCHEMA};
 use crate::cli::GateCheckArgs;
 use crate::config::Config;
 use crate::gate_truth::{
@@ -20,8 +21,8 @@ use crate::gate_truth::{
     gate_reason_kind_is_evidence_unavailable,
 };
 use crate::{
-    ModelEvidenceIssue, Plan, ProofReceipt, ProofRequest, ReviewTerminalState, RunArgs,
-    RunCompletion, RunMode, SensorEvidenceIssue, SensorPlan, ToolGateOutcomeEntry,
+    ModelEvidenceIssue, Plan, ProofReceipt, ProofRequest, ReviewTerminalState, RevisionRef,
+    RunArgs, RunCompletion, RunMode, SensorEvidenceIssue, SensorPlan, ToolGateOutcomeEntry,
     proof_command_status, proof_receipt_has_contradictory_completion, sensor_issue_is_required,
 };
 
@@ -413,55 +414,48 @@ pub(crate) struct PlannerRequiredProofAccounting {
 /// denominator counted in `required_proof`.
 pub(crate) const PLANNER_REQUIRED_PROOF_DENOMINATOR: &str = "required planner proof portfolio tasks from review/proof_portfolio.json (planner/broker obligations; distinct from the gate-required [[proof.required]] policy-request denominator counted in required_proof)";
 
-/// A run receipt proves a required planner portfolio task only when it (i)
-/// belongs to the currently reviewed revision (matching revision digest),
-/// (ii) carries a successful result class (the same
-/// `required_proof_receipt_class` pass notion the gate uses: `head_passed`
-/// or `discriminating`), (iii) is not a head-only receipt
-/// (`test_patch_mode != "head-only"`), and (iv) shares a request id with
-/// the task (the broker's shared intersection, via
-/// `receipt_shares_proof_request`). Failed, skipped, timed-out,
-/// stale-revision, and head-only receipts therefore never satisfy a
-/// required red/green obligation, no matter the request-id overlap.
-pub(crate) fn planner_receipt_proves_task(
-    receipt: &ProofReceipt,
-    task: &PlannerPortfolioTask,
-    revision_digest: Option<&str>,
-) -> bool {
-    let Some(digest) = revision_digest else {
-        return false;
+/// Index eligible requests once. A task may share any request with a
+/// successful receipt, but a digest alone cannot distinguish a forged
+/// reviewed commit or a changed candidate/merge interpretation (#1457).
+fn proven_request_ids<'a>(
+    receipts: &'a [ProofReceipt],
+    admitted: Option<&RevisionRef>,
+) -> BTreeSet<&'a str> {
+    let Some(revision) = admitted.filter(|r| r.validate().is_ok()) else {
+        return BTreeSet::new();
     };
-    receipt
-        .revision
-        .as_ref()
-        .is_some_and(|revision| revision.digest == digest)
-        && required_proof_receipt_class(receipt) == RequiredProofClass::Passed
-        && receipt.test_patch_mode != "head-only"
-        && crate::proof::broker::receipt_shares_proof_request(receipt, &task.request_ids)
+    receipts
+        .iter()
+        .filter(|receipt| {
+            receipt.schema == PROOF_RECEIPT_SCHEMA
+                && receipt.revision.as_ref() == Some(revision)
+                && receipt.test_patch_mode == "base-plus-tests"
+                && required_proof_receipt_class(receipt) == RequiredProofClass::Passed
+        })
+        .flat_map(|receipt| &receipt.request_ids)
+        .map(String::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .collect()
 }
 
-/// Derive the planner-required accounting from the broker-final portfolio
-/// decisions and the run's proof receipts. A required task is proven if and
-/// only if some run receipt proves it under `planner_receipt_proves_task`
-/// (current revision, successful result, non-head-only kind, shared request
-/// id). An unrelated passing receipt whose request ids are disjoint from
-/// the task therefore never marks it proven — and neither does a failed,
-/// skipped, timed-out, stale, or head-only receipt that happens to share
-/// request ids.
+/// Preserve broker decision order and the distinction between required
+/// portfolio tasks and the configured gate policy's request denominator.
 pub(crate) fn build_planner_required_proof_accounting(
     portfolio: &PlannerPortfolioSnapshot,
     proof_receipts: &[ProofReceipt],
     gate_required_requests: usize,
-    revision_digest: Option<&str>,
+    admitted_revision: Option<&RevisionRef>,
 ) -> PlannerRequiredProofAccounting {
+    let eligible = proven_request_ids(proof_receipts, admitted_revision);
     let mut proven = 0_usize;
     let mut unproven_tasks = Vec::new();
     let mut total = 0_usize;
     for task in portfolio.decisions.iter().filter(|task| task.required) {
         total += 1;
-        let satisfied = proof_receipts
+        let satisfied = task
+            .request_ids
             .iter()
-            .any(|receipt| planner_receipt_proves_task(receipt, task, revision_digest));
+            .any(|id| eligible.contains(id.as_str()));
         if satisfied {
             proven += 1;
         } else {
@@ -538,11 +532,9 @@ pub(crate) struct GateOutcomeInput<'a> {
     /// `None` when the artifact is absent or unparseable; the gate then
     /// omits the planner-required section without failing.
     pub(crate) planner_portfolio: Option<PlannerPortfolioSnapshot>,
-    /// Digest of the currently reviewed revision (#4271 round 2): a required
-    /// portfolio task is proven only by a receipt stamped with this digest.
-    /// `None` when no revision was admitted; every required task then stays
-    /// unproven rather than matching receipts from an unknown revision.
-    pub(crate) revision_digest: Option<String>,
+    /// This is also the reference emitted on the gate itself. No planner
+    /// receipt can earn credit in the absence of an admitted revision.
+    pub(crate) admitted_revision: Option<&'a RevisionRef>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -834,7 +826,7 @@ pub(crate) fn build_gate_outcome(input: GateOutcomeInput<'_>) -> GateOutcome {
             portfolio,
             input.proof_receipts,
             required_proof.matched,
-            input.revision_digest.as_deref(),
+            input.admitted_revision,
         )
     });
 
@@ -869,9 +861,7 @@ pub(crate) fn build_gate_outcome(input: GateOutcomeInput<'_>) -> GateOutcome {
         sensor_coverage: truth.sensor_coverage,
         model_coverage: truth.model_coverage,
         not_proven_reasons: truth.not_proven_reasons,
-        // Stamped by the run (write_review_artifacts) once admission has
-        // resolved the immutable revision; builders and fixtures stay None.
-        revision: None,
+        revision: input.admitted_revision.cloned(),
     }
 }
 
@@ -1329,7 +1319,7 @@ mod tests {
                 missing_or_failed_model_evidence: &[],
                 reporter_gate: crate::ReporterGateInput::Absent,
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             });
 
             assert_eq!(gate.schema, "ub-review.gate_outcome.v1");
@@ -1370,7 +1360,7 @@ mod tests {
             missing_or_failed_model_evidence: &model_issues,
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "pass");
@@ -1410,7 +1400,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "fail");
@@ -1455,7 +1445,7 @@ mod tests {
                 missing_or_failed_model_evidence: &[],
                 reporter_gate: crate::ReporterGateInput::Absent,
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             });
             assert_eq!(gate.required_proof.matched, 1);
             assert_eq!(gate.required_proof.passed, 0);
@@ -1505,7 +1495,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "fail");
@@ -1553,7 +1543,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "fail");
@@ -1612,7 +1602,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "pass");
@@ -1647,7 +1637,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "pass");
@@ -1683,7 +1673,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "inconclusive");
@@ -1711,7 +1701,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(review_byok_gate.conclusion, "pass");
@@ -1750,7 +1740,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(
             gate.conclusion, "inconclusive",
@@ -1786,7 +1776,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "inconclusive");
@@ -1829,7 +1819,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "inconclusive");
@@ -1880,7 +1870,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.reasons.len(), 1);
@@ -1928,7 +1918,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.reasons.len(), 1);
@@ -1987,7 +1977,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.reasons.len(), 1);
@@ -2106,7 +2096,7 @@ mod tests {
                             missing_or_failed_model_evidence: &[],
                             reporter_gate: crate::ReporterGateInput::Absent,
                             planner_portfolio: None,
-                            revision_digest: None,
+                            admitted_revision: None,
                         });
                         let blocking = required && matches!(mode, RunMode::IntelligentCi);
                         let expected = if !blocking {
@@ -2194,7 +2184,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         // Two reasons: one evidence-gap (missing), one finding (failed).
@@ -2249,7 +2239,7 @@ mod tests {
             missing_or_failed_model_evidence: &model_issues,
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "pass");
@@ -2289,7 +2279,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "fail");
@@ -2367,7 +2357,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "fail");
@@ -2423,7 +2413,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "pass");
@@ -2457,7 +2447,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         // Only the required tool blocks; the non-required gap stays advisory
@@ -2578,7 +2568,7 @@ mod tests {
                 missing_or_failed_model_evidence: &[],
                 reporter_gate: crate::ReporterGateInput::Absent,
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             });
             assert_eq!(gate.conclusion, "pass");
             assert_eq!(gate.tool_gates.failed, 0);
@@ -2606,7 +2596,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(default_gate.conclusion, "pass");
         assert!(default_gate.reasons.is_empty());
@@ -2622,7 +2612,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(opted_in_gate.conclusion, "fail");
         assert_eq!(opted_in_gate.reasons.len(), 1);
@@ -2674,7 +2664,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(gate.conclusion, "fail");
         assert_eq!(gate.tool_gates.failed, 1);
@@ -2822,7 +2812,7 @@ mod tests {
                 missing_or_failed_model_evidence: &[],
                 reporter_gate: ReporterGateInput::Absent,
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             }))?;
 
             assert_eq!(gate["conclusion"], conclusion, "{case}");
@@ -2890,7 +2880,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         anyhow::ensure!(gate.conclusion == "fail");
@@ -2937,7 +2927,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         // The policy failure itself is not weakened: both receipts block.
@@ -3062,9 +3052,10 @@ mod tests {
                 missing_or_failed_model_evidence: &[],
                 reporter_gate: crate::ReporterGateInput::Absent,
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             });
             let invalid = !expected_sections.is_empty();
+            assert_eq!(gate.revision, None, "{id}: {name}");
             // Keep this a policy-only control: unrelated advisory evidence
             // must not silently enter the fixture while its verdict stays put.
             assert_eq!(gate.evidence_gaps_blocking, 0, "{id}: {name}");
@@ -3130,7 +3121,7 @@ mod tests {
                 missing_or_failed_model_evidence: &[],
                 reporter_gate: crate::ReporterGateInput::Absent,
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             });
             anyhow::ensure!(config.policy_errors.len() == 1);
             anyhow::ensure!(gate.conclusion == "fail");
@@ -3177,7 +3168,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "fail");
@@ -3221,7 +3212,7 @@ mod tests {
                 receipt: "review/threads/reporter/turn-001.json".to_owned(),
             },
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(gate.conclusion, "fail");
         assert_eq!(gate.reasons.len(), 1);
@@ -3279,7 +3270,7 @@ mod tests {
                     receipt: receipt.to_owned(),
                 },
                 planner_portfolio: None,
-                revision_digest: None,
+                admitted_revision: None,
             });
             assert_eq!(gate.conclusion, expected_conclusion);
             match expected_reason {
@@ -3307,7 +3298,7 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(absent.conclusion, "inconclusive");
         assert_eq!(absent.reasons.len(), 1);
@@ -3340,7 +3331,7 @@ mod tests {
                 receipt: "review/threads/reporter/turn-001.json".to_owned(),
             },
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(gate.conclusion, "inconclusive");
         assert_eq!(gate.reasons.len(), 1);
@@ -3378,7 +3369,7 @@ mod tests {
                 receipt: receipt.to_owned(),
             },
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
 
         assert_eq!(gate.conclusion, "inconclusive");
@@ -3387,7 +3378,6 @@ mod tests {
         assert_eq!(gate.reasons[0].id, "reporter-malformed");
         assert_eq!(gate.reasons[0].receipt, receipt);
     }
-
     /// The lane-#4271 portfolio decision shape: one required task deferred
     /// by safe wind-down, verbatim from the run 34767347247 artifact.
     fn deferred_required_portfolio_task(required: bool) -> PlannerPortfolioTask {
@@ -3406,17 +3396,11 @@ mod tests {
         }
     }
 
-    /// Digest standing in for the currently reviewed revision in the
-    /// planner fixtures. Receipts stamped with it are current; receipts
-    /// stamped with any other digest are stale.
-    const PLANNER_TEST_DIGEST: &str = "planner-test-digest-current";
-    const PLANNER_STALE_DIGEST: &str = "planner-test-digest-stale";
-
-    fn planner_revision(digest: &str) -> crate::RevisionRef {
-        crate::RevisionRef {
-            digest: digest.to_owned(),
+    fn planner_revision() -> RevisionRef {
+        RevisionRef {
+            digest: "a".repeat(64),
             semantics: "merge_result".to_owned(),
-            reviewed_commit: "planner-test-commit".to_owned(),
+            reviewed_commit: "b".repeat(40),
         }
     }
 
@@ -3431,12 +3415,12 @@ mod tests {
     fn planner_gate(
         portfolio: Option<PlannerPortfolioSnapshot>,
         proof_receipts: &[ProofReceipt],
-        revision_digest: Option<&str>,
+        admitted_revision: Option<&RevisionRef>,
     ) -> GateOutcome {
         let args = test_run_args(Path::new("target/ub-review").to_path_buf());
         let plan = test_plan(Vec::new());
         let terminal_state = test_terminal_state("sufficient");
-        build_gate_outcome(GateOutcomeInput {
+        let outcome = build_gate_outcome(GateOutcomeInput {
             args: &args,
             config: &Config::default(),
             tool_gate_outcomes: &[],
@@ -3448,8 +3432,10 @@ mod tests {
             missing_or_failed_model_evidence: &[],
             reporter_gate: crate::ReporterGateInput::Absent,
             planner_portfolio: portfolio,
-            revision_digest: revision_digest.map(str::to_owned),
-        })
+            admitted_revision,
+        });
+        assert_eq!(outcome.revision.as_ref(), admitted_revision);
+        outcome
     }
 
     fn required_portfolio() -> PlannerPortfolioSnapshot {
@@ -3464,7 +3450,7 @@ mod tests {
     /// reasons) under default policy.
     #[test]
     fn deferred_required_planner_proof_is_retained_advisory() -> Result<()> {
-        let gate = planner_gate(Some(required_portfolio()), &[], Some(PLANNER_TEST_DIGEST));
+        let gate = planner_gate(Some(required_portfolio()), &[], Some(&planner_revision()));
         let accounting = gate
             .planner_required_proofs
             .as_ref()
@@ -3520,12 +3506,12 @@ mod tests {
             decisions: vec![deferred_required_portfolio_task(false)],
         };
         let accounting =
-            build_planner_required_proof_accounting(&portfolio, &[], 0, Some(PLANNER_TEST_DIGEST));
+            build_planner_required_proof_accounting(&portfolio, &[], 0, Some(&planner_revision()));
         assert_eq!(accounting.total, 0);
         assert_eq!(accounting.proven, 0);
         assert_eq!(accounting.unproven, 0);
         assert!(accounting.unproven_tasks.is_empty());
-        let gate = planner_gate(Some(portfolio), &[], Some(PLANNER_TEST_DIGEST));
+        let gate = planner_gate(Some(portfolio), &[], Some(&planner_revision()));
         assert!(
             gate.not_proven_reasons
                 .iter()
@@ -3542,12 +3528,12 @@ mod tests {
     #[test]
     fn required_planner_proof_with_matching_receipt_is_proven() -> Result<()> {
         let mut receipt = planner_task_receipt("head_passed", "passed");
-        receipt.revision = Some(planner_revision(PLANNER_TEST_DIGEST));
+        receipt.revision = Some(planner_revision());
         receipt.test_patch_mode = "base-plus-tests".to_owned();
         let gate = planner_gate(
             Some(required_portfolio()),
             std::slice::from_ref(&receipt),
-            Some(PLANNER_TEST_DIGEST),
+            Some(&planner_revision()),
         );
         let accounting = gate
             .planner_required_proofs
@@ -3575,12 +3561,12 @@ mod tests {
     fn disjoint_passing_receipt_never_satisfies_required_planner_proof() -> Result<()> {
         let mut receipt = test_proof_receipt("head_passed", "passed");
         receipt.request_ids = vec!["proof-head-0ba40f9b6328".to_owned()];
-        receipt.revision = Some(planner_revision(PLANNER_TEST_DIGEST));
+        receipt.revision = Some(planner_revision());
         receipt.test_patch_mode = "base-plus-tests".to_owned();
         let gate = planner_gate(
             Some(required_portfolio()),
             std::slice::from_ref(&receipt),
-            Some(PLANNER_TEST_DIGEST),
+            Some(&planner_revision()),
         );
         let accounting = gate
             .planner_required_proofs
@@ -3613,11 +3599,13 @@ mod tests {
     /// Assert the required task stays unproven with its reason for a
     /// receipt that shares the request id but fails one eligibility leg.
     fn assert_planner_receipt_ineligible(receipt: ProofReceipt) -> Result<()> {
+        let admitted_revision = planner_revision();
         let gate = planner_gate(
             Some(required_portfolio()),
             std::slice::from_ref(&receipt),
-            Some(PLANNER_TEST_DIGEST),
+            Some(&admitted_revision),
         );
+        assert_eq!(gate.revision.as_ref(), Some(&admitted_revision));
         let accounting = gate
             .planner_required_proofs
             .as_ref()
@@ -3649,7 +3637,7 @@ mod tests {
     #[test]
     fn failed_receipt_never_satisfies_required_planner_proof() -> Result<()> {
         let mut receipt = planner_task_receipt("head_failed", "failed");
-        receipt.revision = Some(planner_revision(PLANNER_TEST_DIGEST));
+        receipt.revision = Some(planner_revision());
         receipt.test_patch_mode = "base-plus-tests".to_owned();
         assert_planner_receipt_ineligible(receipt)
     }
@@ -3660,7 +3648,7 @@ mod tests {
     fn skipped_receipt_never_satisfies_required_planner_proof() -> Result<()> {
         for result in ["skipped_budget", "skipped_unresolved"] {
             let mut receipt = planner_task_receipt(result, "skipped");
-            receipt.revision = Some(planner_revision(PLANNER_TEST_DIGEST));
+            receipt.revision = Some(planner_revision());
             receipt.test_patch_mode = "base-plus-tests".to_owned();
             assert_planner_receipt_ineligible(receipt)?;
         }
@@ -3672,7 +3660,10 @@ mod tests {
     #[test]
     fn stale_revision_receipt_never_satisfies_required_planner_proof() -> Result<()> {
         let mut receipt = planner_task_receipt("head_passed", "passed");
-        receipt.revision = Some(planner_revision(PLANNER_STALE_DIGEST));
+        receipt.revision = Some(RevisionRef {
+            digest: "c".repeat(64),
+            ..planner_revision()
+        });
         receipt.test_patch_mode = "base-plus-tests".to_owned();
         assert_planner_receipt_ineligible(receipt)
     }
@@ -3682,7 +3673,7 @@ mod tests {
     #[test]
     fn head_only_receipt_never_satisfies_required_planner_proof() -> Result<()> {
         let mut receipt = planner_task_receipt("head_passed", "passed");
-        receipt.revision = Some(planner_revision(PLANNER_TEST_DIGEST));
+        receipt.revision = Some(planner_revision());
         receipt.test_patch_mode = "head-only".to_owned();
         assert_planner_receipt_ineligible(receipt)
     }
@@ -3715,4 +3706,6 @@ mod tests {
         assert!(snapshot.decisions[0].required);
         Ok(())
     }
+
+    mod currentness;
 }

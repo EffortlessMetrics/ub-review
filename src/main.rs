@@ -6227,7 +6227,7 @@ fn write_review_artifacts(
     // it before the compiler ran); absence or parse failure degrades to
     // `None` and the gate omits the planner-required section without failing.
     let planner_portfolio = read_planner_portfolio_snapshot(out);
-    let mut gate_outcome = build_gate_outcome(GateOutcomeInput {
+    let gate_outcome = build_gate_outcome(GateOutcomeInput {
         args,
         config,
         plan,
@@ -6239,9 +6239,8 @@ fn write_review_artifacts(
         missing_or_failed_model_evidence: &review.missing_or_failed_model_evidence,
         reporter_gate,
         planner_portfolio,
-        revision_digest: revision.map(|admitted| admitted.digest.clone()),
+        admitted_revision: revision,
     });
-    gate_outcome.revision = revision.cloned();
     if (gate_outcome.conclusion == "fail" || gate_outcome.conclusion == "inconclusive")
         && review_payload_status == "skipped_empty_smoke"
     {
@@ -16519,7 +16518,7 @@ required_proof_unprooven = true
             missing_or_failed_model_evidence: &[],
             reporter_gate: outcome.resolution.gate_input(),
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(gate.conclusion, "inconclusive");
         assert_eq!(gate.reasons.len(), 1);
@@ -16607,7 +16606,7 @@ required_proof_unprooven = true
             missing_or_failed_model_evidence: &[],
             reporter_gate: outcome.resolution.gate_input(),
             planner_portfolio: None,
-            revision_digest: None,
+            admitted_revision: None,
         });
         assert_eq!(gate.conclusion, "inconclusive");
         assert_eq!(gate.reasons.len(), 1);
@@ -25324,7 +25323,7 @@ index 1111111..2222222 100644
         }
     }
 
-    fn test_red_green_proof_receipt(result: &str, base_status: &str) -> ProofReceipt {
+    pub(crate) fn test_red_green_proof_receipt(result: &str, base_status: &str) -> ProofReceipt {
         ProofReceipt {
             revision: None,
             schema: "ub-review.proof_receipt.v1".to_owned(),

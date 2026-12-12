@@ -271,12 +271,14 @@ denominator, `gate_required_requests` copies `required_proof.matched` so both
 appear side by side, `total`/`proven`/`unproven` count required portfolio
 tasks, and `unproven_tasks[]` carries one record per required task with no
 satisfying receipt (`task_id`, `kind`, `status`, verbatim `reason`,
-`request_ids`, `receipt_ids`, `receipts_present`). A task is proven only by
-a receipt stamped with the current revision digest, carrying a successful
-result class (`head_passed` or `discriminating`), with a non-head-only
-proof kind, that shares a request id with the task; failed, skipped,
-timed-out, stale-revision, head-only, and unrelated receipts never satisfy
-it. Any unproven required task pushes a `required-planner-proof:`
+`request_ids`, `receipt_ids`, `receipts_present`). A required task earns credit when a
+`ub-review.proof_receipt.v1` receipt matches the admitted revision's digest,
+semantics and reviewed commit. The receipt must use `base-plus-tests`, carry
+a successful result class (`head_passed` or `discriminating`), and share
+a nonblank request ID with the task. Failed, skipped, timed-out, stale,
+head-only and unrelated receipts never satisfy it. Each task counts once,
+including when several eligible receipts share its request IDs.
+Any unproven required task pushes a `required-planner-proof:`
 reason, which may move `analysis_result`/`gate_result` to `not_proven` while
 `conclusion` stays `pass` — advisory only, never a blocking reason, and proof
 budgets are unchanged. Optional deferrals never enter the accounting. The

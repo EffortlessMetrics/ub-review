@@ -2502,6 +2502,14 @@ mod tests {
             .filter(|line| line.contains("cargo "))
             .collect();
         assert_eq!(cargo_lines.len(), 7, "unexpected smoke Cargo surface");
+        // The smoke forces a fresh config. Its companion guide must stay
+        // in the smoke output area, even with an external CARGO_TARGET_DIR.
+        assert!(script.contains("CONFIG=target/ub-review-smoke.toml\n"));
+        assert!(script.contains(concat!(
+            "mkdir -p target\n",
+            "cargo run --locked -- init --profile gh-runner --force ",
+            "--path \"$CONFIG\" --guide-out target/ub-review-smoke-init.md\n"
+        )));
         for line in cargo_lines {
             assert!(line.contains("--locked"), "unlocked Cargo command: {line}");
         }

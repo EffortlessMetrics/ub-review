@@ -184,7 +184,7 @@ fn required_wind_down_distinguishes_allocation_from_live_deadline() -> Result<()
             &snapshot,
             &[],
             1,
-            Some(&revision().digest),
+            Some(&revision()),
         );
         ensure!(accounting.total == 1);
         ensure!(accounting.proven == 0);
@@ -362,7 +362,7 @@ fn required_build_exhaustion_terminalizes_declined_command_and_releases_complete
         missing_or_failed_model_evidence: &[],
         reporter_gate: ReporterGateInput::Absent,
         planner_portfolio: None,
-        revision_digest: Some(revision.digest),
+        admitted_revision: Some(&revision),
     });
     ensure!(gate.conclusion == "fail");
     ensure!(gate.required_proof.matched == 2);
