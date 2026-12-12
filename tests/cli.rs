@@ -5850,15 +5850,38 @@ fn late_model_duplicates_extend_settled_test_and_build_without_new_dispatch() ->
 }
 
 #[test]
+fn primary_replan_keeps_settled_prices_when_a_new_build_runs() -> Result<()> {
+    for model in [false, true] {
+        let gate =
+            check_late_duplicate_obligations(DuplicateSource::PrimaryWithBuild, false, model)?;
+        assert_eq!(gate["required_proof"]["matched"], 0);
+        assert_eq!(
+            gate["planner_required_proofs"]["total"],
+            if model { 2 } else { 0 }
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn orchestrator_follow_up_duplicates_reuse_settled_test_and_build() -> Result<()> {
-    let gate = check_late_duplicate_obligations(DuplicateSource::FollowUp, true, false)?;
-    assert_eq!(gate["required_proof"]["matched"], 2);
-    assert_eq!(gate["planner_required_proofs"]["total"], 2);
+    for (policy, model) in [(true, false), (false, false), (false, true)] {
+        let gate = check_late_duplicate_obligations(DuplicateSource::FollowUp, policy, model)?;
+        assert_eq!(
+            gate["required_proof"]["matched"],
+            if policy { 2 } else { 0 }
+        );
+        assert_eq!(
+            gate["planner_required_proofs"]["total"],
+            if policy || model { 2 } else { 0 }
+        );
+    }
     Ok(())
 }
 
 enum DuplicateSource {
     Primary,
+    PrimaryWithBuild,
     FollowUp,
 }
 
@@ -5890,13 +5913,23 @@ id = "{id}"
 command = "{command}"
 reason = "Policy proof"
 cost = "{cost}"
-timeout_sec = 300
+timeout_sec = 30
 required = {policy_required}
 "#
         ));
         requests.push(serde_json::json!({
             "command":command, "reason":"Model duplicate", "cost":cost,
-            "timeout_sec":60, "required":model_required
+            "timeout_sec":600, "required":model_required
+        }));
+    }
+    let new_build = matches!(source, DuplicateSource::PrimaryWithBuild);
+    let extra_command = "cargo check --workspace --all-targets --locked";
+    if new_build {
+        // This unrelated command forces a primary replan after the two
+        // policy tasks have already run at 30 seconds per command.
+        requests.push(serde_json::json!({
+            "command":extra_command, "reason":"New build", "cost":"focused-build",
+            "timeout_sec":45, "required":false
         }));
     }
     write_file(&config, &policy)?;
@@ -5982,6 +6015,7 @@ required = {policy_required}
     let trace = fs::read_to_string(trace)?;
     assert_eq!(trace.matches("required_proof_smoke").count(), 2);
     assert_eq!(trace.matches("check --workspace --locked").count(), 1);
+    assert_eq!(trace.matches(extra_command).count(), usize::from(new_build));
     let review = out.join("review");
     let evidence = read_json(&review.join("follow_up_evidence.json"))?;
     let late = json_array_field(&evidence, "proof_requests")?;
@@ -6037,7 +6071,11 @@ required = {policy_required}
     let planner = read_json(&review.join("proof_planner_output.json"))?;
     let receipts = read_json(&review.join("proof_receipts.json"))?;
     let receipts = receipts.as_array().context("receipts")?;
-    assert_eq!(receipts.len(), 2);
+    let leases = read_json(&review.join("resource_leases.json"))?;
+    let leases = leases.as_array().context("leases")?;
+    let count = 2 + usize::from(new_build);
+    assert_eq!(receipts.len(), count);
+    assert_eq!(leases.len(), count);
     let tasks = json_array_field(&planner, "proof_tasks")?;
     let published = fs::read_to_string(out.join("proof_tasks.ndjson"))?;
     let rows = published
@@ -6045,10 +6083,12 @@ required = {policy_required}
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<serde_json::Result<Vec<_>>>()?;
     assert_eq!(&rows, tasks);
-    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks.len(), count);
     for task in tasks {
+        let extra = json_str_field(task, "head_command")?.contains(extra_command);
+        let consumers = if extra { 1 } else { 2 };
         let ids = json_array_field(task, "request_ids")?;
-        assert_eq!(ids.len(), 2);
+        assert_eq!(ids.len(), consumers);
         if follow_up {
             let request = late
                 .iter()
@@ -6061,27 +6101,41 @@ required = {policy_required}
             .find(|r| r["id"] == task["id"])
             .context("receipt")?;
         let receipt_ids = json_array_field(receipt, "request_ids")?;
-        assert_eq!(receipt_ids.len(), 2);
+        assert_eq!(receipt_ids.len(), consumers);
         assert!(ids.iter().all(|id| receipt_ids.contains(id)));
         assert!(
             json_array_field(receipt, "requested_by")?
                 .iter()
                 .any(|l| l == model_lane)
         );
+        let commands = json_array_field(receipt, "commands")?;
+        let command_count = if task["kind"] == "focused-test" { 2 } else { 1 };
+        let timeout = if extra { 45 } else { 30 };
+        assert_eq!(commands.len(), command_count);
+        assert!(
+            commands
+                .iter()
+                .all(|command| command["timeout_sec"] == timeout)
+        );
+        let lease = leases
+            .iter()
+            .find(|lease| lease["consumer"] == task["id"])
+            .context("execution lease")?;
+        assert_eq!(lease["timeout_sec"], timeout * command_count);
         for (key, field) in [("candidate_tasks", "id"), ("decisions", "task_id")] {
             let row = json_array_field(&portfolio, key)?
                 .iter()
                 .find(|row| row[field] == task["id"])
                 .context("portfolio row")?;
             assert_eq!(row["request_ids"], task["request_ids"]);
-            assert_eq!(row["required"], policy_required || model_required);
             assert_eq!(
-                row["estimated_cost_sec"],
-                if task["kind"] == "focused-test" {
-                    600
-                } else {
-                    300
-                }
+                row["required"],
+                !extra && (policy_required || model_required)
+            );
+            assert_eq!(
+                row["estimated_cost_sec"], lease["timeout_sec"],
+                "{key} {}",
+                task["id"]
             );
         }
     }

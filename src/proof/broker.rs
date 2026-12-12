@@ -1354,6 +1354,13 @@ where
         .collect::<Vec<_>>();
     let (final_budget, final_files) =
         prior_file_capacity(total_budget, final_budget, &all_leases, &catalog);
+    bind_settled_timeouts(
+        &mut test_candidates,
+        &mut build_candidates,
+        existing_leases,
+        existing_receipts,
+        &diff.head,
+    );
     let final_selection = final_proof_portfolio(
         ProofPortfolioInput {
             test_tasks: &test_candidates,
@@ -1510,6 +1517,13 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         let completed = current_head_receipt_ids(&result.proof_receipts, &diff.head);
         test_candidates.retain(|task| completed.contains(&task.id));
     }
+    bind_settled_timeouts(
+        &mut test_candidates,
+        &mut build_candidates,
+        existing_leases,
+        existing_receipts,
+        &diff.head,
+    );
     let final_selection = final_proof_portfolio(
         ProofPortfolioInput {
             test_tasks: &test_candidates,
@@ -1534,6 +1548,44 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         )?;
     }
     Ok(result)
+}
+
+/// A later consumer can change the prospective timeout but cannot change
+/// the reservation of an earlier execution. Apply this only to the final
+/// publication catalog, after dispatch, so pending tasks can still reprice.
+fn bind_settled_timeouts(
+    tests: &mut [FocusedTestTask],
+    builds: &mut [FocusedBuildTask],
+    leases: &[ResourceLease],
+    receipts: &[ProofReceipt],
+    head: &str,
+) {
+    let reservation = |id: &str, kind: &str, receipt_kind: &str| {
+        let mut grants = leases
+            .iter()
+            .filter(|lease| lease.consumer == id && lease.status == "granted");
+        let grant = grants.next()?;
+        let mut matches = receipts.iter().filter(|receipt| receipt.id == id);
+        let receipt = matches.next()?;
+        (grants.next().is_none()
+            && matches.next().is_none()
+            && grant.kind == kind
+            && receipt.kind == receipt_kind
+            && grant.revision == receipt.revision
+            && receipt.head.eq_ignore_ascii_case(head))
+        .then_some(grant.timeout_sec)
+    };
+    for task in tests {
+        let kind = portfolio_kind(PortfolioCandidate::Test(0), std::slice::from_ref(task));
+        if let Some(seconds) = reservation(&task.id, "focused-test", kind) {
+            task.timeout_sec = Some(seconds / task.mode.command_count());
+        }
+    }
+    for task in builds {
+        if let Some(seconds) = reservation(&task.id, "focused-build", "focused-build") {
+            task.timeout_sec = seconds;
+        }
+    }
 }
 
 fn should_replan_follow_up_portfolio(out: &Path, proof_requests: &[ProofRequest]) -> bool {
@@ -2914,6 +2966,62 @@ mod tests {
             "granted",
             "test lease",
         )
+    }
+
+    #[test]
+    fn settled_timeouts_require_one_current_grant_and_exact_receipt() {
+        let original = granted_focused_test_lease("test", 30);
+        let receipt = test_receipt("test", vec!["shared".into()], "head_failed");
+        let price = |leases: &[ResourceLease], receipts: &[ProofReceipt]| {
+            let mut tests = [focused_test_task("test", vec!["shared".into()], 600)];
+            bind_settled_timeouts(&mut tests, &mut [], leases, receipts, "HEAD");
+            tests[0].timeout_sec
+        };
+        let leases = std::slice::from_ref(&original);
+        let receipts = std::slice::from_ref(&receipt);
+        // A failed HEAD still reserved two sides. A later smaller timeout
+        // cannot lower a reservation either.
+        assert_eq!(price(leases, receipts), Some(30));
+        let mut tests = [focused_test_task("test", Vec::new(), 5)];
+        bind_settled_timeouts(&mut tests, &mut [], leases, receipts, "head");
+        assert_eq!(tests[0].timeout_sec, Some(30));
+        tests[0].mode = FocusedProofMode::HeadOnly;
+        let mut head = receipt.clone();
+        head.kind = "focused-head".into();
+        bind_settled_timeouts(&mut tests, &mut [], leases, &[head], "head");
+        assert_eq!(tests[0].timeout_sec, Some(60));
+        assert_eq!(price(&[], receipts), Some(600));
+        assert_eq!(price(leases, &[]), Some(600));
+        assert_eq!(
+            price(&[original.clone(), original.clone()], receipts),
+            Some(600)
+        );
+        assert_eq!(
+            price(leases, &[receipt.clone(), receipt.clone()]),
+            Some(600)
+        );
+        let mut other = receipt.clone();
+        other.id = "other".into();
+        assert_eq!(price(leases, &[other]), Some(600));
+        let mut stale = receipt.clone();
+        stale.head = "another-head".into();
+        assert_eq!(price(leases, &[stale]), Some(600));
+        let mut mismatched = receipt.clone();
+        mismatched.kind = "focused-build".into();
+        assert_eq!(price(leases, &[mismatched]), Some(600));
+        let mut ungranted = original.clone();
+        ungranted.status = "exhausted".into();
+        assert_eq!(price(&[ungranted], receipts), Some(600));
+        let mut unrelated = original.clone();
+        unrelated.kind = "focused-build".into();
+        assert_eq!(price(&[unrelated], receipts), Some(600));
+        let mut revised = original.clone();
+        revised.revision = Some(RevisionRef {
+            digest: "a".repeat(64),
+            semantics: "candidate_head".into(),
+            reviewed_commit: "head".into(),
+        });
+        assert_eq!(price(&[revised], receipts), Some(600));
     }
 
     #[test]
