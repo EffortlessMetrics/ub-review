@@ -6067,6 +6067,103 @@ fn duplicate_model_proof_requests_execute_once_with_all_request_ids() -> Result<
 }
 
 #[test]
+fn late_diff_proofs_settle_without_new_requests() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let tools = temp.path().join("tools");
+    write_fake_bun(&tools)?;
+    write_fake_cargo(&tools)?;
+    let path = prepend_to_path(&tools)?;
+
+    // Each Bun comparison reserves 1200 of 1800s. Actual execution frees
+    // capacity, even though the model never submits a follow-up request.
+    for (case, test_count) in [("builds", 1), ("diff", 2), ("spare", 3)] {
+        let root = temp.path().join(case);
+        let repo = root.join("repo");
+        init_minimal_repo(&repo)?;
+        let mut tests = String::new();
+        for i in 0..test_count {
+            tests.push_str(&format!("test('test {i}', () => {{}});\n"));
+        }
+        let mut policy = String::from("profile = \"gh-runner-full\"\n");
+        if case == "builds" {
+            for name in ["check", "doc"] {
+                policy.push_str(&format!(
+                    r#"
+[[proof.required]]
+id = "{name}"
+command = "cargo {name} --workspace --locked"
+reason = "Required build"
+cost = "focused-build"
+timeout_sec = 600
+required = true
+"#
+                ));
+            }
+        }
+        write_file(&repo.join("test/late.test.ts"), &tests)?;
+        run(&repo, "git", &["add", "."])?;
+        run(&repo, "git", &["commit", "-m", "add tests"])?;
+        let config = root.join("config.toml");
+        write_file(&config, &policy)?;
+        let out = root.join("packet");
+        run_with_env(
+            &root,
+            env!("CARGO_BIN_EXE_ub-review"),
+            &[
+                "run",
+                "--config",
+                path_str(&config)?,
+                "--root",
+                path_str(&repo)?,
+                "--base",
+                "HEAD~1",
+                "--head",
+                "HEAD",
+                "--out",
+                path_str(&out)?,
+                "--mode",
+                "intelligent-ci",
+                "--model-mode",
+                "off",
+                "--no-github-summary",
+                "--tools",
+                "cargo-allow",
+            ],
+            &[("PATH", path.as_str())],
+        )?;
+        let dir = out.join("review");
+        let portfolio = read_json(&dir.join("proof_portfolio.json"))?;
+        let receipts = read_json(&dir.join("proof_receipts.json"))?;
+        let rows = receipts.as_array().context("proof receipts")?;
+        assert_eq!(rows.len(), if case == "builds" { 3 } else { 2 });
+        let decisions = json_array_field(&portfolio, "decisions")?;
+        assert_eq!(decisions.len(), rows.len() + usize::from(case == "spare"));
+        assert!(json_array_field(&portfolio, "selected_task_ids")?.is_empty());
+        assert!(decisions.iter().all(|row| row["status"] != "selected"));
+        for receipt in rows {
+            let decision = decisions
+                .iter()
+                .find(|row| row["task_id"] == receipt["id"])
+                .context("executed proof missing from portfolio")?;
+            assert_eq!(decision["status"], "answered_by_existing_receipt");
+            assert_eq!(decision["receipt_ids"], serde_json::json!([receipt["id"]]));
+            assert!(receipt["revision"]["digest"].is_string());
+        }
+        assert_eq!(portfolio["budget_seconds"], portfolio["remaining_seconds"]);
+        let review = read_json(&dir.join("review.json"))?;
+        let compiler = read_json(&dir.join("final_compiler_input.json"))?;
+        assert_eq!(compiler["proof_receipts"], receipts);
+        assert_eq!(review["proof_receipts"], receipts);
+        assert_eq!(
+            review["resource_leases"],
+            read_json(&dir.join("resource_leases.json"))?
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn model_suggested_manual_cost_proof_request_is_rejected_before_execution() -> Result<()> {
     let _cli_subprocess_guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;

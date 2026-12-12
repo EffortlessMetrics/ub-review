@@ -5778,6 +5778,7 @@ fn write_review_artifacts(
     let mut shadow_claim_graph = build_shadow_claim_graph(&diff.head);
     shadow_claim_graph.revision = revision.cloned();
     write_claim_graph(out, &shadow_claim_graph)?;
+    proof_result.stamp_revision(revision);
     let proof_receipts = proof_result.proof_receipts;
     let resource_leases = proof_result.resource_leases;
     let compiler_loop = start_run_loop(
@@ -5854,16 +5855,6 @@ fn write_review_artifacts(
         resource_leases,
         body: preliminary_surface.artifact_body,
     };
-    // A1.3 (#950): stamp the admitted revision onto every receipt and lease
-    // row once, immediately after assembly, so all downstream serializers
-    // (orchestrator plan, final compiler input, review.json, receipt
-    // artifacts) embed joined rows.
-    for row in &mut review.proof_receipts {
-        row.revision = revision.cloned();
-    }
-    for row in &mut review.resource_leases {
-        row.revision = revision.cloned();
-    }
     let observations = combined_observations(&review);
     let observation_summary = observation_summary_artifacts(&observations);
     let orchestrator_plan = build_orchestrator_plan(
@@ -5952,7 +5943,7 @@ fn write_review_artifacts(
     append_follow_up_proof_requests(&mut review.proof_requests, &follow_up_evidence);
     let follow_up_proof_loop =
         start_run_loop(event_log, run_started, "proof", "proof", "follow-up-broker")?;
-    let follow_up_proof_result = run_follow_up_proof_broker_v0(
+    let mut follow_up_proof_result = run_follow_up_proof_broker_v0(
         root,
         out,
         diff,
@@ -5965,6 +5956,7 @@ fn write_review_artifacts(
         run_started,
         proof_task_ledger,
     )?;
+    follow_up_proof_result.stamp_revision(revision);
     let follow_up_proof_receipts = follow_up_proof_result.proof_receipts;
     review
         .resource_leases
