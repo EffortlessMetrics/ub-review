@@ -762,6 +762,17 @@ fn summary_rejects_gate_receipt_from_another_revision() -> Result<()> {
 
     let valid_admission = fs::read(&admission_path)?;
     let valid_gate = fs::read(&gate_path)?;
+    // The public gate carries a reviewed commit, but no independent PR head.
+    // Compare this field against the canonical identity in the admission.
+    let mut wrong_head = second_admission;
+    wrong_head["pr_head_commit"] = first_admission["reviewed_commit_oid"].clone();
+    fs::write(&admission_path, serde_json::to_vec(&wrong_head)?)?;
+    let summary = fixture.summary(&second)?;
+    assert!(summary.contains("Gate: unavailable"), "{summary}");
+    assert!(!summary.contains("Gate: `pass`"), "{summary}");
+    fs::write(&admission_path, &valid_admission)?;
+    assert_gate(&fixture.summary(&second)?, "pass", 0);
+
     for (admission_field, gate_field, bad_value) in [
         ("semantics", "semantics", "merge_result".to_owned()),
         ("reviewed_commit_oid", "reviewed_commit", "f".repeat(40)),

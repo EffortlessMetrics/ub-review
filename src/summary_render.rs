@@ -699,13 +699,7 @@ pub(crate) fn read_gate_outcome(
     admission
         .validate()
         .map_err(|_| "has an invalid packet revision admission")?;
-    let identity =
-        crate::revision_identity::RevisionIdentity::from_canonical(&admission.identity_canonical)
-            .map_err(|_| "has an invalid packet revision admission")?;
-    let expected = identity.revision_ref();
-    if crate::RevisionRef::from_admission(&admission) != expected
-        || gate_revision.revision != expected
-    {
+    if gate_revision.revision != crate::RevisionRef::from_admission(&admission) {
         return Err("does not match the packet revision admission");
     }
     Ok((value, admitted))
@@ -946,10 +940,7 @@ mod tests {
         let digest = bind_gate_fixture(out)?;
         let admission: crate::revision_admission::RevisionAdmission =
             serde_json::from_slice(&fs::read(out.join("input/revision-admission.json"))?)?;
-        admission.validate()?;
-        let canonical = crate::revision_identity::RevisionIdentity::from_canonical(
-            &admission.identity_canonical,
-        )?;
+        let canonical = admission.validate()?;
         assert_eq!(admission.semantics, "candidate_head");
         assert!(canonical.canonical_form().contains("\nmerge=-\n"));
         assert_eq!(canonical.revision_ref().reviewed_commit, "3".repeat(40));

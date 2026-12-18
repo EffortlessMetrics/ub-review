@@ -28,6 +28,18 @@ lanes in execution order. Check `selectors.effective_model_lanes` in
 selected lane, even with `--model-mode off`. The packet records the inputs
 for that role. Check `review/review.json` for actual model activity.
 
+## Check the reviewed revision
+
+`input/revision-admission.json` records the canonical identity and its digest.
+The summary and offline verifier check that the recorded review semantics,
+reviewed commit and PR head agree with that identity. A merge review records
+both the merge commit it analyzed and the PR head used for delivery.
+Older candidate-head packets may omit the redundant PR head.
+
+If the summary reports an unavailable gate, keep the original packet together
+and check its admission and gate receipt. Recomputing a digest cannot repair
+contradictory revision fields.
+
 ## Packet layout
 
 ```text
@@ -36,6 +48,7 @@ target/ub-review/
     changed-files.txt
     diff.patch
     diff-context.json
+    revision-admission.json
 
   sensors/
     tokmd/

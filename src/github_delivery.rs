@@ -526,16 +526,10 @@ fn bind_merge_delivery(
         &fs::read(packet.join("input/revision-admission.json"))
             .context("read merge delivery admission")?,
     )?;
-    admission.validate()?;
-    let identity =
-        crate::revision_identity::RevisionIdentity::from_canonical(&admission.identity_canonical)?;
+    let identity = admission.validate()?;
     let (base, head, reviewed) = identity.merge_delivery_sides()?;
     ensure!(
-        revision.digest == identity.identity_digest()
-            && revision.reviewed_commit == reviewed.commit_oid()
-            && admission.semantics == "merge_result"
-            && admission.reviewed_commit_oid == reviewed.commit_oid()
-            && admission.pr_head_commit.as_deref() == Some(head.commit_oid()),
+        revision == RevisionRef::from_admission(&admission),
         "merge delivery admission does not match the reviewed revision"
     );
     ensure_heads_match(
