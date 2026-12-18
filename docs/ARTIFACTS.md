@@ -10,6 +10,15 @@ For a first look, open `target/ub-review/running-summary.md` and
 receipts are separate from a prepared payload. The
 [review body contract](REVIEW_BODY_CONTRACT.md) explains what belongs on GitHub.
 
+## Read exact changed paths
+
+Use the `changed_files` array in `input/diff-context.json` or `plan.json`
+for native Git paths. A rename contributes its destination. Ordinary Git
+reviews read paths and patch bytes together and require UTF-8. The text
+list and Markdown summaries escape control characters, line separators
+and backticks so that one file occupies one row. Avoid parsing those
+display forms to recover filenames.
+
 ## Preview and choose review lanes
 
 Run `ub-review plan --base HEAD~1 --head HEAD` to list the lanes for a

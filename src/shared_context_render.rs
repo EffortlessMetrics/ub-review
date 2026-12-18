@@ -126,9 +126,7 @@ pub(crate) fn render_shared_context(
         diff.flags.unsafe_or_native_risk
     ));
     start_prefix_section(&mut text, &mut section_starts, "\n", "Changed Files");
-    for file in &diff.changed_files {
-        text.push_str(&format!("- `{file}`\n"));
-    }
+    diff.append_markdown_paths(&mut text);
     start_prefix_section(&mut text, &mut section_starts, "\n", "Sensor Statuses");
     for sensor in &plan.sensors {
         // #325: late-phase sensors overlap the model wave, so their receipts

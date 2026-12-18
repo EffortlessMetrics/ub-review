@@ -3,6 +3,37 @@
 
 use crate::*;
 
+// The JSON artifacts retain exact paths. Line-oriented views must keep a
+// single row per file, including names with newlines or code delimiters.
+fn display_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.contains(['`', '\u{2028}', '\u{2029}']) || path.chars().any(char::is_control) {
+        format!("{path:?}").replace('`', "\\x60").into()
+    } else {
+        path.into()
+    }
+}
+
+impl DiffContext {
+    pub(crate) fn append_markdown_paths(&self, text: &mut String) {
+        for path in &self.changed_files {
+            text.push_str("- `");
+            text.push_str(&display_path(path));
+            text.push_str("`\n");
+        }
+    }
+
+    fn changed_files_text(&self) -> String {
+        let mut text = String::new();
+        for path in &self.changed_files {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&display_path(path));
+        }
+        text
+    }
+}
+
 pub(crate) fn prepare_plan(
     args: &ReviewArgs,
     allow_heavy: bool,
@@ -179,7 +210,7 @@ pub(crate) fn write_plan_artifacts(
     }
     fs::write(
         out.join("input/changed-files.txt"),
-        diff.changed_files.join("\n"),
+        diff.changed_files_text(),
     )?;
     fs::write(out.join("input/diff.patch"), &diff.patch)?;
     fs::write(out.join("input/pr.md"), render_pr_packet(diff))?;
@@ -322,6 +353,34 @@ pub(crate) struct RepairQueueFile {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn path_lists_preserve_one_item_per_name_and_exact_json() -> anyhow::Result<()> {
+        let mut diff = crate::tests::test_diff();
+        diff.changed_files = ["a.rs", "trailing ", "new\n- row", "tab\tfile", "code`span"]
+            .map(str::to_owned)
+            .to_vec();
+        let json = serde_json::to_value(&diff)?;
+        assert_eq!(json["changed_files"], serde_json::json!(diff.changed_files));
+        assert_eq!(
+            diff.changed_files_text(),
+            "a.rs\ntrailing \n\"new\\n- row\"\n\"tab\\tfile\"\n\"code\\x60span\""
+        );
+        assert_eq!(super::display_path("plain 雪.rs"), "plain 雪.rs");
+        for name in ["a\rb", "a\u{2028}b", "a\u{2029}b", "a\u{0b}b"] {
+            let escaped = super::display_path(name);
+            assert_ne!(escaped, name);
+            assert!(!escaped.contains(['\r', '\u{2028}', '\u{2029}', '\u{0b}']));
+        }
+        let mut list = String::new();
+        diff.append_markdown_paths(&mut list);
+        assert_eq!(list.lines().count(), diff.changed_files.len());
+        assert!(
+            list.lines()
+                .all(|line| line.starts_with("- `") && line.matches('`').count() == 2)
+        );
+        Ok(())
+    }
+
     use super::*;
 
     #[test]

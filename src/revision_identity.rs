@@ -286,14 +286,13 @@ impl RevisionIdentity {
 
     /// Stable, order-independent digest over a changed-path set.
     ///
-    /// Paths are sorted, de-duplicated, newline-joined, and hashed behind a
+    /// Paths are sorted, de-duplicated, NUL-terminated, and hashed behind a
     /// domain separator, so admission order can never move the digest.
-    pub(crate) fn changed_paths_digest<I, S>(paths: I) -> String
+    pub(crate) fn changed_paths_digest<'a, S>(paths: impl IntoIterator<Item = &'a S>) -> String
     where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
+        S: AsRef<str> + ?Sized + 'a,
     {
-        let mut sorted: Vec<String> = paths.into_iter().map(|p| p.as_ref().to_owned()).collect();
+        let mut sorted: Vec<&str> = paths.into_iter().map(AsRef::as_ref).collect();
         sorted.sort_unstable();
         sorted.dedup();
         let mut hasher = Sha256::new();
@@ -777,6 +776,14 @@ mod tests {
             RevisionIdentity::changed_paths_digest(["src/a.rs", "src/b.rs", "src/a.rs"]);
         let dup_second =
             RevisionIdentity::changed_paths_digest(["src/b.rs", "src/a.rs", "src/b.rs"]);
+        assert_eq!(
+            dup_first,
+            RevisionIdentity::changed_paths_digest(["src/a.rs", "src/b.rs"])
+        );
+        assert_ne!(
+            RevisionIdentity::changed_paths_digest(["src/a.rs\nsrc/b.rs"]),
+            RevisionIdentity::changed_paths_digest(["src/a.rs", "src/b.rs"])
+        );
         assert_eq!(dup_first, dup_second);
     }
 

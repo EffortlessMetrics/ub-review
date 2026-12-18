@@ -164,21 +164,21 @@ pub(crate) fn absolute_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Use the paths already selected for review. A second Git comparison can
+/// observe moved refs and needlessly repeats rename detection.
 pub(crate) fn changed_paths_for_tokmd_context(root: &Path, plan: &Plan) -> Vec<String> {
-    git_lines(
-        root,
-        &[
-            "diff",
-            "--name-only",
-            &format!("{}...{}", plan.base, plan.head),
-        ],
-    )
-    .or_else(|_| git_lines(root, &["diff", "--name-only", &plan.base, &plan.head]))
-    .unwrap_or_default()
-    .into_iter()
-    .filter(|path| root.join(path).is_file())
-    .take(40)
-    .collect()
+    plan.changed_files
+        .iter()
+        .filter(|path| root.join(path).is_file())
+        .take(40)
+        .map(|path| {
+            if path.starts_with('-') {
+                format!("./{path}")
+            } else {
+                path.clone()
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn commands_json(commands: &[SensorSubcommand]) -> serde_json::Value {
@@ -831,9 +831,7 @@ pub(crate) fn write_lane_packets(
             diff.base, diff.head
         ));
         text.push_str("Changed files:\n\n");
-        for file in &diff.changed_files {
-            text.push_str(&format!("- `{file}`\n"));
-        }
+        diff.append_markdown_paths(&mut text);
         text.push_str("\n## Routed sensor evidence\n\n");
         for sensor_id in &lane.receives {
             if late_sensor_ids.contains(sensor_id.as_str()) {
@@ -943,9 +941,7 @@ pub(crate) fn render_pr_packet(diff: &DiffContext) -> String {
         diff.base, diff.head
     ));
     text.push_str("## Changed files\n\n");
-    for file in &diff.changed_files {
-        text.push_str(&format!("- `{file}`\n"));
-    }
+    diff.append_markdown_paths(&mut text);
     text.push_str("\n## Diff flags\n\n");
     text.push_str(&format!(
         "```json\n{}\n```\n",
@@ -962,9 +958,7 @@ pub(crate) fn render_claim_prompt(diff: &DiffContext) -> String {
         "Reviewers should verify only claims grounded in the diff and available artifacts.\n\n",
     );
     text.push_str("Changed files:\n\n");
-    for file in &diff.changed_files {
-        text.push_str(&format!("- `{file}`\n"));
-    }
+    diff.append_markdown_paths(&mut text);
     text
 }
 
