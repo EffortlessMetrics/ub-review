@@ -43,6 +43,9 @@ without a newline conversion.
 
 Removing a table also removes at most one empty line directly before
 its header. The writer keeps comments and additional group spacing.
+An edit that would drop a comment inside a multiline array fails before
+publication. Nested sections that lack a safe source span, nonfinite
+numbers and a linked `.ripr` directory also fail closed.
 
 A missing match on one diff does not justify deletion. Check the affected
 source, pinned analyzer identity and evidence for the specific ID. Retain

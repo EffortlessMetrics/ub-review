@@ -74,7 +74,18 @@ fn nonempty<'a>(row: &'a Record, field: &str) -> Result<&'a str> {
         .with_context(|| format!("missing non-empty string `{field}`"))
 }
 
+// Reject metadata that would be rendered as JSON null in an exact receipt.
+fn finite(value: &Value) -> bool {
+    match value {
+        Value::Float(number) => number.is_finite(),
+        Value::Array(items) => items.iter().all(finite),
+        Value::Table(fields) => fields.values().all(finite),
+        _ => true,
+    }
+}
+
 fn record_id(row: &Record) -> Result<&str> {
+    ensure!(row.values().all(finite), "non-finite TOML metadata");
     for field in FIELDS {
         if matches!(*field, "kind" | "finding_id" | "owner" | "reason") || row.contains_key(*field)
         {
@@ -335,6 +346,10 @@ fn reconcile(source: &str, delta: &Delta) -> Result<String> {
         result.push_str("suppressions = []");
         result.push_str(newline);
     }
+    ensure!(
+        comments(source) == comments(&result),
+        "edit would discard an embedded TOML comment"
+    );
     Ok(result)
 }
 
@@ -519,7 +534,8 @@ fn summary(
          | Before | After | Added | Removed | Updated | Retained | Retained rows moved |\n\
          | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n\
          | {} | {} | {} | {} | {} | {} | {} |\n\n\
-         Input SHA-256 `{}`\n\nOutput SHA-256 `{}`\n\n",
+         Input SHA-256 `{}`\n\nOutput SHA-256 `{}`\n\n\
+         Input semantic SHA-256 `{}`\n\nOutput semantic SHA-256 `{}`\n\n",
         super::LOCAL_RIPR_VERSION,
         before.records,
         after.records,
@@ -529,7 +545,9 @@ fn summary(
         changes.retained.len(),
         changes.unaffected_records_moved,
         before.sha256,
-        after.sha256
+        after.sha256,
+        before.semantic_sha256,
+        after.semantic_sha256
     );
     let mut groups = BTreeMap::<(String, &str), usize>::new();
     for (op, ids) in [
@@ -589,6 +607,16 @@ fn verify(before: &str, after: &str, delta: &Delta, json: &[u8], markdown: &str)
     Ok(())
 }
 
+fn ledger_directory(path: &Path) -> Result<()> {
+    let directory = path.parent().context("ledger has no parent")?;
+    ensure!(
+        fs::symlink_metadata(directory)?.file_type().is_dir(),
+        "expected a real ledger directory at {}",
+        directory.display()
+    );
+    Ok(())
+}
+
 fn regular_text(path: &Path) -> Result<String> {
     ensure!(
         fs::symlink_metadata(path)?.file_type().is_file(),
@@ -607,6 +635,7 @@ fn replace_checked(
     new: &str,
     before_commit: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    ledger_directory(path)?;
     ensure!(
         regular_text(path)? == old,
         "ledger changed while preparing transaction"
@@ -625,6 +654,8 @@ fn replace_checked(
         file.sync_all()?;
         drop(file);
         before_commit()?;
+        ledger_directory(path)?;
+        ensure!(regular_text(&pending)? == new, "pending ledger changed");
         ensure!(
             regular_text(path)? == old,
             "ledger changed before replacement"
@@ -632,6 +663,7 @@ fn replace_checked(
         fs::rename(&pending, path).context("atomically replace suppression ledger")
     })();
     if result.is_err() {
+        ledger_directory(path)?;
         fs::remove_file(&pending).context("clean owned pending ledger after failed write")?;
     }
     result
@@ -673,10 +705,19 @@ fn publish(out: &Path, name: &str, bytes: &[u8]) -> Result<()> {
 
 // Compare retained record bytes and the comment stream independently of
 // Git's hunk alignment. Ignore # inside a quoted or multiline TOML value.
+// Obtain comment tokens from TOML's lexer, including comments embedded
+// inside arrays. Quoted # characters belong to their string token.
+fn comments(text: &str) -> Vec<&str> {
+    toml_parser::Source::new(text)
+        .lex()
+        .filter(|token| token.kind() == toml_parser::lexer::TokenKind::Comment)
+        .map(|token| &text[token.span().start()..token.span().end()])
+        .collect()
+}
+
 fn source_surfaces(text: &str) -> Result<(BTreeMap<String, String>, Vec<String>)> {
     let document: Source = toml::from_str(text)?;
     let mut records = BTreeMap::new();
-    let mut spans = Vec::new();
     for row in document.suppressions.into_inner() {
         let record = indexed_record(row.get_ref());
         let id = record_id(&record)?.to_owned();
@@ -687,29 +728,11 @@ fn source_surfaces(text: &str) -> Result<(BTreeMap<String, String>, Vec<String>)
             .max()
             .context("empty row")?;
         records.insert(id, digest(&text.as_bytes()[row.span().start..end]));
-        spans.push(row.span());
-        spans.extend(
-            row.get_ref()
-                .iter()
-                .map(|(k, v)| k.span().start..v.span().end),
-        );
     }
-    spans.sort_by_key(|range| range.start);
-    let mut cursor = 0;
-    let mut comments = Vec::new();
-    for span in spans
-        .into_iter()
-        .chain(std::iter::once(text.len()..text.len()))
-    {
-        ensure!(cursor <= span.start, "overlapping source spans");
-        for line in text[cursor..span.start].lines() {
-            if let Some((_, comment)) = line.split_once('#') {
-                comments.push(comment.to_owned());
-            }
-        }
-        cursor = span.end;
-    }
-    Ok((records, comments))
+    Ok((
+        records,
+        comments(text).into_iter().map(str::to_owned).collect(),
+    ))
 }
 
 // This separate, read-only report exposes historical churn. It is never a
@@ -822,6 +845,7 @@ pub(super) fn run(root: &Path, mut args: impl Iterator<Item = String>) -> Result
     }
     let desired = reconcile(&source, &delta)?;
     let ledger = root.join(".ripr/suppressions.toml");
+    ledger_directory(&ledger)?;
     if mode == "verify" {
         let result = regular_text(after.as_deref().unwrap_or(&ledger))?;
         ensure!(

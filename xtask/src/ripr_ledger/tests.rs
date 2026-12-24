@@ -47,7 +47,9 @@ fn delta(rows: Vec<Change>) -> Result<Delta> {
         for (key, record) in [("before", c.before), ("after", c.after)] {
             if let Some(record) = record {
                 text.push_str(&format!("[changes.{key}]\n"));
-                text.push_str(&toml::to_string(&record)?);
+                for (name, value) in record {
+                    text.push_str(&assignment(&name, &value, "\n"));
+                }
             }
         }
     }
@@ -339,5 +341,98 @@ fn removing_consecutive_rows_preserves_one_group_separator_and_all_comments() ->
         assert_eq!(out, expected);
         receipt(&text, &out, &request)?;
     }
+    Ok(())
+}
+
+#[test]
+fn nested_comments_survive_or_prevent_update_and_removal() -> Result<()> {
+    let source = format!(
+        "schema_version = 1\n{}labels = [\n '# text', # keep rationale\n 'b',\n]\n",
+        row("one")
+    );
+    let original = audit(&source)?.rows.remove("one").context("missing row")?;
+    let mut after = original.clone();
+    after.insert("labels".into(), Value::Array(vec![]));
+    for target in [Some(after), None] {
+        let request = delta(vec![change(Some(original.clone()), target)])?;
+        assert!(reconcile(&source, &request).is_err());
+    }
+    let plain = source.replace(" # keep rationale", "");
+    let remove = delta(vec![change(Some(original), None)])?;
+    let removed = reconcile(&plain, &remove)?;
+    receipt(&plain, &removed, &remove)?;
+    assert_eq!(source_surfaces(&source)?.1, ["# keep rationale"]);
+    assert!(source_surfaces(&plain)?.1.is_empty());
+    Ok(())
+}
+
+#[test]
+fn metadata_cannot_escape_its_row_or_disappear_in_json() -> Result<()> {
+    let row = row("one");
+    let nested = format!("schema_version = 1\n{row}[suppressions.extra]\ndetail = 'private'\n");
+    let before = audit(&nested)?.rows.remove("one").context("missing row")?;
+    let request = delta(vec![change(Some(before), None)])?;
+    assert!(reconcile(&nested, &request).is_err());
+    Ok(())
+}
+
+#[test]
+fn nonfinite_metadata_never_becomes_json_null() -> Result<()> {
+    let row = row("one");
+    for value in ["inf", "[-inf]", "{ more = [nan] }"] {
+        let invalid = format!("schema_version = 1\n{row}extra = {value}\n");
+        assert!(audit(&invalid).is_err(), "{value}");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_ledger_directory_cannot_replace_another_checkouts_bytes() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = scratch("linked")?;
+    let other = root.join("other");
+    fs::create_dir(&other)?;
+    let dest = other.join("suppressions.toml");
+    fs::write(&dest, "untouched")?;
+    let local = root.join(".ripr");
+    symlink(&other, &local)?;
+    let result = replace_checked(&local.join("suppressions.toml"), "untouched", "new", || {
+        Ok(())
+    });
+    let bytes = fs::read_to_string(&dest)?;
+    fs::remove_dir_all(root)?;
+    assert!(result.is_err());
+    assert_eq!(bytes, "untouched");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn swapped_directory_before_rename_does_not_touch_the_replacement() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = scratch("redirected")?;
+    let local = root.join(".ripr");
+    let prior = root.join("prior");
+    let other = root.join("other");
+    for dir in [&local, &other] {
+        fs::create_dir(dir)?;
+        fs::write(dir.join("suppressions.toml"), "original")?;
+    }
+    // Even matching source and pending bytes in the other tree cannot
+    // redirect the rename or error cleanup across checkouts.
+    let decoy = other.join(format!(".ripr-ledger-{}.pending", std::process::id()));
+    fs::write(&decoy, "new")?;
+    let result = replace_checked(&local.join("suppressions.toml"), "original", "new", || {
+        fs::rename(&local, &prior)?;
+        symlink(&other, &local)?;
+        Ok(())
+    });
+    assert!(result.is_err());
+    for dir in [&other, &prior] {
+        assert_eq!(regular_text(&dir.join("suppressions.toml"))?, "original");
+    }
+    assert_eq!(regular_text(&decoy)?, "new");
+    fs::remove_dir_all(root)?;
     Ok(())
 }
