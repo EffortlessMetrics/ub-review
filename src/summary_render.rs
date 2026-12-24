@@ -86,6 +86,45 @@ pub(crate) fn plan_lane_model_display(plan: &Plan, lane_id: &str) -> Option<Stri
         .map(|lane| lane.model_display.clone())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct SummaryRun {
+    pub(crate) run_pass: String,
+    dry_run: bool,
+}
+
+/// Events append across retries. Only a finish after the latest start can
+/// make its terminal files eligible for reconstruction. A later successful
+/// retry supersedes an interrupted one, even on an unchanged revision.
+pub(crate) fn latest_completed_summary_run(out: &Path) -> Result<SummaryRun> {
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Boundary {
+        RunStarted {
+            payload: SummaryRun,
+        },
+        RunFinished,
+        #[serde(other)]
+        Other,
+    }
+
+    let events = std::io::BufReader::new(File::open(out.join("events.ndjson"))?);
+    let mut active = None;
+    let mut finished = None;
+    for event in serde_json::Deserializer::from_reader(events).into_iter::<Boundary>() {
+        match event? {
+            Boundary::RunStarted { payload } => {
+                active = Some(payload);
+                finished = None;
+            }
+            Boundary::RunFinished => {
+                finished = Some(active.take().context("run_finished without run_started")?);
+            }
+            Boundary::Other => {}
+        }
+    }
+    finished.context("no run_finished for the latest run_started")
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SummaryPhase {
     Plan,
@@ -899,6 +938,21 @@ impl RecordedEvidence {
                 result.to_ascii_uppercase(),
                 self.model_disposition().unwrap_or("unknown")
             ));
+            if let Some(coverage) = self.sensor_coverage {
+                let action = if coverage.completed() == 0
+                    && latest_completed_summary_run(out).is_ok_and(|run| run.dry_run)
+                {
+                    " Dry run. Run the checks on this revision before relying on this review."
+                } else if coverage.required_completed < coverage.required_total {
+                    " Inspect missing or failed checks in the sensor table."
+                } else {
+                    ""
+                };
+                text.push_str(&format!(
+                    "- Required sensors completed `{}/{}`.{action}\n",
+                    coverage.required_completed, coverage.required_total
+                ));
+            }
         } else if self.gate_result.is_some() {
             text.push_str("- Recorded evidence unavailable. Check the gate and terminal records for conflicting or missing fields.\n");
         } else {

@@ -1011,3 +1011,166 @@ fn draft_summary_leads_with_revision_bound_evidence_before_legacy_enforcement() 
     fs::write(&path, original)?;
     Ok(())
 }
+
+#[test]
+fn interrupted_same_commit_retry_does_not_borrow_the_previous_run() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("retry", "", false)?;
+    let gate_path = out.join("review/gate_outcome.json");
+    let previous_gate = fs::read(&gate_path)?;
+    let portfolio = out.join("review/proof_portfolio.json");
+    if portfolio.is_file() {
+        fs::rename(
+            &portfolio,
+            fixture.temp.path().join("original-portfolio.json"),
+        )?;
+    }
+    fs::create_dir(&portfolio)?;
+    let config = fixture.temp.path().join("retry.toml");
+    write_file(
+        &config,
+        &format!("{CONFIG}\n[gate]\nreview_forward = true\n"),
+    )?;
+    let failure = run_expect_failure(
+        fixture.temp.path(),
+        BIN,
+        &[
+            "run",
+            "--root",
+            path_str(&fixture.repo)?,
+            "--config",
+            path_str(&config)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&out)?,
+            "--dry-run",
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--mode",
+            "intelligent-ci",
+            "--no-github-summary",
+        ],
+    )?;
+    assert!(
+        failure.contains("clear previous proof portfolio"),
+        "{failure}"
+    );
+    let summary_path = out.join("running-summary.md");
+    let preliminary = fs::read_to_string(&summary_path)?;
+    assert!(!preliminary.contains("Compatibility Gate"));
+    let error = run_expect_failure(
+        fixture.temp.path(),
+        BIN,
+        &["summary", "--run-dir", path_str(&out)?],
+    )?;
+    assert!(error.contains("incomplete run"), "{error}");
+    assert_eq!(fs::read_to_string(&summary_path)?, preliminary);
+    assert_eq!(fs::read(&gate_path)?, previous_gate);
+    fs::remove_dir(&portfolio)?;
+    let completed = fixture.packet("retry", "", false)?;
+    assert!(fixture.summary(&completed)?.contains("Compatibility Gate"));
+    Ok(())
+}
+
+#[test]
+fn recorded_sensor_counts_and_dry_run_are_visible_before_compatibility() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("coverage-headline", "", false)?;
+    let gate_path = out.join("review/gate_outcome.json");
+    let gate = read_json(&gate_path)?;
+    let required = &gate["sensor_coverage"]["required_total"];
+    for summary in [
+        fs::read_to_string(out.join("running-summary.md"))?,
+        fixture.summary(&out)?,
+    ] {
+        let line = summary
+            .find(&format!("Required sensors completed `0/{required}`"))
+            .context("missing coverage at verdict")?;
+        assert!(
+            line < summary
+                .find("Compatibility Gate")
+                .context("missing compatibility")?
+        );
+        assert!(
+            summary.contains(
+                "Dry run. Run the checks on this revision before relying on this review."
+            )
+        );
+    }
+    let events = out.join("events.ndjson");
+    let original = fs::read_to_string(&events)?;
+    let active = original.replace(r#""dry_run":true"#, r#""dry_run":false"#);
+    assert_ne!(active, original);
+    fs::write(&events, active)?;
+    let mut partial = gate;
+    partial["sensor_coverage"] = serde_json::json!({
+        "required_total":4,"required_completed":2, "optional_total":0, "optional_completed":0,
+        "skipped":1,"failed":1,"timed_out":0
+    });
+    fs::write(&gate_path, serde_json::to_vec(&partial)?)?;
+    let summary = fixture.summary(&out)?;
+    assert!(
+        summary.contains("Required sensors completed `2/4`"),
+        "{summary}"
+    );
+    assert!(!summary.contains("Dry run. Run the checks"));
+    for key in [
+        "gate_result",
+        "analysis_result",
+        "publication_result",
+        "model_coverage",
+        "sensor_coverage",
+    ] {
+        partial.as_object_mut().context("gate object")?.remove(key);
+    }
+    fs::write(&gate_path, serde_json::to_vec(&partial)?)?;
+    let legacy = fixture.summary(&out)?;
+    assert!(!legacy.contains("Required sensors completed"));
+    Ok(())
+}
+
+#[test]
+fn unresolved_latest_run_cannot_overwrite_the_retained_summary() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("run-boundary", "", false)?;
+    let events = out.join("events.ndjson");
+    let original = fs::read_to_string(&events)?;
+    let summary = out.join("running-summary.md");
+    let before = fs::read(&summary)?;
+    let original_pass = read_json(&out.join("resolved-plan.json"))?["run_pass"].clone();
+    let start = serde_json::json!({"kind":"run_started", "payload":{"run_pass":original_pass,"dry_run":true}});
+    let finish = serde_json::json!({"kind":"run_finished", "payload":{}});
+    for broken in [
+        String::new(),
+        format!("{finish}\n"),
+        format!("{original}{start}\n"),
+        format!("{original}{finish}\n"),
+        format!("{original}{{\"kind\":"),
+        format!(
+            "{original}{{\"kind\":\"run_started\",\"payload\":{{\"dry_run\":false,\"run_pass\":\"wrong\"}}}}\n{finish}\n"
+        ),
+    ] {
+        fs::write(&events, broken)?;
+        let error = run_expect_failure(
+            fixture.temp.path(),
+            BIN,
+            &["summary", "--run-dir", path_str(&out)?],
+        )?;
+        assert!(
+            error.contains("events.ndjson") && error.contains("recover"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&summary)?, before);
+    }
+    fs::write(&events, original)?;
+    assert_eq!(fixture.summary(&out)?.as_bytes(), before);
+    Ok(())
+}

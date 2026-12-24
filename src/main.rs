@@ -4577,6 +4577,19 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     let plan = plan.with_run_lanes(&args)?;
     lane_packets::integrity::check_lane_output(&args.review.out)?;
     print_plan(&plan, &box_state);
+    // A retry may have the same revision as a complete packet. Mark the new
+    // attempt before changing its plan, even if publication later fails.
+    let event_log = Arc::new(EventLog::open(&args.review.out.join("events.ndjson"))?);
+    let mut run_loop_tracker = RunLoopTracker::new();
+    event_log.append(
+        "run_started",
+        serde_json::json!({"base": args.review.base, "head": args.review.head, "profile": plan.profile_name, "dry_run": args.dry_run, "run_pass": run_pass.key(), "sensor_phases": args.sensor_phases.key()}),
+    )?;
+
+    fs::write(
+        args.review.out.join("running-summary.md"),
+        "# UB Review Packet\n\nRun in progress or interrupted. No current verdict is available.\n",
+    )?;
     write_plan_artifacts(
         &args.review.out,
         &config,
@@ -4600,13 +4613,6 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     let sensor_task_ledger =
         SensorTaskLedger::initialize(&revision_ref, &plan, args.dry_run, &run_started)?;
     let proof_task_ledger = ProofTaskLedger::new(sensor_task_ledger.recorder());
-
-    let event_log = Arc::new(EventLog::open(&args.review.out.join("events.ndjson"))?);
-    let mut run_loop_tracker = RunLoopTracker::new();
-    event_log.append(
-        "run_started",
-        serde_json::json!({"base": args.review.base, "head": args.review.head, "profile": plan.profile_name, "dry_run": args.dry_run, "run_pass": run_pass.key(), "sensor_phases": args.sensor_phases.key()}),
-    )?;
 
     let evidence_loop = start_run_loop(
         &event_log,
@@ -4761,7 +4767,14 @@ fn cmd_summary(args: SummaryArgs) -> Result<()> {
     let summary = match phase.run_pass.as_str() {
         "plan-default" => render_plan_summary(&args.run_dir, &plan, &diff)?,
         "opened" | "reopened" | "ready_for_review" | "synchronize" | "pull_request_other"
-        | "manual" => render_summary(&args.run_dir, &plan, &diff)?,
+        | "manual" => {
+            let run = latest_completed_summary_run(&args.run_dir)
+                .with_context(|| format!("incomplete run in events.ndjson; {recovery}"))?;
+            if run.run_pass != phase.run_pass {
+                bail!("events.ndjson run_pass differs from resolved-plan.json; {recovery}");
+            }
+            render_summary(&args.run_dir, &plan, &diff)?
+        }
         _ => bail!(
             "unsupported or unresolved run_pass in {}; {recovery}",
             phase_path.display()
