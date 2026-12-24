@@ -8054,6 +8054,82 @@ def require_model_coverage_explanation(model: dict, terminal: dict, reasons: lis
         fail(f"gate outcome model-coverage: reason disagrees with {expected} disposition: {actual_reasons!r}")
 
 
+def require_code_result(outcome: dict, terminal: dict) -> str:
+    """Check the pre-delivery verdict against its own evidence counters.
+
+    A visible finding can come from a model. Only demonstrated failures
+    take precedence over missing proof in the code result. In particular
+    this must work before and after a real post, even with a pass conclusion.
+    """
+    reasons = outcome["not_proven_reasons"]
+    coverage = outcome["sensor_coverage"]
+    model = outcome["model_coverage"]
+    proof = outcome["required_proof"]
+    planner = outcome.get("planner_required_proofs", {"total": 0, "proven": 0, "unproven": 0})
+    if not isinstance(planner, dict) or any(
+        type(planner.get(key)) is not int or planner[key] < 0
+        for key in ("total", "proven", "unproven")
+    ):
+        fail("gate outcome planner_required_proofs counts are invalid")
+    pending = planner["unproven"]
+    if planner["total"] != planner["proven"] + pending:
+        fail("gate outcome planner_required_proofs counts do not add up")
+
+    # The coverage buckets combine required and optional sensors. Only a
+    # required loss without a demonstrated failure is an unreported sensor.
+    required = coverage["required_total"]
+    lost = required - coverage["required_completed"]
+    reported = [r for r in reasons if r.startswith("required-sensor-coverage:")]
+    unreported = 0
+    if reported:
+        match = re.fullmatch(
+            rf"required-sensor-coverage: ([1-9][0-9]{{0,18}}) of {required} required sensors "
+            rf"could not report \(timed_out={coverage['timed_out']}, skipped={coverage['skipped']}\)",
+            reported[0],
+        )
+        if len(reported) != 1 or match is None:
+            fail("gate outcome required-sensor-coverage: reason disagrees with coverage")
+        unreported = int(match.group(1))
+    demonstrated = lost - unreported
+    if not 0 <= demonstrated <= coverage["failed"]:
+        fail("gate outcome required-sensor-coverage: count disagrees with failed sensors")
+
+    blackout = (required + coverage["optional_total"] > 0
+                and coverage["required_completed"] + coverage["optional_completed"] == 0)
+    obligations = {
+        "terminal-state:": (terminal.get("status") == "failed-to-review", "the run ended `failed-to-review` "),
+        "required-proof:": (proof["skipped"] > 0,
+            f"{proof['skipped']} of {proof['matched']} required proof requests produced no passing receipt"),
+        "required-planner-proof:": (pending > 0,
+            f"{pending} of {planner['total']} required planner proof tasks ended without a satisfying receipt;"),
+        "instrument-coverage:": (blackout,
+            f"no sensor produced usable evidence ({required + coverage['optional_total']} planned, "
+            f"failed={coverage['failed']}, timed_out={coverage['timed_out']}, skipped={coverage['skipped']})"),
+    }
+    for token, (needed, text) in obligations.items():
+        found = [r for r in reasons if r.startswith(token)]
+        if len(found) != int(needed) or (found and not found[0].startswith(f"{token} {text}")):
+            fail(f"gate outcome {token} reason disagrees with evidence counts")
+    missing = (unreported > 0 or any(needed for needed, _ in obligations.values())
+               or (model["lanes_total"] > 0 and model["lanes_usable"] == 0))
+    finding = outcome["conclusion"] == "fail" or proof["failed"] > 0 or demonstrated > 0
+    if finding and outcome["analysis_result"] != "findings":
+        fail("gate outcome demonstrated failure was omitted from findings")
+    if missing and outcome["analysis_result"] not in {"findings", "not_proven"}:
+        fail("gate outcome reports sufficient evidence with unmet obligations")
+    if not missing and outcome["analysis_result"] == "not_proven":
+        fail("gate outcome reports unproven analysis without an unmet obligation")
+    if outcome["conclusion"] == "inconclusive" or (missing and not finding):
+        expected = "not_proven"
+    elif finding:
+        expected = "finding"
+    else:
+        expected = "pass"
+    if outcome.get("code_gate_result") != expected:
+        fail(f"gate outcome code_gate_result disagrees with evidence, expected {expected!r}")
+    return expected
+
+
 def require_gate_result_separation(outcome: dict, terminal: dict) -> None:
     """#839: analysis, publication, and gate results are separate facts, and the
     packet may not let one launder another. Insufficient evidence can never read
@@ -8164,7 +8240,10 @@ def require_gate_result_separation(outcome: dict, terminal: dict) -> None:
     # model-only findings stay non-blocking because model output never feeds the
     # deterministic verdict.
     conclusion = outcome.get("conclusion")
-    if publication in {"failed", "not_proven"}:
+    if any(key in outcome for key in ("code_gate_result", "prepared_delivery", "delivery_result")):
+        code = require_code_result(outcome, terminal)
+        expected = {"not_proven" if publication in {"failed", "not_proven"} else code}
+    elif publication in {"failed", "not_proven"}:
         expected = {"not_proven"}
     elif conclusion == "fail":
         expected = {"finding"}
@@ -14749,6 +14828,42 @@ def self_test_gate_result_separation_contract() -> None:
 
     # A genuinely clean, complete run.
     require_gate_outcome(write_root(outcome(), terminal()))
+
+    # A real post settles delivery only. Visible model findings must not
+    # replace missing proof, or erase a demonstrated deterministic finding.
+    state = terminal(inline_comments=1)
+    missing = "required-proof: 1 of 1 required proof requests produced no passing receipt"
+    posted = outcome(
+        analysis_result="findings", publication_result="posted",
+        code_gate_result="not_proven", gate_result="not_proven",
+        required_proof={"matched": 1, "passed": 0, "failed": 0, "skipped": 1},
+        not_proven_reasons=[missing],
+    )
+    require_gate_outcome(write_root(posted, state))
+    require_gate_outcome(write_root(dict(
+        posted, code_gate_result="finding", gate_result="finding",
+        required_proof={"matched": 2, "passed": 0, "failed": 1, "skipped": 1},
+        not_proven_reasons=[missing.replace("1 of 1", "1 of 2")],
+    ), state))
+    for name, updates, diagnostic in [
+        ("post upgrades code", {"gate_result": "pass"}, "require one of"),
+        ("both planes upgraded", {"gate_result": "pass", "code_gate_result": "pass"},
+         "code_gate_result"),
+        ("hidden behind pending post", {"publication_result": "not_proven",
+         "code_gate_result": "pass"}, "code_gate_result"),
+        ("forged finding", {"code_gate_result": "finding"}, "code_gate_result"),
+        ("removed obligation", {"not_proven_reasons": ["publication: pending"]},
+         "required-proof:"),
+        ("invented obligation", {"required_proof": outcome()["required_proof"]},
+         "required-proof:"),
+        ("wrong denominator", {"not_proven_reasons": [missing.replace("1 of 1", "1 of 3")]},
+         "required-proof:"),
+        ("duplicate reason", {"not_proven_reasons": [missing] * 2}, "required-proof:"),
+    ]:
+        expect_self_test_failure(
+            name, diagnostic,
+            lambda: require_gate_outcome(write_root(dict(posted, **updates), state)),
+        )
 
     # Legacy packets can lack terminal counters. Compare every counter that exists.
     require_model_coverage_sources({}, {}, {})

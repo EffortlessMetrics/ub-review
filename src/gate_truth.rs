@@ -397,7 +397,9 @@ pub(crate) fn build_gate_truth(input: GateTruthInput<'_>) -> GateTruth {
     let publication_unproven = matches!(publication_result, "failed" | "not_proven");
     let code_gate_result = if input.conclusion == "fail" {
         "finding"
-    } else if analysis_result == "not_proven" {
+    } else if analysis_not_proven && !deterministic_finding {
+        // Review findings have display precedence in analysis_result. They
+        // cannot supply missing required proofs or sensor observations.
         "not_proven"
     } else if input.conclusion == "inconclusive" {
         if not_proven_reasons
@@ -721,6 +723,84 @@ mod tests {
             truth.not_proven_reasons,
             ["publication: grouped review is prepared but delivery is not confirmed"]
         );
+    }
+
+    #[test]
+    fn prepared_review_finding_never_satisfies_an_unproven_obligation() {
+        let plan = test_plan(vec![planned_sensor("tokmd", true)]);
+        let mut terminal = test_terminal_state("needs-reviewer-attention");
+        terminal.model_lanes = 1;
+        terminal.usable_model_lanes = 1;
+        terminal.inline_comments = 1;
+        terminal.reviewer_value_present = true;
+        terminal.review_payload_status = "prepared".to_owned();
+        for missing_policy in [false, true] {
+            for missing_planner in [false, true] {
+                for failed in [false, true] {
+                    let count = GateRequiredProofCounts {
+                        matched: 1 + usize::from(failed),
+                        passed: usize::from(!missing_policy),
+                        skipped: usize::from(missing_policy),
+                        failed: usize::from(failed),
+                    };
+                    let accounting = PlannerRequiredProofAccounting {
+                        denominator: crate::gate::PLANNER_REQUIRED_PROOF_DENOMINATOR.to_owned(),
+                        gate_required_requests: 0,
+                        total: 1,
+                        proven: usize::from(!missing_planner),
+                        unproven: usize::from(missing_planner),
+                        unproven_tasks: Vec::new(),
+                    };
+                    let result = build_gate_truth(GateTruthInput {
+                        plan: &plan,
+                        terminal_state: &terminal,
+                        sensor_issues: &[],
+                        model_issues: &[],
+                        reasons: &[],
+                        required_proof: count,
+                        planner_required_proofs: Some(&accounting),
+                        conclusion: "pass",
+                    });
+                    assert_eq!(result.analysis_result, "findings");
+                    assert_eq!(result.gate_result, "not_proven");
+                    assert_eq!(result.publication_result, "not_proven");
+                    let expected = if failed {
+                        "finding"
+                    } else if missing_policy || missing_planner {
+                        "not_proven"
+                    } else {
+                        "pass"
+                    };
+                    assert_eq!(
+                        result.code_gate_result, expected,
+                        "missing policy={missing_policy} planner={missing_planner} failed={failed}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_material_findings_do_not_restore_missing_sensor_evidence() {
+        let plan = test_plan(vec![planned_sensor("tokmd", true)]);
+        let mut terminal = test_terminal_state("needs-reviewer-attention");
+        terminal.model_lanes = 1;
+        terminal.usable_model_lanes = 1;
+        terminal.substantive_summary_only_findings = 1;
+        terminal.reviewer_value_present = true;
+        terminal.review_payload_status = "prepared".to_owned();
+        for (status, expected) in [("timed_out", "not_proven"), ("failed", "finding")] {
+            let result = truth(
+                &plan,
+                &terminal,
+                &[sensor_issue("tokmd", status)],
+                &[],
+                &[],
+                "pass",
+            );
+            assert_eq!(result.analysis_result, "findings");
+            assert_eq!(result.code_gate_result, expected);
+        }
     }
 
     #[test]

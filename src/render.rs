@@ -511,9 +511,12 @@ fn push_confirmed_findings<'a>(text: &mut String, comments: impl Iterator<Item =
 /// findings sent inline. Reply-only delivery has no review container.
 /// Recognize the complete renderer output, never a free-form decision or
 /// an additional body-only item. Suggestions are fenced on the wire only.
-pub(crate) fn repeats_inline_findings(body: &str, comments: &[GitHubReviewComment]) -> bool {
+fn inline_finding_prefix<'a>(
+    body: &'a str,
+    comments: &[GitHubReviewComment],
+) -> Option<(String, &'a str)> {
     if comments.is_empty() {
-        return false;
+        return None;
     }
     let mut rendered = String::new();
     push_pr_decision(
@@ -525,11 +528,30 @@ pub(crate) fn repeats_inline_findings(body: &str, comments: &[GitHubReviewCommen
             current_proof_failure: false,
         }),
     );
+    let decision = rendered.clone();
     push_confirmed_findings(
         &mut rendered,
         comments.iter().map(|comment| comment.body.as_str()),
     );
-    body == rendered
+    body.strip_prefix(&rendered).map(|rest| (decision, rest))
+}
+
+pub(crate) fn repeats_inline_findings(body: &str, comments: &[GitHubReviewComment]) -> bool {
+    inline_finding_prefix(body, comments).is_some_and(|(_, rest)| rest.is_empty())
+}
+
+/// Keep the decision and every other item when the complete rendered inline
+/// prefix is independently accounted for by the confirmed comments.
+pub(crate) fn without_rendered_inline_findings(
+    body: &str,
+    comments: &[GitHubReviewComment],
+) -> Option<String> {
+    let (mut result, rest) = inline_finding_prefix(body, comments)?;
+    if !rest.is_empty() && !rest.starts_with("\n## ") {
+        push_pr_section_heading(&mut result, "## Confirmed findings");
+    }
+    result.push_str(rest);
+    Some(result)
 }
 
 /// Open a PR-body section, separated from the previous one by exactly one

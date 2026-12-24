@@ -19,6 +19,10 @@ the receipt-only path.
 
 The gate keeps an independent `code_gate_result`. Post never re-evaluates
 the code, alters coverage, invokes a model or selects work during finalization.
+Review findings can coexist with missing evidence. A material model finding
+leaves a missing required proof, planner obligation or sensor result
+`not_proven` even after successful publication. A demonstrated deterministic
+failure remains a finding.
 The compatibility projection `gate_result` is `not_proven` for failed or
 unproven publication. It otherwise reports the frozen code projection. The
 Action publishes these fields after post, including a tolerated failure.
@@ -62,7 +66,9 @@ using a fresh output directory is a safe automatic retry strategy.
    A missing response commit needs native head confirmation. An explicit
    response commit must match independently. Planned, confirmed, prepared and
    receipted comment counts must agree, including zero for summary-only reviews.
-   Response bodies and pending state must match when supplied. Replies
+   A supplied submit body must match the wire text. Creation must agree with
+   the pending state when supplied. For grouped reviews, remove an exact
+   compiler-rendered inline prefix once and retain the decision and other items. Replies
    require exact source threads and matching coordinates when supplied.
    A single physical comment ID cannot satisfy multiple planned comments.
    Two matches for the same delivery require reconciliation. A reply-only
@@ -98,6 +104,7 @@ using a fresh output directory is a safe automatic retry strategy.
 ```sh
 cargo test --locked --bin ub-review -- post_command::publication_tests github_delivery::tests gate_truth::tests
 cargo test --locked --test cli -- run_and_post_keep_current_publication_separate_from_code action_exposes_publication
+cargo test --locked --test archive_advisory_run
 ```
 
 The CLI test creates two local commits. A loopback provider returns an

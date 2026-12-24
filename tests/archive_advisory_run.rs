@@ -47,6 +47,62 @@ mod oracle {
         Ok(())
     }
 
+    /// Compare the entire frozen source, including any future fields, while
+    /// allowing only the #959 publication projection to be finalized.
+    pub(crate) fn frozen_source(gate: &Value) -> Result<Vec<u8>> {
+        let mut retained = gate.clone();
+        let object = retained.as_object_mut().context("gate object")?;
+        for key in [
+            "publication_result",
+            "gate_result",
+            "delivery_result",
+            "delivery_attempt",
+            "delivery_reason",
+            "delivery_receipt_sha256",
+            "delivery_review_sha256",
+        ] {
+            object.remove(key);
+        }
+        object
+            .get_mut("not_proven_reasons")
+            .and_then(Value::as_array_mut)
+            .context("gate reasons")?
+            .retain(|reason| {
+                !reason
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("publication:"))
+            });
+        serde_json::to_vec(&retained).context("serialize frozen gate source")
+    }
+
+    #[test]
+    fn campaign_only_allows_publication_to_change() -> Result<()> {
+        let before = json!({
+            "code_gate_result":"not_proven", "analysis_result":"findings",
+            "not_proven_reasons":["required-proof: missing","publication: pending"],
+            "prepared_delivery":{"kind":"prepared","sha256":"input"},
+            "publication_result":"not_proven","delivery_result":"prepared",
+        });
+        let mut posted = before.clone();
+        posted["publication_result"] = json!("posted");
+        posted["delivery_result"] = json!("confirmed");
+        posted["not_proven_reasons"] = json!(["required-proof: missing"]);
+        unchanged(&frozen_source(&before)?, &frozen_source(&posted)?)?;
+        for field in [
+            "code_gate_result",
+            "analysis_result",
+            "prepared_delivery",
+            "future",
+        ] {
+            let mut drift = posted.clone();
+            drift[field] = json!("changed");
+            ensure!(unchanged(&frozen_source(&before)?, &frozen_source(&drift)?).is_err());
+        }
+        posted["not_proven_reasons"] = json!([]);
+        ensure!(unchanged(&frozen_source(&before)?, &frozen_source(&posted)?).is_err());
+        Ok(())
+    }
+
     /// The mismatched-identity specimen is exactly the submitted-state
     /// response with the foreign review id. A response sharing either the
     /// real id (987) or the pending state is not identity-negative evidence,
@@ -351,7 +407,8 @@ mod campaign {
     use wait_timeout::ChildExt;
 
     use super::oracle::{
-        checked_result, packet_corruption_verdict, require_identity_negative_control, unchanged,
+        checked_result, frozen_source, packet_corruption_verdict,
+        require_identity_negative_control, unchanged,
     };
     use crate::cli_lock::cli_subprocess_test_lock;
 
@@ -455,9 +512,9 @@ elif url == 'https://github.invalid/repos/example/repo/pulls/123/reviews/987/eve
     if scenario['post'] == 'error':
         status = 500; result = {'message': 'synthetic submit error'}
     elif scenario['post'] == 'mismatched':
-        result = {'id': 988, 'state': 'COMMENTED', 'body': 'synthetic submission'}
+        result = {'id': 988, 'state': 'COMMENTED', 'body': json.load(open(body_path))['body']}
     else:
-        result = {'id': 987, 'state': 'COMMENTED', 'body': 'synthetic submission'}
+        result = {'id': 987, 'state': 'COMMENTED', 'body': json.load(open(body_path))['body']}
 elif url == 'https://github.invalid/repos/example/repo/pulls/123/reviews/987' and method == 'DELETE':
     status = 204; result = {}
 else:
@@ -781,10 +838,8 @@ sys.exit(22 if status >= 400 else 0)
     /// control below rejects any single-plane drift.
     fn expected_planes(id: &str) -> Result<Value> {
         Ok(match id {
-            // Observed current contract: a run that prepares a review payload
-            // labels `publication_result: posted` from preparation alone
-            // (#959 producer label); the in-packet post then actually
-            // confirms delivery, so the label is backed by a receipt here.
+            // Only the completed in-packet post may confirm publication.
+            // The prepared-state control runs before this observation.
             "structured-finding" | "provider-fallback" => {
                 json!({"conclusion":"pass","gate_result":"pass","analysis_result":"findings","publication_result":"posted"})
             }
@@ -926,7 +981,18 @@ sys.exit(22 if status >= 400 else 0)
 
         // Case 6 prepared phase: a prepared payload must not claim delivery
         // before any post step ran.
-        if spec.id == "structured-finding" {
+        if spec.id == "structured-finding" || spec.id == "provider-fallback" {
+            checked_result(
+                &read(&out.join("review/gate_outcome.json"))?,
+                &json!({
+                    "publication_result":"not_proven", "delivery_result":"prepared",
+                    "delivery_attempt":"not_attempted", "gate_result":"not_proven"
+                }),
+            )?;
+            if spec.id == "structured-finding" {
+                // Isolated scripted controls start from a never-posted packet.
+                copy_packet(&out, &root.join("prepared-control"))?;
+            }
             ensure!(
                 !out.join("review/post-result.json").exists(),
                 "prepared payload claimed transport confirmation"
@@ -1139,7 +1205,7 @@ sys.exit(22 if status >= 400 else 0)
     /// post phase uses its own transport log so the run-phase provider
     /// denominator stays exact.
     fn in_packet_post(c: &mut Campaign, out: &Path, root: &Path) -> Result<Value> {
-        let before = fs::read(out.join("review/gate_outcome.json"))?;
+        let before = frozen_source(&read(&out.join("review/gate_outcome.json"))?)?;
         let payload = out.join("review/github-review.json");
         let transport = root.join("post-transport.json");
         let log = root.join("post-transport.ndjson");
@@ -1177,7 +1243,17 @@ sys.exit(22 if status >= 400 else 0)
             .collect::<Vec<_>>();
         let (ok, text) = c.cli(&args, &env_refs)?;
         ensure!(ok, "post failed: {text}");
-        unchanged(&before, &fs::read(out.join("review/gate_outcome.json"))?)?;
+        let after = read(&out.join("review/gate_outcome.json"))?;
+        unchanged(&before, &frozen_source(&after)?)?;
+        if payload.exists() {
+            checked_result(
+                &after,
+                &json!({
+                    "publication_result":"posted", "delivery_result":"confirmed",
+                    "delivery_attempt":"attempted", "delivery_reason":"current_revision_confirmed"
+                }),
+            )?;
+        }
         let receipt_path = review_dir.join("post-result.json");
         if !receipt_path.exists() {
             let error_receipt = review_dir.join("post-error.json");
@@ -1203,7 +1279,18 @@ sys.exit(22 if status >= 400 else 0)
                 payload.exists()
             );
         }
-        read(&receipt_path)
+        let receipt = read(&receipt_path)?;
+        let current = read(&review_dir.join("post-current.json"))?;
+        checked_result(
+            &current["receipt"],
+            &json!({
+                "file":"post-result.json","sha256":sha(&fs::read(&receipt_path)?)
+            }),
+        )?;
+        ensure!(current["revision"] == after["revision"]);
+        ensure!(current["prepared_delivery"] == after["prepared_delivery"]);
+        ensure!(after["delivery_receipt_sha256"] == sha(&serde_json::to_vec(&receipt)?));
+        Ok(receipt)
     }
 
     /// Case 6/7 delivery failure and identity controls. Confirmed delivery
@@ -1214,8 +1301,9 @@ sys.exit(22 if status >= 400 else 0)
         let before = fs::read(packet.join("review/gate_outcome.json"))?;
         {
             let id = "post-error";
-            let root = c.root.join(id);
-            fs::create_dir(&root)?;
+            let control = c.root.join(id);
+            copy_packet(packet, &control)?;
+            let root = control.join("review");
             let transport = root.join("transport.json");
             let log = root.join("transport.ndjson");
             write(
@@ -1223,12 +1311,7 @@ sys.exit(22 if status >= 400 else 0)
                 serde_json::to_vec(&json!({"head": c.fixture_head, "post": "error"}))?,
             )?;
             let mut args = strings(&["post", "--review-json"]);
-            args.push(
-                packet
-                    .join("review/github-review.json")
-                    .display()
-                    .to_string(),
-            );
+            args.push(root.join("github-review.json").display().to_string());
             args.extend(strings(&["--out"]));
             args.push(root.display().to_string());
             args.extend(strings(&[
@@ -1249,6 +1332,18 @@ sys.exit(22 if status >= 400 else 0)
             let (ok, text) = c.cli(&args, &env)?;
             ensure!(!ok, "{id} unexpected post exit: {text}");
             unchanged(&before, &fs::read(packet.join("review/gate_outcome.json"))?)?;
+            let failed_gate = read(&root.join("gate_outcome.json"))?;
+            unchanged(
+                &frozen_source(&serde_json::from_slice(&before)?)?,
+                &frozen_source(&failed_gate)?,
+            )?;
+            checked_result(
+                &failed_gate,
+                &json!({
+                    "publication_result":"failed","delivery_result":"failed","delivery_attempt":"attempted",
+                    "gate_result":"not_proven"
+                }),
+            )?;
             let receipt = read(&root.join("post-error.json"))?;
             checked_result(
                 &receipt,
@@ -1300,19 +1395,17 @@ sys.exit(22 if status >= 400 else 0)
                 "delivery_transaction": transaction,
                 "transport_log_sha256": sha(calls.as_bytes()),
                 "public_payload_sha256": sha(&fs::read(packet.join("review/github-review.json"))?),
-                "deterministic_bytes_unchanged": true
+                "frozen_gate_source_unchanged": true
             });
             println!("campaign scenario {id}: {}", c.scenarios[id]);
             c.receipt("running", None)?;
         }
 
-        // Negative identity control (case 7): the CLI still accepts a
-        // submitted response carrying a foreign review id; the campaign
-        // oracle refuses to count that acceptance as identity-negative
-        // evidence unless the specimen is exactly the mismatched submitted
-        // state, and the production identity authority remains #1317.
-        let mismatch = c.root.join("mismatched-identity");
-        fs::create_dir(&mismatch)?;
+        // Case 7 observes the exact contradictory response, a rejected
+        // strict command, and the absence of any confirmation or cleanup.
+        let control = c.root.join("mismatched-identity");
+        copy_packet(packet, &control)?;
+        let mismatch = control.join("review");
         let transport = mismatch.join("transport.json");
         let log = mismatch.join("transport.ndjson");
         write(
@@ -1320,12 +1413,7 @@ sys.exit(22 if status >= 400 else 0)
             serde_json::to_vec(&json!({"head": c.fixture_head, "post": "mismatched"}))?,
         )?;
         let mut args = strings(&["post", "--review-json"]);
-        args.push(
-            packet
-                .join("review/github-review.json")
-                .display()
-                .to_string(),
-        );
+        args.push(mismatch.join("github-review.json").display().to_string());
         args.extend(strings(&["--out"]));
         args.push(mismatch.display().to_string());
         args.extend(strings(&[
@@ -1344,24 +1432,50 @@ sys.exit(22 if status >= 400 else 0)
             ("CAMPAIGN_TRANSPORT_LOG", log.display().to_string()),
         ];
         let (accepted, text) = c.cli(&args, &env)?;
-        ensure!(
-            accepted,
-            "mismatched identity observation changed; refresh the pinned control: {text}"
-        );
-        let receipt = read(&mismatch.join("post-result.json"))?;
-        require_identity_negative_control(&receipt["response"])?;
+        ensure!(!accepted, "mismatched review identity was accepted: {text}");
+        ensure!(!mismatch.join("post-result.json").exists());
+        let receipt = read(&mismatch.join("post-error.json"))?;
+        checked_result(
+            &receipt,
+            &json!({
+                "status":"failed","error_kind":"invalid_delivery_id","failure_stage":"network_post",
+                "failure_tolerated":false, "payload_written":true
+            }),
+        )?;
+        let submitted = read(&mismatch.join("post-stdout.json"))?;
+        require_identity_negative_control(&submitted)?;
         unchanged(&before, &fs::read(packet.join("review/gate_outcome.json"))?)?;
+        let failed_gate = read(&mismatch.join("gate_outcome.json"))?;
+        unchanged(
+            &frozen_source(&serde_json::from_slice(&before)?)?,
+            &frozen_source(&failed_gate)?,
+        )?;
+        checked_result(
+            &failed_gate,
+            &json!({
+                "publication_result":"failed","delivery_result":"failed","delivery_attempt":"attempted",
+                "delivery_reason":"invalid_delivery_id","gate_result":"not_proven"
+            }),
+        )?;
         let pending = read(&mismatch.join("pending-review-stdout.json"))?;
-        checked_result(&pending, &json!({"id":987}))?;
+        checked_result(&pending, &json!({"id":987, "state":"PENDING"}))?;
+        ensure!(submitted["id"] != pending["id"]);
+        let transaction = read(&mismatch.join("delivery-transaction.json"))?;
+        checked_result(
+            &transaction,
+            &json!({"state":"failed","cleanup":{"status":"not_attempted"}}),
+        )?;
+        ensure!(transaction["failure"]["stage"] == "submission");
         ensure!(
-            receipt["response"]["id"] != pending["id"],
-            "mismatch control did not actually mismatch the pending identity"
+            !calls_rows(&log)?
+                .iter()
+                .any(|row| row["method"] == "DELETE")
         );
         c.scenarios["mismatched-identity"] = json!({
             "status": "observed_current_contract",
-            "legacy_cli_accepted": true,
+            "cli_rejected": true,
             "campaign_identity_oracle_rejected": true,
-            "post_receipt_sha256": sha(&fs::read(mismatch.join("post-result.json"))?),
+            "post_receipt_sha256": sha(&fs::read(mismatch.join("post-error.json"))?),
             "transport_log_sha256": sha(fs::read_to_string(&log)?.as_bytes())
         });
         println!(
@@ -1448,7 +1562,7 @@ sys.exit(22 if status >= 400 else 0)
             }
             c.receipt("running", None)?;
         }
-        if let Err(error) = posts(c, &c.root.join("structured-finding/packet")) {
+        if let Err(error) = posts(c, &c.root.join("structured-finding/prepared-control")) {
             failures.push(format!("posts: {error:#}"));
         }
         ensure!(

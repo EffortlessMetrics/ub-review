@@ -96,7 +96,7 @@ corrupted copy must fail with exactly the gate-schema denial
 pins that predicate against success, unrelated denials, extra denials and
 chatter).
 
-## Pinned controls on current main
+## Pinned source controls
 
 - Observed and asserted result planes (all seven packets verified by the
   ordinary packet verifier; a deliberately corrupted copy of the structured
@@ -105,10 +105,13 @@ chatter).
   `gate_outcome.terminal_status` and `review/terminal_state.json`):
   - `structured-finding`, `provider-fallback`: conclusion `pass`, gate
     `pass`, analysis `findings`, publication `posted`, terminal
-    `needs-reviewer-attention`. The `posted` label is the producer's
-    prepare-time label (#959): the run labels it from payload preparation
-    alone, and in this campaign the label is backed by a real confirmed
-    in-packet post with an `ok` receipt.
+    `needs-reviewer-attention`. Both start with `delivery_result=prepared`
+    and `publication_result=not_proven`. The post command in the same packet
+    must confirm the matching review ID, response and current receipt before
+    publication can report `posted`. The campaign compares the canonical
+    bytes of the frozen gate source across delivery, excluding only the
+    publication fields and their reasons documented in
+    [the publication contract](POST_PUBLICATION.md).
   - `provider-outage`, `missing-key`: conclusion `pass`, gate
     `not_proven`, analysis `not_proven`, publication `not_proven`; terminal
     state `failed-to-review`.
@@ -131,19 +134,20 @@ chatter).
   exactly two (preflight plus one lane call).
 - Case 2 discriminator: the fallback scenario's lane receipt names provider
   `opencode-go`, status `ok`, with `fallback_from` naming `minimax`.
-- The post-error receipt on current main reports `http_status: 500`,
+- The post-error receipt reports `http_status: 500`,
   `error_kind: post_http_error`, `failure_stage: network_post` for a failed
   submit — the retained branch observed `failure_stage: unknown` with a null
-  status; current main classifies the stage, and this campaign pins the
-  current observation. The failed submit leaves the transaction
+  status. This campaign checks the current classification. The failed submit leaves the transaction
   `cleaned_up` with `cleanup: succeeded` (adapter rows: POST
   `/reviews/987/events` → 500, DELETE `/reviews/987` → 204), and the strict
   post exits nonzero.
-- The mismatched-identity control records that the CLI still accepts a
-  submitted response carrying a foreign review id (988 instead of the pending
-  987); the campaign identity oracle refuses to count that acceptance as
-  identity-negative evidence unless the specimen is exactly the mismatched
-  submitted state. Production submission identity authority remains #1317.
+- The mismatched-identity control requires strict failure when the scripted
+  submit returns review 988 for pending review 987. The raw response must
+  identify 988 in the submitted state. The corresponding error receipt must
+  name `invalid_delivery_id`. No confirmed result or cleanup request is
+  allowed. Each negative case uses a separate copy made before any simulated
+  write. These fixtures exercise independent servers. A real ambiguous
+  write requires reconciliation with its retained reservation.
 - The structured-finding prepared payload is checked before any synthetic
   post and carries no `post-result.json` at that point: a prepared payload
   is not, by itself, delivery confirmation.
@@ -161,8 +165,6 @@ chatter).
 - The campaign qualifies candidate source behavior on Linux x86_64 only;
   the platform matrix and final archive bytes/provenance remain with their
   owners (#816, retained packaging runbook).
-- The mismatched-identity acceptance is an observed producer boundary, not a
-  qualification of it.
 
 ## Local evidence, 2026-11-06
 

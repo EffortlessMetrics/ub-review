@@ -1289,33 +1289,6 @@ fn execute_reply_deliveries(
         let source_thread_id = planned
             .source_thread_id()
             .ok_or_else(|| anyhow::anyhow!("reply delivery has no source thread"))?;
-        let source = current_comments
-            .iter()
-            .filter(|comment| {
-                let id = comment.get("id").and_then(|value| {
-                    value
-                        .as_u64()
-                        .map(|id| id.to_string())
-                        .or_else(|| value.as_str().map(str::to_owned))
-                });
-                id.as_deref() == Some(source_thread_id)
-                    && comment.get("commit_id").and_then(serde_json::Value::as_str)
-                        == Some(context.exact_head_sha)
-                    && comment.get("path").and_then(serde_json::Value::as_str)
-                        == Some(planned.location().0)
-                    && comment.get("line").and_then(serde_json::Value::as_u64)
-                        == Some(u64::from(planned.location().1))
-                    && comment.get("side").and_then(serde_json::Value::as_str)
-                        == Some(planned.location().2)
-            })
-            .collect::<Vec<_>>();
-        ensure!(
-            source.len() == 1,
-            "reply source thread {} is missing, stale, or ambiguous",
-            source_thread_id
-        );
-        let comment = comment_for_planned(context.review, context.all_planned, planned)?;
-        let body = github_review_post_comment_body(comment)?;
         let source_id = source_thread_id.parse::<u64>().with_context(|| {
             format!("reply source thread {source_thread_id} is not a numeric GitHub comment id")
         })?;
@@ -1323,6 +1296,32 @@ fn execute_reply_deliveries(
             source_id > 0,
             "reply source thread must have a positive GitHub comment id"
         );
+        let mut matching = current_comments
+            .iter()
+            .filter(|comment| positive_delivery_id(&comment["id"]) == Some(source_id));
+        let source_matches = matching.next().is_some_and(|comment| {
+            comment.get("commit_id").and_then(serde_json::Value::as_str)
+                == Some(context.exact_head_sha)
+                && comment.get("path").and_then(serde_json::Value::as_str)
+                    == Some(planned.location().0)
+                && comment.get("line").and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(planned.location().1))
+                && comment.get("side").and_then(serde_json::Value::as_str)
+                    == Some(planned.location().2)
+                && comment
+                    .get("in_reply_to_id")
+                    .is_none_or(serde_json::Value::is_null)
+                && comment
+                    .get("pull_request_review_id")
+                    .is_none_or(|value| positive_delivery_id(value).is_some())
+        });
+        ensure!(
+            source_matches && matching.next().is_none(),
+            "reply source thread {} is missing, stale, or ambiguous",
+            source_thread_id
+        );
+        let comment = comment_for_planned(context.review, context.all_planned, planned)?;
+        let body = github_review_post_comment_body(comment)?;
         let payload = serde_json::json!({
             "body": body,
             "in_reply_to": source_id,
@@ -1493,6 +1492,11 @@ fn body_after_confirmed_delivery(
         .collect::<Result<Vec<_>>>()?;
     if confirmed_comments.is_empty() {
         return Ok(body.to_owned());
+    }
+    if confirmed_comments.len() == review.comments.len()
+        && let Some(filtered) = without_rendered_inline_findings(body, &review.comments)
+    {
+        return Ok(filtered);
     }
     let mut filtered = body.to_owned();
     for comment in confirmed_comments {
@@ -4240,6 +4244,40 @@ mod tests {
         let body = "## Confirmed findings\n\n- exact body\n- exact body\n- unrelated finding\n";
         let filtered = body_after_confirmed_delivery(&review, body, &planned, &planned)?;
         ensure!(filtered == "## Confirmed findings\n\n- exact body\n- unrelated finding");
+        Ok(())
+    }
+
+    #[test]
+    fn submitted_review_removes_only_the_exact_rendered_inline_prefix() -> Result<()> {
+        let (mut review, _) = delivery_review();
+        review.comments[0].body = "[tests] The A | B path skips the guard".to_owned();
+        review.comments[0].suggestion = Some("    protect();".to_owned());
+        let graph = graph_for("src/lib.rs", 12, "inline", HEAD);
+        let planned = build_planned_deliveries(&review, HEAD, Some(&graph))?;
+        let decision =
+            "## Decision\n\n- Needs reviewer attention before upstream: findings remain.\n";
+        let heading = "\n## Confirmed findings\n\n";
+        let bullet = "- The A \\| B path skips the guard.\n";
+        for (rest, retained) in [
+            ("", String::new()),
+            (
+                "- Separate contract finding.\n",
+                format!("{heading}- Separate contract finding.\n"),
+            ),
+            (bullet, format!("{heading}{bullet}")),
+            (
+                "\n## Test proof\n\n- Separate test result.\n",
+                "\n## Test proof\n\n- Separate test result.\n".to_owned(),
+            ),
+        ] {
+            let body = format!("{decision}{heading}{bullet}{rest}");
+            let filtered = body_after_confirmed_delivery(&review, &body, &planned, &planned)?;
+            assert_eq!(filtered, format!("{decision}{retained}"));
+            assert_eq!(
+                body_after_confirmed_delivery(&review, &body, &[], &planned)?,
+                body
+            );
+        }
         Ok(())
     }
 

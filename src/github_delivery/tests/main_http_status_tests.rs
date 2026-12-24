@@ -418,6 +418,13 @@ fn direct_publication_case(case: &str, retry: bool) -> Result<(bool, String, ser
     }
     let mut listed = vec![serde_json::json!({"id":123,"commit_id":HEAD,
         "path":"src/lib.rs","line":12,"side":"RIGHT","body":"prior finding"})];
+    if case == "duplicate_source" || case == "unrelated_source" {
+        let id = if case == "duplicate_source" { 123 } else { 124 };
+        listed.push(
+            serde_json::json!({"id":id, "path":"src/unrelated.rs", "commit_id":HEAD,
+            "line":9, "side":"RIGHT","body":"unrelated"}),
+        );
+    }
     if retry {
         listed.push(reply.clone());
         if case == "conflicting_id" {
@@ -432,8 +439,9 @@ fn direct_publication_case(case: &str, retry: bool) -> Result<(bool, String, ser
     };
     let result =
         execute_pending_review_delivery_with_transport(&args, &review, &payload, &mut transport);
-    assert_eq!(transport.sends.len(), usize::from(retry));
-    assert_eq!(transport.send_attempts, usize::from(!retry));
+    let write = !retry && case != "duplicate_source";
+    assert_eq!(transport.sends.len(), usize::from(!write));
+    assert_eq!(transport.send_attempts, usize::from(write));
     let path = args.out.join("delivery-retry-decisions.json");
     let rows = if path.exists() {
         serde_json::from_slice(&fs::read(path)?)?
@@ -561,6 +569,15 @@ fn publication_regression_pull_number_must_match_when_supplied() -> Result<()> {
             fetch_pull_head(&mut transport, "http://scripted", "owner/repo", 42, "token");
         assert_eq!(response.is_ok(), expected);
         assert_eq!(transport.send_attempts, 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn reply_source_identity_must_be_unique_before_delivery() -> Result<()> {
+    for (case, allowed) in [("unrelated_source", true), ("duplicate_source", false)] {
+        let (success, _, _) = direct_publication_case(case, false)?;
+        assert_eq!(success, allowed);
     }
     Ok(())
 }
