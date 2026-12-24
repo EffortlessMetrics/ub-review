@@ -74,6 +74,8 @@ impl ReceiptArtifact {
 pub(crate) struct ProofTaskLedger {
     recorder: TaskLedgerRecorder,
     state: Arc<Mutex<ProofTaskLedgerState>>,
+    admitted_base: Option<String>,
+    dirty_at_admission: bool,
 }
 
 #[derive(Default)]
@@ -219,7 +221,39 @@ impl ProofTaskLedger {
         Self {
             recorder,
             state: Arc::new(Mutex::new(ProofTaskLedgerState::default())),
+            admitted_base: None,
+            dirty_at_admission: false,
         }
+    }
+
+    /// Retain the immutable base and checkout facts for the broker alongside
+    /// the revision reference. Diff labels can move during execution.
+    pub(crate) fn for_run(
+        recorder: TaskLedgerRecorder,
+        admission: &crate::RevisionAdmission,
+    ) -> Result<Self> {
+        let identity = admission.validate()?;
+        ensure!(
+            &identity.revision_ref() == recorder.revision(),
+            "proof ledger revision differs from admission"
+        );
+        Ok(Self {
+            admitted_base: Some(identity.base_commit().to_owned()),
+            dirty_at_admission: admission.worktree_dirty,
+            ..Self::new(recorder)
+        })
+    }
+
+    pub(crate) fn admitted_base(&self) -> Option<&str> {
+        self.admitted_base.as_deref()
+    }
+
+    pub(crate) fn reviewed_commit(&self) -> &str {
+        &self.recorder.revision().reviewed_commit
+    }
+
+    pub(crate) fn dirty_at_admission(&self) -> bool {
+        self.dirty_at_admission
     }
 
     /// Publish the replay-verified shared TaskLedger stream.

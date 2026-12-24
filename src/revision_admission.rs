@@ -548,6 +548,19 @@ impl RevisionAdmission {
     }
 }
 
+/// Executing tasks reads the checkout. Resolve HEAD independently of the
+/// requested diff, even for a different commit with an identical tree.
+/// Planning and a trusted-base dry run inspect objects without this premise.
+pub(crate) fn require_execution_checkout(root: &Path, reviewed_commit: &str) -> Result<()> {
+    let actual = git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let actual = actual.trim();
+    ensure!(
+        actual == reviewed_commit,
+        "checkout HEAD {actual} does not match reviewed commit {reviewed_commit}. Run in a worktree at the reviewed commit or use --dry-run to inspect the diff."
+    );
+    Ok(())
+}
+
 fn normalize_oid(value: &str) -> String {
     value.trim().to_ascii_lowercase()
 }

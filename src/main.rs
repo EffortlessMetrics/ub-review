@@ -4574,6 +4574,12 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     let run_pass = resolved_run_pass(args.run_pass);
     let (mut config, diff, box_state, plan, revision) =
         prepare_plan(&args.review, args.allow_heavy, &args.selectors)?;
+    if !args.dry_run {
+        revision_admission::require_execution_checkout(
+            &args.review.root,
+            &revision.reviewed_commit_oid,
+        )?;
+    }
     if trusted_diff.is_some() {
         args.review.base = diff.base.clone();
         args.review.head = diff.head.clone();
@@ -4615,7 +4621,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         .context("admitted revision reference")?;
     let sensor_task_ledger =
         SensorTaskLedger::initialize(&revision_ref, &plan, args.dry_run, &run_started)?;
-    let proof_task_ledger = ProofTaskLedger::new(sensor_task_ledger.recorder());
+    let proof_task_ledger = ProofTaskLedger::for_run(sensor_task_ledger.recorder(), &revision)?;
 
     let event_log = Arc::new(EventLog::open(&args.review.out.join("events.ndjson"))?);
     let mut run_loop_tracker = RunLoopTracker::new();

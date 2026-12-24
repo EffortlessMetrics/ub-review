@@ -77,40 +77,49 @@ impl CargoWitness {
         if head.argv != base.argv || head.env != base.env {
             return None;
         }
-        let [cargo, test, rest @ ..] = head.argv.as_slice() else {
-            return None;
-        };
-        if cargo != "cargo" || test != "test" {
-            return None;
-        }
-        let mut args = rest.iter().map(String::as_str);
-        let mut target = None;
-        while let Some(arg) = args.next() {
-            match arg {
-                "--offline" | "--locked" | "--frozen" => (),
-                "--test" if target.is_none() => target = Some(args.next()?),
-                "--" => break,
-                arg if arg.starts_with("--test=") && target.is_none() => {
-                    target = arg.strip_prefix("--test=");
-                }
-                arg if !arg.starts_with('-') => (),
-                _ => return None,
-            }
-        }
-        let target = target?;
-        if target.is_empty()
-            || !target
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-        {
-            return None;
-        }
+        let target = changed_integration_target(head, diff)?;
         let (path, _) = cases.first()?;
-        (path == &format!("tests/{target}.rs")
-            && cases.iter().all(|(harness, _)| harness == path)
-            && diff.changed_files.contains(path))
-        .then_some(path)
+        (path == target && cases.iter().all(|(harness, _)| harness == path)).then_some(path)
     }
+}
+
+fn changed_integration_target<'a>(
+    spec: &ProofCommandSpec,
+    diff: &'a DiffContext,
+) -> Option<&'a str> {
+    let [cargo, test, rest @ ..] = spec.argv.as_slice() else {
+        return None;
+    };
+    if cargo != "cargo" || test != "test" {
+        return None;
+    }
+    let mut args = rest.iter().map(String::as_str);
+    let mut target = None;
+    while let Some(arg) = args.next() {
+        match arg {
+            "--offline" | "--locked" | "--frozen" => (),
+            "--test" if target.is_none() => target = Some(args.next()?),
+            "--" => break,
+            arg if arg.starts_with("--test=") && target.is_none() => {
+                target = arg.strip_prefix("--test=");
+            }
+            arg if !arg.starts_with('-') => (),
+            _ => return None,
+        }
+    }
+    let target = target?;
+    if target.is_empty()
+        || !target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    let name = format!("tests/{target}.rs");
+    diff.changed_files
+        .iter()
+        .find(|p| **p == name)
+        .map(String::as_str)
 }
 
 // Parse standard uncolored libtest output conservatively. Cargo may run
@@ -310,13 +319,24 @@ where
             )?);
             continue;
         }
-        if profile.limits.tests == 0 {
+        let refusal = if profile.limits.tests == 0 {
+            Some("profile allows zero focused test leases".to_owned())
+        } else if changed_integration_target(&proof_task_command_spec(&task, "head"), diff)
+            .is_some()
+        {
+            inputs::require_reviewed_inputs(root, &diff.head, task_ledger)
+                .err()
+                .map(|error| format!("unverified Cargo test checkout: {error:#}"))
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
             leases.push(focused_test_resource_lease(
                 &task,
                 budget,
                 lease_budget,
                 "absent",
-                "profile allows zero focused test leases",
+                &reason,
             ));
             if let Some(ledger) = task_ledger {
                 ledger.decline_command(
@@ -327,7 +347,7 @@ where
                         execution_phase,
                     ),
                     TaskNonExecutionDisposition::Refused,
-                    "profile allows zero focused test leases",
+                    &reason,
                 )?;
             }
             receipts.push(skipped_focused_proof_receipt(
@@ -335,7 +355,7 @@ where
                 diff,
                 &task,
                 "skipped_profile",
-                "profile allows zero focused test leases",
+                &reason,
             )?);
             continue;
         }
@@ -542,7 +562,8 @@ where
         .iter()
         .any(|arg| arg == "--test" || arg.starts_with("--test="))
     {
-        inputs::snapshot(root, Some(&diff.head))
+        let reviewed = task_ledger.map_or(diff.head.as_str(), ProofTaskLedger::reviewed_commit);
+        inputs::snapshot(root, Some(reviewed))
     } else {
         None
     };
@@ -588,10 +609,22 @@ where
     }
 
     let base_spec = proof_task_command_spec(task, "base-plus-tests");
+    let cargo_integration = head_witness.changed_integration_test(&head_spec, &base_spec, diff);
+    // The head command can outlive a fetch or branch update. Never resolve
+    // mutable labels again when choosing the patch or the actual base.
+    let pinned = cargo_integration
+        .and(task_ledger)
+        .and_then(|ledger| Some((ledger.admitted_base()?, ledger.reviewed_commit())))
+        .filter(|&(base, head)| diff.base != base || diff.head != head)
+        .map(|(base, head)| DiffContext {
+            base: base.to_owned(),
+            head: head.to_owned(),
+            ..diff.clone()
+        });
     let request = BasePlusTestsRequest {
-        diff,
+        diff: pinned.as_ref().unwrap_or(diff),
         proof_id: Some(&task.id),
-        cargo_integration: head_witness.changed_integration_test(&head_spec, &base_spec, diff),
+        cargo_integration,
     };
     let base_root = match prepare_base_plus_tests(root, out, request) {
         Ok(path) => path,

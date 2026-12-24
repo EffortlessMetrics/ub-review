@@ -13,6 +13,63 @@ use common::*;
 mod lanes;
 
 #[test]
+fn run_identifies_the_actual_checkout_before_executing_the_plan() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    let config = temp.path().join("config.toml");
+    write_file(&config, "[review]\ngithub_summary = false\n")?;
+    let out = temp.path().join("packet");
+    let bin = env!("CARGO_BIN_EXE_ub-review");
+    run(&repo, "git", &["branch", "reviewed"])?;
+    // A clean checkout can differ from the requested review even if
+    // both trees are equal. A later fix may exist only in this checkout.
+    for different_tree in [false, true] {
+        if different_tree {
+            write_file(
+                &repo.join("src/lib.rs"),
+                "pub fn answer() -> usize { 43 }\n",
+            )?;
+            run(&repo, "git", &["add", "src/lib.rs"])?;
+        }
+        run(
+            &repo,
+            "git",
+            &["commit", "--allow-empty", "-m", "unreviewed"],
+        )?;
+        let args = [
+            "run",
+            "--root",
+            path_str(&repo)?,
+            "--config",
+            path_str(&config)?,
+            "--base",
+            "reviewed~1",
+            "--head",
+            "reviewed",
+            "--out",
+            path_str(&out)?,
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--no-github-summary",
+        ];
+        let log = run_expect_failure(temp.path(), bin, &args)?;
+        assert!(log.contains("does not match reviewed commit"), "{log}");
+        assert!(!out.join("plan.json").exists());
+        if different_tree {
+            let mut inspect = args.to_vec();
+            inspect.push("--dry-run");
+            run(temp.path(), bin, &inspect)?;
+            assert!(out.join("input/revision-admission.json").is_file());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn summary_reports_unavailable_review_receipt() -> Result<()> {
     let _cli_subprocess_guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;

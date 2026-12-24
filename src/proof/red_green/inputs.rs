@@ -79,6 +79,64 @@ fn dep_file(root: &Path, target: &str, diagnostics: &str) -> Result<PathBuf> {
     Ok(root.join(regular_path(root, &format!("{exe}.d"))?))
 }
 
+/// Cargo compiles production dependencies separately from the test harness.
+/// A clean checkout at some *other* commit could therefore pass a test for
+/// a repair which is entirely absent from the reviewed commit.
+pub(super) fn require_reviewed_inputs(
+    root: &Path,
+    revision: &str,
+    ledger: Option<&crate::ProofTaskLedger>,
+) -> Result<()> {
+    let selected = git_text_owned(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ],
+    )?;
+    let reviewed = selected.trim();
+    if let Some(ledger) = ledger {
+        ensure!(
+            !ledger.dirty_at_admission(),
+            "dirty checkout at admission. Run the integration proof in a clean worktree."
+        );
+        ensure!(
+            reviewed == ledger.reviewed_commit(),
+            "reviewed revision moved after admission"
+        );
+    }
+    crate::revision_admission::require_execution_checkout(root, reviewed)?;
+    // The packet and target directory can be untracked by now. The
+    // admission covers pre-existing dirt. Check tracked drift again just
+    // before the grant, including staged changes and submodule changes.
+    // Status can report a clean checkout for a modified production module
+    // marked assume-unchanged or skip-worktree. Sparse checkouts are outside
+    // this bounded comparison. Never include the file list in diagnostics.
+    let tracked = git_text_owned(root, &["ls-files", "-z", "-v"])?;
+    ensure!(
+        tracked
+            .split_terminator('\0')
+            .all(|row| row.starts_with("H ")),
+        "Cargo comparison requires fully tracked inputs without hidden index entries"
+    );
+    let changed = git_text_owned(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    ensure!(
+        changed.is_empty(),
+        "tracked checkout changed before the Cargo integration proof"
+    );
+    Ok(())
+}
+
 /// Pin both source trees before the corresponding commands. A test can
 /// refresh a fixture (or even the index) after rustc consumed the old bytes.
 pub(super) fn snapshot(root: &Path, revision: Option<&str>) -> Option<String> {
@@ -238,6 +296,61 @@ mod tests {
             assert_eq!(record["selection_sha256"], crate::sha256_hex(b"{}"));
         }
         result
+    }
+
+    #[test]
+    fn changed_integration_tests_require_the_admitted_checkout_before_launch() -> Result<()> {
+        let worktree = tempfile::tempdir()?;
+        let root = worktree.path();
+        git_text_owned(root, &["init", "-q"])?;
+        fs::write(root.join("lib.rs"), "baseline")?;
+        git_text_owned(root, &["add", "lib.rs"])?;
+        let commit = || {
+            git_text_owned(
+                root,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "checkout",
+                ],
+            )
+        };
+        commit()?;
+        let oid = git_text_owned(root, &["rev-parse", "HEAD"])?;
+        let oid = oid.trim();
+        let mut admission = crate::admit_revision(root, oid, oid, None, &[], "")?;
+        let admitted = crate::RevisionRef::from_admission(&admission);
+        let recorder = crate::TaskLedgerRecorder::new(&admitted, &std::time::Instant::now())?;
+        admission.worktree_dirty = true;
+        let dirty = crate::ProofTaskLedger::for_run(recorder.clone(), &admission)?;
+        assert!(require_reviewed_inputs(root, oid, Some(&dirty)).is_err());
+        admission.worktree_dirty = false;
+        let clean = crate::ProofTaskLedger::for_run(recorder, &admission)?;
+        assert_eq!(clean.admitted_base(), Some(oid));
+        require_reviewed_inputs(root, "HEAD", Some(&clean))?;
+        for (set, clear) in [
+            ("--assume-unchanged", "--no-assume-unchanged"),
+            ("--skip-worktree", "--no-skip-worktree"),
+        ] {
+            git_text_owned(root, &["update-index", set, "lib.rs"])?;
+            assert!(require_reviewed_inputs(root, oid, Some(&clean)).is_err());
+            git_text_owned(root, &["update-index", clear, "lib.rs"])?;
+        }
+        fs::write(root.join("lib.rs"), "changed")?;
+        assert!(require_reviewed_inputs(root, oid, Some(&clean)).is_err());
+        git_text_owned(root, &["add", "lib.rs"])?;
+        assert!(require_reviewed_inputs(root, oid, Some(&clean)).is_err());
+        commit()?;
+        assert!(require_reviewed_inputs(root, oid, Some(&clean)).is_err());
+        assert!(require_reviewed_inputs(root, "HEAD", Some(&clean)).is_err());
+        Ok(())
     }
 
     #[test]

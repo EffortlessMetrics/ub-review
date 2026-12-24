@@ -9687,10 +9687,16 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
     # without a run admission remains limited to its published observations.
     admission = root / "input/revision-admission.json"
     reviewed_tree = None
+    expected_pair = receipt["base"], receipt["head"]
     if admission.exists() or admission.is_symlink():
-        canonical = obj(read("input/revision-admission.json")).get("identity_canonical")
-        _canonical_revision_sides(canonical)
-        reviewed_tree = canonical.split("\n")[4].partition(" ")[2]
+        admitted = obj(read("input/revision-admission.json"))
+        canonical = admitted.get("identity_canonical")
+        _, _, reviewed = _canonical_revision_sides(canonical)
+        lines = canonical.split("\n")
+        reviewed_tree = lines[4].partition(" ")[2]
+        expected_pair = lines[2].removeprefix("base=").partition(" ")[0], reviewed
+        if marked and admitted.get("worktree_dirty") is not False:
+            fail("cargo comparison requires clean admission")
         try:
             paths = sorted(set(read("input/changed-files.txt").decode("utf-8").split("\n")))
         except UnicodeDecodeError:
@@ -9752,7 +9758,7 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
             selection = obj(bound(directory + "base-plus-tests-selection.json", record, "selection_sha256"))
             if (selection.get("schema") != "ub-review.base_plus_tests_selection.v1"
                     or selection.get("proof_id") != receipt["id"]
-                    or any(selection.get(k) != receipt[k] for k in ("base", "head"))
+                    or (selection.get("base"), selection.get("head")) != expected_pair
                     or selection.get("refusal") is not None
                     or selection.get("cargo_integration") not in (None, target)):
                 fail("cargo comparison selection mismatch")
@@ -12122,7 +12128,7 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
     canonical = (f"ub-review.revision-identity.v1\nsemantics=candidate_head\nbase={'a'*40} {'c'*40}\n"
                  f"head={'b'*40} {'d'*40}\nreviewed={'b'*40} {'d'*40}\nmerge=-\n"
                  f"changed_paths={digest}\ndiff={'e'*64}\n")
-    write_self_test_json(admission / "revision-admission.json", {"identity_canonical": canonical})
+    write_self_test_json(admission / "revision-admission.json", {"identity_canonical": canonical, "worktree_dirty": False})
     check = lambda: require_proof_receipt_schema(root, current)
     expect_self_test_failure("stripped comparison", "comparison inputs missing", check)
     patch = base / "base-plus-tests.patch"
@@ -12182,7 +12188,12 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
         bind(original, invalid)
         require_proof_receipt_schema(root, missing)
         expect_self_test_failure("mismatched compiler input", "matching completed cases", check)
-    for field, value in [("head", "f" * 40), ("proof_id", "other"), ("refusal", "refused")]:
+    bind(original, original)
+    require_proof_receipt_schema(root, dict(current, base="moving", head="HEAD"))
+    write_self_test_json(admission / "revision-admission.json", {"identity_canonical": canonical, "worktree_dirty": True})
+    expect_self_test_failure("dirty checkout", "clean admission", check)
+    write_self_test_json(admission / "revision-admission.json", {"identity_canonical": canonical, "worktree_dirty": False})
+    for field, value in [("base", "moving"), ("head", "f" * 40), ("proof_id", "other"), ("refusal", "refused")]:
         bind(original, original, dict(selection, **{field: value}))
         expect_self_test_failure("foreign selection", "selection mismatch", check)
     for name in ["../outside", ".git/config", "tests//file", "tests/a/./b"]:

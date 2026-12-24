@@ -177,6 +177,10 @@ const CHANGED_PATHS_DOMAIN: &str = "ub-review.revision-identity.changed-paths.v1
 const DIFF_DIGEST_DOMAIN: &str = "ub-review.revision-identity.diff.v1";
 
 impl RevisionIdentity {
+    pub(crate) fn base_commit(&self) -> &str {
+        self.base.commit_oid()
+    }
+
     /// Delivery names the candidate head even when the reviewed object is a merge.
     pub(crate) fn candidate_head_commit(&self) -> &str {
         self.head.commit_oid()

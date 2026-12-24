@@ -220,6 +220,16 @@ When the patch has content, `patch_sha256` identifies the adjacent
 `base-plus-tests.patch`. A refused patch supplies no test verdict.
 The copies immediately under `proof/` describe only the last selection.
 
+Before executing a run, the CLI checks that the checkout is at the admitted
+reviewed commit, including the reviewed merge when applicable. Use
+`--dry-run` to inspect an earlier diff without executing its proof plan.
+For a changed, explicitly named Cargo integration target the broker
+refuses a dirty admission. It checks again before granting a lease for
+a moved ref, another checkout, tracked changes or hidden index entries.
+The broker selects the patch and creates the temporary worktree from
+the admitted base and reviewed commit IDs. A fetch during the head
+command cannot change which baseline the comparison uses.
+
 The general selector still runs first. A mixed Rust module can prevent
 a safe unit-test transplant even when the selected command runs a separate
 Cargo integration binary. The broker can retry selection for a single
@@ -237,6 +247,11 @@ in `cargo-test-inputs.json`. The command's `cargo_test_inputs_sha256`
 binds that record. The base record binds the raw selection by
 `selection_sha256`, which in turn binds the selected patch. The verifier
 checks those bytes against the proof ID, base, head and changed paths.
+A captured record also binds the pre-command Git tree and both raw
+output streams. The reader verifies the admitted head tree and which
+test binary Cargo ran. The base tree is a snapshot of the applied
+index, taken before any test can rewrite a fixture. Patches above
+4 MiB cannot be reconciled and withhold proof.
 The input record discards raw environment values and machine paths.
 A conditional module, computed include or file read at compile
 time can pull expectations from outside the three trees. If the inputs
