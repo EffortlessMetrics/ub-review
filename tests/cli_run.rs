@@ -119,6 +119,7 @@ fn trusted_diff_run_uses_base_root_and_explicit_objects() -> Result<()> {
     )?;
     write_file(&repo.join(".ub-review.toml"), "review_profile = \"safe\"\n")?;
     write_file(&repo.join("scripts/reviewer.sh"), "echo safe\n")?;
+    write_file(&repo.join("src/tick`name.rs"), "// before\n")?;
     run(&repo, "git", &["init"])?;
     run(
         &repo,
@@ -151,6 +152,7 @@ fn trusted_diff_run_uses_base_root_and_explicit_objects() -> Result<()> {
         &repo.join("src/lib.rs"),
         "pub fn answer() -> usize { 42 }\n",
     )?;
+    write_file(&repo.join("src/tick`name.rs"), "// after\n")?;
     run(&repo, "git", &["add", "."])?;
     let changed = git_output(&["diff", "--cached", "--name-only", "--no-renames", "HEAD"])?;
     let patch = git_output(&["diff", "--cached", "--binary", "--no-renames", "HEAD"])?;
@@ -233,9 +235,36 @@ fn trusted_diff_run_uses_base_root_and_explicit_objects() -> Result<()> {
     assert_eq!(diff["head"], head_sha);
     assert_eq!(
         diff["changed_files"],
-        serde_json::json!([".ub-review.toml", "scripts/reviewer.sh", "src/lib.rs"])
+        serde_json::json!([
+            ".ub-review.toml",
+            "scripts/reviewer.sh",
+            "src/lib.rs",
+            "src/tick`name.rs"
+        ])
     );
     assert_eq!(admission["reviewed_commit_oid"], "f".repeat(40));
+    // Feed the machine artifacts back through the actual trusted reader.
+    // The display spelling is deliberately outside its accepted alphabet.
+    let replay = temp.path().join("replay");
+    let paths = out.join("input/changed-files.txt");
+    let saved_patch = out.join("input/diff.patch");
+    let mut replay_args = args;
+    replay_args[7] = path_str(&replay)?;
+    replay_args[13] = path_str(&paths)?;
+    replay_args[15] = path_str(&saved_patch)?;
+    run(temp.path(), bin, &replay_args)?;
+    let replayed: serde_json::Value =
+        serde_json::from_slice(&fs::read(replay.join("input/revision-admission.json"))?)?;
+    for field in ["identity_canonical", "identity_digest"] {
+        assert!(admission[field].is_string(), "{field}");
+        assert_eq!(replayed[field], admission[field], "{field}");
+    }
+    assert_eq!(fs::read_to_string(paths)?, changed.trim_end_matches('\n'));
+    let pr = fs::read_to_string(out.join("input/pr.md"))?;
+    assert!(
+        pr.lines()
+            .any(|line| line == "- `\"src/tick\\x60name.rs\"`")
+    );
     let thread_context: serde_json::Value =
         serde_json::from_slice(&fs::read(out.join("review/pr_thread_context.json"))?)?;
     assert_eq!(thread_context["status"], "absent");

@@ -3,8 +3,8 @@
 
 use crate::*;
 
-// The JSON artifacts retain exact paths. Line-oriented views must keep a
-// single row per file, including names with newlines or code delimiters.
+// Markdown must keep a single row and code span per file. Its display
+// spelling is not a path for tools or for the trusted-diff reader.
 fn display_path(path: &str) -> std::borrow::Cow<'_, str> {
     if path.contains(['`', '\u{2028}', '\u{2029}']) || path.chars().any(char::is_control) {
         format!("{path:?}").replace('`', "\\x60").into()
@@ -28,7 +28,13 @@ impl DiffContext {
             if !text.is_empty() {
                 text.push('\n');
             }
-            text.push_str(&display_path(path));
+            // Keep representable paths literal for machine readers. A
+            // filename containing a line break must not inject another row.
+            if path.contains(['\r', '\n']) {
+                text.push_str(&display_path(path));
+            } else {
+                text.push_str(path);
+            }
         }
         text
     }
@@ -363,7 +369,7 @@ mod tests {
         assert_eq!(json["changed_files"], serde_json::json!(diff.changed_files));
         assert_eq!(
             diff.changed_files_text(),
-            "a.rs\ntrailing \n\"new\\n- row\"\n\"tab\\tfile\"\n\"code\\x60span\""
+            "a.rs\ntrailing \n\"new\\n- row\"\ntab\tfile\ncode`span"
         );
         assert_eq!(super::display_path("plain 雪.rs"), "plain 雪.rs");
         for name in ["a\rb", "a\u{2028}b", "a\u{2029}b", "a\u{0b}b"] {

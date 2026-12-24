@@ -14,10 +14,13 @@ receipts are separate from a prepared payload. The
 
 Use the `changed_files` array in `input/diff-context.json` or `plan.json`
 for native Git paths. A rename contributes its destination. Ordinary Git
-reviews read paths and patch bytes together and require UTF-8. The text
-list and Markdown summaries escape control characters, line separators
-and backticks so that one file occupies one row. Avoid parsing those
-display forms to recover filenames.
+reviews read paths and patch bytes together and require UTF-8.
+`input/changed-files.txt` preserves single-line filenames literally,
+including tabs and backticks, for automation and trusted-diff replay.
+Filenames containing CR or LF cannot round-trip through the line format.
+Their rows are escaped to prevent extra entries. Read JSON for lossless
+paths in that case. Markdown also escapes other controls, Unicode line
+separators and backticks so each filename occupies one code span.
 
 ## Preview and choose review lanes
 
