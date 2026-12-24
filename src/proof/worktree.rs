@@ -45,12 +45,30 @@ pub(crate) struct BasePlusTestsSelection {
     pub(crate) patch: String,
 }
 
+/// The command's observed harness narrows only the test transplant. The
+/// admitted diff and all proof, task and gate identities remain unchanged.
+#[derive(Clone, Copy)]
+pub(crate) struct BasePlusTestsRequest<'a> {
+    pub(crate) diff: &'a DiffContext,
+    pub(crate) cargo_integration: Option<&'a str>,
+}
+
+impl<'a> From<&'a DiffContext> for BasePlusTestsRequest<'a> {
+    fn from(diff: &'a DiffContext) -> Self {
+        Self {
+            diff,
+            cargo_integration: None,
+        }
+    }
+}
+
 pub(crate) fn prepare_base_plus_tests_worktree(
     root: &Path,
     out: &Path,
-    diff: &DiffContext,
+    request: BasePlusTestsRequest<'_>,
 ) -> Result<PathBuf> {
-    let selection = base_plus_tests_selection(root, diff)?;
+    let diff = request.diff;
+    let selection = base_plus_tests_selection(root, request)?;
     if !selection.files.is_empty() {
         write_base_plus_tests_selection(out, &selection)?;
     }
@@ -94,11 +112,11 @@ pub(crate) fn prepare_base_plus_tests_worktree(
         fs::write(&patch_path, &selection.patch)
             .with_context(|| format!("write {}", patch_path.display()))?;
 
-        let apply_args = [
-            "apply".as_ref(),
-            "--whitespace=nowarn".as_ref(),
-            patch_path.as_os_str(),
-        ];
+        let mut apply_args = vec!["apply".as_ref(), "--whitespace=nowarn".as_ref()];
+        if request.cargo_integration.is_some() {
+            apply_args.push("--include=tests/*".as_ref());
+        }
+        apply_args.push(patch_path.as_os_str());
         if let Err(error) = git_text_owned(&worktree, &apply_args)
             .with_context(|| format!("apply test-only patch in {}", worktree.display()))
         {
@@ -107,7 +125,27 @@ pub(crate) fn prepare_base_plus_tests_worktree(
         }
     }
 
+    if let Some(target) = request.cargo_integration
+        && let Err(error) = check_integration_test(root, &worktree, &diff.head, target)
+    {
+        let _ = cleanup_base_plus_tests_worktree(root, &worktree);
+        return Err(error);
+    }
     Ok(worktree)
+}
+
+fn check_integration_test(root: &Path, base: &Path, head: &str, target: &str) -> Result<()> {
+    let expected = git_show_content(root, head, target)
+        .with_context(|| format!("read committed Cargo integration test {target}"))?;
+    for checkout in [root, base] {
+        if !checkout.join("tests").symlink_metadata()?.is_dir()
+            || !checkout.join(target).symlink_metadata()?.is_file()
+            || fs::read(checkout.join(target))? != expected.as_bytes()
+        {
+            bail!("Cargo integration test {target} differs from the reviewed file");
+        }
+    }
+    Ok(())
 }
 
 fn write_base_plus_tests_selection(out: &Path, selection: &BasePlusTestsSelection) -> Result<()> {
@@ -122,10 +160,14 @@ fn write_base_plus_tests_selection(out: &Path, selection: &BasePlusTestsSelectio
 /// Build the base+tests patch: whole sections for genuinely test-only paths,
 /// hunk-level test slices for Rust files that mix test and production changes,
 /// and a refusal when neither is safe.
-pub(crate) fn base_plus_tests_selection(
+pub(crate) fn base_plus_tests_selection<'a>(
     root: &Path,
-    diff: &DiffContext,
+    request: impl Into<BasePlusTestsRequest<'a>>,
 ) -> Result<BasePlusTestsSelection> {
+    let BasePlusTestsRequest {
+        diff,
+        cargo_integration,
+    } = request.into();
     let mut files = Vec::new();
     let mut whole_file_paths = Vec::new();
     let mut split_paths = Vec::new();
@@ -133,6 +175,15 @@ pub(crate) fn base_plus_tests_selection(
         let path = normalize_repo_path(path);
         if !is_repo_relative_path(&path) {
             files.push(excluded(&path, "path is not repo-relative"));
+        } else if let Some(target) = cargo_integration {
+            if path.starts_with("tests/") {
+                whole_file_paths.push(path);
+            } else {
+                files.push(excluded(
+                    &path,
+                    &format!("outside integration test tree for {target}"),
+                ));
+            }
         } else if is_base_plus_tests_whole_file_path(&path) {
             whole_file_paths.push(path);
         } else if path.ends_with(".rs") {
@@ -163,6 +214,11 @@ pub(crate) fn base_plus_tests_selection(
     pathspecs.extend(split_paths.iter().cloned());
     pathspecs.sort();
     pathspecs.dedup();
+    if cargo_integration.is_some() {
+        for path in &mut pathspecs {
+            path.insert_str(0, ":(literal)");
+        }
+    }
     let (patch_text, old_rev) = base_plus_tests_diff(root, diff, &pathspecs)?;
     if patch_text.trim().is_empty() {
         if !whole_file_paths.is_empty() {
@@ -181,7 +237,7 @@ pub(crate) fn base_plus_tests_selection(
 
     let parsed = match parse_unified_diff(&patch_text) {
         Ok(parsed) => parsed,
-        Err(error) if split_paths.is_empty() => {
+        Err(error) if split_paths.is_empty() && cargo_integration.is_none() => {
             // Only test-tree paths were requested, so the unparsed diff is
             // already whole-file test content and can be applied verbatim.
             for path in &whole_file_paths {
@@ -657,7 +713,7 @@ mod tests {
         let diff = diff_context(&base, &head, &["src/lib.rs"]);
         let out = tempfile::tempdir()?;
 
-        let worktree = prepare_base_plus_tests_worktree(repo.path(), out.path(), &diff)?;
+        let worktree = prepare_base_plus_tests_worktree(repo.path(), out.path(), (&diff).into())?;
         let applied = fs::read_to_string(worktree.join("src/lib.rs"))?;
 
         assert!(applied.contains("fn classifies_boundary"), "{applied}");
@@ -852,7 +908,7 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             &out.join(std::ffi::OsStr::from_bytes(b"packet-\xff"))
         };
-        let worktree = prepare_base_plus_tests_worktree(repo.path(), out, &diff)?;
+        let worktree = prepare_base_plus_tests_worktree(repo.path(), out, (&diff).into())?;
         assert_eq!(
             fs::read_to_string(worktree.join("test/js/write.test.ts"))?.replace("\r\n", "\n"),
             fs::read_to_string(repo.path().join("test/js/write.test.ts"))?
@@ -886,7 +942,7 @@ mod tests {
         let diff = diff_context(&stale_base, &head, &["src/lib.rs"]);
         let out = tempfile::tempdir()?;
 
-        let error = prepare_base_plus_tests_worktree(repo.path(), out.path(), &diff)
+        let error = prepare_base_plus_tests_worktree(repo.path(), out.path(), (&diff).into())
             .err()
             .ok_or_else(|| anyhow::anyhow!("expected the patch to fail to apply"))?;
 
@@ -930,7 +986,7 @@ mod tests {
                 .any(|path| is_base_plus_tests_whole_file_path(path))
         );
 
-        let worktree = prepare_base_plus_tests_worktree(repo.path(), out.path(), &diff)?;
+        let worktree = prepare_base_plus_tests_worktree(repo.path(), out.path(), (&diff).into())?;
 
         assert!(worktree.join("src/lib.rs").exists());
         assert!(!out.path().join("proof/base-plus-tests.patch").exists());

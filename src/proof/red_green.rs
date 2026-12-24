@@ -59,6 +59,56 @@ impl CargoWitness {
             _ => false,
         }
     }
+
+    /// Only an observed, single root integration harness permits limiting
+    /// the test transplant to tests/. Neither a request label nor a filter
+    /// proves which binary Cargo actually ran.
+    fn changed_integration_test<'a>(
+        &'a self,
+        head: &ProofCommandSpec,
+        base: &ProofCommandSpec,
+        diff: &DiffContext,
+    ) -> Option<&'a str> {
+        let Self::Cases(cases) = self else {
+            return None;
+        };
+        if head.argv != base.argv || head.env != base.env {
+            return None;
+        }
+        let [cargo, test, rest @ ..] = head.argv.as_slice() else {
+            return None;
+        };
+        if cargo != "cargo" || test != "test" {
+            return None;
+        }
+        let mut args = rest.iter().map(String::as_str);
+        let mut target = None;
+        while let Some(arg) = args.next() {
+            match arg {
+                "--offline" | "--locked" | "--frozen" => (),
+                "--test" if target.is_none() => target = Some(args.next()?),
+                "--" => break,
+                arg if arg.starts_with("--test=") && target.is_none() => {
+                    target = arg.strip_prefix("--test=");
+                }
+                arg if !arg.starts_with('-') => (),
+                _ => return None,
+            }
+        }
+        let target = target?;
+        if target.is_empty()
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return None;
+        }
+        let (path, _) = cases.first()?;
+        (path == &format!("tests/{target}.rs")
+            && cases.iter().all(|(harness, _)| harness == path)
+            && diff.changed_files.contains(path))
+        .then_some(path)
+    }
 }
 
 // Parse standard uncolored libtest output conservatively. Cargo may run
@@ -219,7 +269,7 @@ where
         &Path,
         &mut dyn FnMut(CommandProcessObservation),
     ) -> Result<CommandStatus>,
-    G: FnMut(&Path, &Path, &DiffContext) -> Result<PathBuf>,
+    G: FnMut(&Path, &Path, BasePlusTestsRequest<'_>) -> Result<PathBuf>,
 {
     let mut receipts = Vec::new();
     let mut leases = Vec::new();
@@ -416,7 +466,7 @@ where
         &Path,
         &mut dyn FnMut(CommandProcessObservation),
     ) -> Result<CommandStatus>,
-    G: FnMut(&Path, &Path, &DiffContext) -> Result<PathBuf>,
+    G: FnMut(&Path, &Path, BasePlusTestsRequest<'_>) -> Result<PathBuf>,
 {
     run_focused_red_green_proof_task_with_cleanup(
         root,
@@ -428,7 +478,7 @@ where
         task_ledger,
         execution_phase,
         runner,
-        &mut |root, out, diff| {
+        &mut |root, out, request| {
             // rustc needs a UTF-8 checkout and Cargo adds its target directory
             // to the library search path. Either setup error can look like a
             // failed assertion, so check the physical path before launching.
@@ -448,7 +498,7 @@ where
                     "Cargo cannot add this checkout to its library search path. Retry with an absolute --out that contains no path list separator (such as ':' on Unix).",
                 )?;
             }
-            prepare_base_plus_tests(root, out, diff)
+            prepare_base_plus_tests(root, out, request)
         },
         &mut cleanup_base_plus_tests_worktree,
     )
@@ -481,7 +531,7 @@ where
         &Path,
         &mut dyn FnMut(CommandProcessObservation),
     ) -> Result<CommandStatus>,
-    G: FnMut(&Path, &Path, &DiffContext) -> Result<PathBuf>,
+    G: FnMut(&Path, &Path, BasePlusTestsRequest<'_>) -> Result<PathBuf>,
     H: FnMut(&Path, &Path) -> Result<()>,
 {
     let head_spec = proof_task_command_spec(task, "head");
@@ -526,11 +576,15 @@ where
         ));
     }
 
-    let base_root = match prepare_base_plus_tests(root, out, diff) {
+    let base_spec = proof_task_command_spec(task, "base-plus-tests");
+    let request = BasePlusTestsRequest {
+        diff,
+        cargo_integration: head_witness.changed_integration_test(&head_spec, &base_spec, diff),
+    };
+    let base_root = match prepare_base_plus_tests(root, out, request) {
         Ok(path) => path,
         Err(error) => {
             let mut commands = vec![head];
-            let base_spec = proof_task_command_spec(task, "base-plus-tests");
             let patch_reason = format!("base+tests patch failed: {error:#}");
             if let Some(ledger) = task_ledger {
                 ledger.decline_command(
@@ -561,7 +615,6 @@ where
             ));
         }
     };
-    let base_spec = proof_task_command_spec(task, "base-plus-tests");
     let mut cleanup = || cleanup_base_plus_tests(root, &base_root);
     let base = run_proof_command_receipt_for_task_with_cleanup(
         &base_root,
@@ -802,6 +855,204 @@ mod tests {
             requested_by: vec!["tests".to_owned()],
             request_ids: vec!["proof-rust-001".to_owned()],
         }
+    }
+
+    #[test]
+    fn integration_scope_requires_one_observed_changed_harness_and_equal_commands() {
+        let spec = |args: &str| ProofCommandSpec {
+            argv: args.split_whitespace().map(str::to_owned).collect(),
+            env: BTreeMap::new(),
+        };
+        let diff = test_diff();
+        let harness = "tests/lib.rs";
+        let mut cases = BTreeSet::from([(harness.to_owned(), "checks".to_owned())]);
+        let witness = CargoWitness::Cases(cases.clone());
+        let valid = spec("cargo test --locked --offline --test lib checks");
+        for cmd in [
+            valid.clone(),
+            spec("cargo test --test=lib checks -- --exact"),
+        ] {
+            assert_eq!(
+                witness.changed_integration_test(&cmd, &cmd, &diff),
+                Some(harness)
+            );
+        }
+        for args in [
+            "cargo test --lib checks",
+            "cargo test checks",
+            "cargo test --test wrong",
+            "cargo test --workspace --test lib",
+            "cargo test -p other --test lib",
+            "cargo test --lib --test lib",
+            "cargo test --test lib --test lib",
+            "cargo test --test lib --all-targets",
+            "cargo test --test lib --tests",
+            "cargo test --test ../lib",
+            "cargo test -- --test lib",
+            "cargo test --test",
+            "cargo test --test=lib --test other",
+            "other test --test lib",
+        ] {
+            let cmd = spec(args);
+            assert_eq!(
+                witness.changed_integration_test(&cmd, &cmd, &diff),
+                None,
+                "{args}"
+            );
+        }
+        let mut different = valid.clone();
+        different.env.insert("DIFFERENT".into(), "1".into());
+        assert_eq!(
+            witness.changed_integration_test(&valid, &different, &diff),
+            None
+        );
+        assert_eq!(
+            witness.changed_integration_test(&valid, &spec("cargo test --test lib"), &diff),
+            None
+        );
+        cases.insert(("tests/other.rs".to_owned(), "checks".to_owned()));
+        for missing in [
+            CargoWitness::NotApplicable,
+            CargoWitness::Unproven,
+            CargoWitness::Cases(cases),
+        ] {
+            assert_eq!(
+                missing.changed_integration_test(&valid, &valid, &diff),
+                None
+            );
+        }
+        let unchanged = DiffContext {
+            changed_files: vec![],
+            ..diff
+        };
+        assert_eq!(
+            witness.changed_integration_test(&valid, &valid, &unchanged),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_cargo_integration_runs_the_changed_test_on_unmodified_base_code() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let out = tempfile::tempdir()?;
+        // Commit both a Cargo package and a failing implementation. The
+        // selected integration test and its helper exist only at the head.
+        same_file_fix_and_test_repo(root)?;
+        let commit = |message: &str| -> Result<String> {
+            run_test_command(root, "git", &["add", "-A"])?;
+            run_test_command(
+                root,
+                "git",
+                &["-c", "commit.gpgsign=false", "commit", "-m", message],
+            )?;
+            Ok(
+                git_text_owned(root, &["rev-parse".to_owned(), "HEAD".to_owned()])?
+                    .trim()
+                    .to_owned(),
+            )
+        };
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='example'\nversion='0.1.0'\nedition='2021'\n",
+        )?;
+        fs::write(root.join("src/lib.rs"), BASE_SOURCE)?;
+        let base = commit("package")?;
+        fs::create_dir_all(root.join("tests/common"))?;
+        fs::write(
+            root.join("tests/common/mod.rs"),
+            "pub const LIMIT: u8 = 10;\n",
+        )?;
+        fs::write(
+            root.join("tests/boundary.rs"),
+            "mod common;\n#[test]\nfn classifies_boundary() { assert_eq!(example::classify(common::LIMIT), \"high\"); }\n",
+        )?;
+        fs::write(root.join("src/lib.rs"), HEAD_SOURCE)?;
+        // This module mixes production code with tests, so a general
+        // base-plus-tests request must still refuse to import the file.
+        fs::write(root.join("src/mixed.rs"), HEAD_SOURCE)?;
+        let head = commit("fix and tests")?;
+        let diff = DiffContext {
+            base,
+            head,
+            changed_files: [
+                "src/lib.rs",
+                "src/mixed.rs",
+                "tests/boundary.rs",
+                "tests/common/mod.rs",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            ..test_diff()
+        };
+        let general = base_plus_tests_selection(root, &diff)?;
+        assert!(
+            general
+                .refusal
+                .as_deref()
+                .is_some_and(|s| s.contains("src/mixed.rs"))
+        );
+        let mut task = cargo_test_task();
+        let spec = ProofCommandSpec {
+            argv: [
+                "cargo",
+                "test",
+                "--offline",
+                "--test",
+                "boundary",
+                "classifies_boundary",
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            env: BTreeMap::new(),
+        };
+        task.command_specs = Some(FocusedTestCommandSpecs {
+            head: spec.clone(),
+            base_plus_tests: spec,
+        });
+        task.file = "cargo-test:boundary".to_owned();
+        let result = run_focused_red_green_proof_tasks_with_runner(
+            root,
+            out.path(),
+            &diff,
+            &Profile::default(),
+            &test_run_args(out.path().to_owned()),
+            ProofBudget {
+                max_focused_test_files: 1,
+                max_focused_tests: 1,
+                per_command_timeout_sec: 60,
+                max_total_seconds: 120,
+            },
+            vec![task],
+            None,
+            ProofExecutionPhase::ModelRequest,
+            run_command_to_files_with_spawn_observer,
+            prepare_base_plus_tests_worktree,
+        )?;
+        let receipt = result
+            .proof_receipts
+            .first()
+            .context("missing integration proof")?;
+        assert_eq!(receipt.result, "discriminating", "{receipt:?}");
+        let patch = fs::read_to_string(out.path().join("proof/base-plus-tests.patch"))?;
+        assert!(patch.contains("tests/boundary.rs") && patch.contains("tests/common/mod.rs"));
+        assert!(!patch.contains("src/lib.rs") && !patch.contains("src/mixed.rs"));
+        assert!(!out.path().join("proof-worktrees/base-plus-tests").exists());
+        fs::write(
+            root.join("tests/boundary.rs"),
+            "// changed locally after review\n",
+        )?;
+        let drift = prepare_base_plus_tests_worktree(
+            root,
+            out.path(),
+            BasePlusTestsRequest {
+                diff: &diff,
+                cargo_integration: Some("tests/boundary.rs"),
+            },
+        );
+        assert!(drift.is_err_and(|e| e.to_string().contains("differs from the reviewed file")));
+        assert!(!out.path().join("proof-worktrees/base-plus-tests").exists());
+        Ok(())
     }
 
     /// A Rust unit test that lives beside the fix it pins must come out

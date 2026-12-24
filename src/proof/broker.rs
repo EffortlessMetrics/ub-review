@@ -1215,7 +1215,7 @@ where
         &Path,
         &mut dyn FnMut(CommandProcessObservation),
     ) -> Result<CommandStatus>,
-    G: FnMut(&Path, &Path, &DiffContext) -> Result<PathBuf>,
+    G: FnMut(&Path, &Path, BasePlusTestsRequest<'_>) -> Result<PathBuf>,
     H: FnMut(
         &Path,
         &[String],
@@ -1910,7 +1910,7 @@ where
         &Path,
         &mut dyn FnMut(CommandProcessObservation),
     ) -> Result<CommandStatus>,
-    G: FnMut(&Path, &Path, &DiffContext) -> Result<PathBuf>,
+    G: FnMut(&Path, &Path, BasePlusTestsRequest<'_>) -> Result<PathBuf>,
 {
     run_focused_red_green_proof_tasks_with_runner(
         root,

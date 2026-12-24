@@ -11620,10 +11620,11 @@ index 3333333..4444444 100644
             })
         };
         let prepared_base_root = base_root.clone();
-        let mut prepare = |_root: &Path, _out: &Path, _diff: &DiffContext| -> Result<_> {
-            prepare_calls += 1;
-            Ok(prepared_base_root.clone())
-        };
+        let mut prepare =
+            |_root: &Path, _out: &Path, _request: super::BasePlusTestsRequest<'_>| -> Result<_> {
+                prepare_calls += 1;
+                Ok(prepared_base_root.clone())
+            };
 
         let receipt = super::run_focused_red_green_proof_task(
             temp.path(),
@@ -11678,10 +11679,11 @@ index 3333333..4444444 100644
                 duration_ms: 7,
             })
         };
-        let mut prepare = |_root: &Path, _out: &Path, _diff: &DiffContext| -> Result<_> {
-            prepare_calls += 1;
-            Ok(temp.path().join("base-plus-tests"))
-        };
+        let mut prepare =
+            |_root: &Path, _out: &Path, _request: super::BasePlusTestsRequest<'_>| -> Result<_> {
+                prepare_calls += 1;
+                Ok(temp.path().join("base-plus-tests"))
+            };
 
         let receipt = super::run_focused_red_green_proof_task(
             temp.path(),
@@ -11732,7 +11734,10 @@ index 3333333..4444444 100644
                 duration_ms: 7,
             })
         };
-        let mut prepare = |_root: &Path, _out: &Path, _diff: &DiffContext| -> Result<PathBuf> {
+        let mut prepare = |_root: &Path,
+                           _out: &Path,
+                           _request: super::BasePlusTestsRequest<'_>|
+         -> Result<PathBuf> {
             Err(anyhow::anyhow!("patch hunk #1 rejected for tests/cli.rs"))
         };
 
@@ -11837,7 +11842,10 @@ index 3333333..4444444 100644
             })
         };
         let prepared_base_root = base_root.clone();
-        let mut prepare = |_root: &Path, _out: &Path, _diff: &DiffContext| -> Result<PathBuf> {
+        let mut prepare = |_root: &Path,
+                           _out: &Path,
+                           _request: super::BasePlusTestsRequest<'_>|
+         -> Result<PathBuf> {
             prepare_calls += 1;
             Ok(prepared_base_root.clone())
         };
