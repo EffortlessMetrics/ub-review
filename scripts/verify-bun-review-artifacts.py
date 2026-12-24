@@ -13,6 +13,7 @@ import json
 import math
 import pathlib
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -9601,9 +9602,15 @@ def cargo_test_argv(command: dict) -> list[str]:
     env = command["env"]
     if env:
         prefix = " ".join(f"{k}={v}" for k, v in sorted(env.items())) + " "
-        if display.startswith(prefix):
-            display = display[len(prefix):]
-    return display.split()
+        if not display.startswith(prefix):
+            return []
+        display = display[len(prefix):]
+    # command_display quotes arguments containing "=" and escapes single
+    # quotes. Decode the display only. No command is evaluated here.
+    try:
+        return shlex.split(display)
+    except ValueError:
+        return []
 
 
 def named_integration_target(argv: list[str]) -> str | None:
@@ -9679,9 +9686,11 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
     # from a comparison that needed the scoped integration check. A worker
     # without a run admission remains limited to its published observations.
     admission = root / "input/revision-admission.json"
+    reviewed_tree = None
     if admission.exists() or admission.is_symlink():
         canonical = obj(read("input/revision-admission.json")).get("identity_canonical")
         _canonical_revision_sides(canonical)
+        reviewed_tree = canonical.split("\n")[4].partition(" ")[2]
         try:
             paths = sorted(set(read("input/changed-files.txt").decode("utf-8").split("\n")))
         except UnicodeDecodeError:
@@ -9709,16 +9718,34 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
         directory = f"proof/{receipt['id']}/{command['side']}/"
         record = obj(bound(directory + "cargo-test-inputs.json", command, "cargo_test_inputs_sha256"))
         expected_keys = {"inputs", "target"} | ({"selection_sha256"} if base_side else set())
+        if record.get("inputs") is not None:
+            expected_keys.update(("stdout_sha256", "stderr_sha256", "tree"))
         if set(record) != expected_keys or record["target"] != target:
             fail("wrong cargo comparison input target or shape")
         values = record["inputs"]
         if values is not None:
+            tree = record["tree"]
+            if (not isinstance(tree, str) or not re.fullmatch("[0-9a-f]{40}(?:[0-9a-f]{24})?", tree)
+                    or not tree.strip("0") or reviewed_tree is not None and (
+                        len(tree) != len(reviewed_tree) or not base_side and tree != reviewed_tree)):
+                fail("cargo comparison tree does not match admission")
+            bound(directory + "stdout.txt", record, "stdout_sha256")
+            raw = bound(directory + "stderr.txt", record, "stderr_sha256")
+            try:
+                running = [s.lstrip() for s in raw.decode("utf-8").split("\n")
+                           if s.lstrip().startswith("Running ")]
+            except UnicodeDecodeError:
+                fail("invalid cargo executable stream")
+            name = target[6:-3]
+            exe = rf"target/debug/deps/(?:{re.escape(name)}|{re.escape(name.replace('-', '_'))})-[a-fA-F0-9]{{16}}"
+            if len(running) != 1 or not re.fullmatch(rf"Running {re.escape(target)} \({exe}(?:\.exe)?\)\r?", running[0]):
+                fail("cargo executable does not match selected test")
             if not isinstance(values, dict) or target not in values:
                 fail("cargo comparison omits the selected test")
             for path, oid in values.items():
                 if (any(part in ("", ".", "..", ".git") for part in path.split("/"))
                         or "\\" in path or "\x00" in path or not isinstance(oid, str)
-                        or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid) or not oid.strip("0")):
+                        or not re.fullmatch("[0-9a-f]+", oid) or len(oid) != len(tree) or not oid.strip("0")):
                     fail("invalid cargo comparison input")
         inputs.append(values)
         if base_side:
@@ -9808,7 +9835,11 @@ def require_cargo_test_execution(root: pathlib.Path, receipt: dict,
     if result not in expected and result != "test_execution_unproven":
         return
     argv = [cargo_test_argv(record) for record in commands]
+    if not all(argv):
+        fail("cannot parse proof command display")
     if not any(tokens[:2] == ["cargo", "test"] for tokens in argv):
+        if any("cargo_test_inputs_sha256" in record for record in commands):
+            fail("cargo comparison inputs require a cargo test command")
         if result == "test_execution_unproven":
             fail("unproven Cargo execution requires a cargo test command")
         return
@@ -12021,7 +12052,7 @@ def self_test_cargo_test_execution() -> None:
         if routed_status_for_proof_receipt(missing) != "missing-evidence":
             fail("unproven Cargo execution must be missing evidence")
         head, base = (root / command["stdout"] for command in commands)
-        header = "     Running tests/api.rs (target/debug/deps/api-abc)\n"
+        header = "     Running tests/api.rs (target/debug/deps/api-0123456789abcdef)\n"
         for command in commands:
             (root / command["stderr"]).write_text(header, encoding="utf-8")
         passed = ("running 1 test\ntest api ... ok\n\ntest result: ok. 1 passed; 0 failed; "
@@ -12109,14 +12140,44 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
 
     def bind(left: dict | None, right: dict | None, decision: dict = selection) -> None:
         anchor = write(base / "base-plus-tests-selection.json", decision)
-        commands[0]["cargo_test_inputs_sha256"] = write(
-            head / "cargo-test-inputs.json", {"target": target, "inputs": left})
-        commands[1]["cargo_test_inputs_sha256"] = write(
-            base / "cargo-test-inputs.json", {"target": target, "inputs": right, "selection_sha256": anchor})
+        for command, directory, values in zip(commands, (head, base), (left, right), strict=True):
+            row = {"target": target, "inputs": values}
+            if directory == base:
+                row["selection_sha256"] = anchor
+            if values is not None:
+                row["tree"] = ("d" if directory == head else "e") * 40
+                for name in ("stdout", "stderr"):
+                    row[name + "_sha256"] = hashlib.sha256((directory / (name + ".txt")).read_bytes()).hexdigest()
+            command["cargo_test_inputs_sha256"] = write(directory / "cargo-test-inputs.json", row)
 
     original = {target: "1" * 40, "src/limit.rs": "2" * 40}
     bind(original, original)
     check()
+    for command in commands:
+        command["command"] = "cargo test --locked '--test=api'"
+    check()
+    for command in commands:
+        command["command"] = "cargo test --locked '--test=api"
+    expect_self_test_failure("broken quote", "cannot parse", check)
+    for command in commands:
+        command["command"] = "cargo test --locked --test api"
+    for directory in (head, base):
+        path = directory / "stderr.txt"
+        before = path.read_bytes()
+        path.write_bytes(before.replace(b"api-", b"other-"))
+        expect_self_test_failure("changed stderr", "digest mismatch", check)
+        bind(original, original)
+        expect_self_test_failure("wrong binary", "cargo executable", check)
+        path.write_bytes(before)
+        bind(original, original)
+        path = directory / "stdout.txt"
+        before = path.read_bytes()
+        path.write_bytes(b"\n" + before)
+        expect_self_test_failure("changed stdout", "digest mismatch", check)
+        path.write_bytes(before)
+    path = head / "cargo-test-inputs.json"
+    commands[0]["cargo_test_inputs_sha256"] = write(path, dict(json.loads(path.read_bytes()), tree="e" * 40))
+    expect_self_test_failure("wrong head snapshot", "comparison tree", check)
     for invalid in (None, {target: "1" * 40}, {target: "1" * 40, "src/limit.rs": "3" * 40}):
         bind(original, invalid)
         require_proof_receipt_schema(root, missing)

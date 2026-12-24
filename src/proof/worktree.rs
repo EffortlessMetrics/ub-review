@@ -89,6 +89,12 @@ pub(crate) fn prepare_base_plus_tests_worktree(
     if scoped {
         selection = base_plus_tests_selection(root, request)?;
     }
+    // Both packet readers cap individual comparison files at 4 MiB.
+    // Never claim a qualifying result which cannot be checked offline.
+    if request.cargo_integration.is_some() && selection.patch.len() > 4 * 1024 * 1024 {
+        selection.refusal = Some("Cargo test patch exceeds the evidence limit".to_owned());
+        selection.patch.clear();
+    }
     selection.proof_id = request.proof_id.map(str::to_owned);
     selection.patch_sha256 =
         (!selection.patch.is_empty()).then(|| sha256_hex(selection.patch.as_bytes()));

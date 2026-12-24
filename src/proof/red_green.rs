@@ -537,6 +537,15 @@ where
     H: FnMut(&Path, &Path) -> Result<()>,
 {
     let head_spec = proof_task_command_spec(task, "head");
+    let head_tree = if head_spec
+        .argv
+        .iter()
+        .any(|arg| arg == "--test" || arg.starts_with("--test="))
+    {
+        inputs::snapshot(root, Some(&diff.head))
+    } else {
+        None
+    };
     let mut head = run_proof_command_receipt_for_task(
         root,
         out,
@@ -623,10 +632,14 @@ where
             root,
             target,
             &out.join(&head.stderr),
-            Some(&diff.head),
+            head_tree.as_deref(),
+            false,
             &mut head.cargo_test_inputs_sha256,
         )
     });
+    let base_tree = request
+        .cargo_integration
+        .and_then(|_| inputs::snapshot(&base_root, None));
     let mut base_inputs = None;
     let mut base_digest = None;
     // Read dep-info only after child completion and before the temporary
@@ -643,7 +656,8 @@ where
                 &base_root,
                 target,
                 &stderr,
-                None,
+                base_tree.as_deref(),
+                true,
                 &mut base_digest,
             ));
         }
@@ -972,15 +986,20 @@ mod tests {
 
     #[test]
     fn explicit_cargo_integration_runs_the_changed_test_on_unmodified_base_code() -> Result<()> {
-        compare_integration_test(false)
+        compare_integration_test(false, false)
     }
 
     #[test]
     fn changed_external_expectation_cannot_turn_a_failure_into_a_repair() -> Result<()> {
-        compare_integration_test(true)
+        compare_integration_test(true, false)
     }
 
-    fn compare_integration_test(external: bool) -> Result<()> {
+    #[test]
+    fn updating_the_fixture_and_index_after_compilation_cannot_prove_a_repair() -> Result<()> {
+        compare_integration_test(true, true)
+    }
+
+    fn compare_integration_test(external: bool, refresh: bool) -> Result<()> {
         let repo = tempfile::tempdir()?;
         let root = repo.path();
         let out = tempfile::tempdir()?;
@@ -1027,12 +1046,18 @@ mod tests {
             root.join(helper),
             format!("pub const LIMIT: u8 = {limit};\n"),
         )?;
+        let update = if refresh {
+            r#"std::fs::write("src/test_support.rs", "pub const LIMIT: u8 = 11;\n").unwrap();
+    assert!(std::process::Command::new("git").args(["add", "src/test_support.rs"]).status().unwrap().success());"#
+        } else {
+            ""
+        };
         fs::write(
             root.join("tests/boundary.rs"),
             format!(
                 r#"{module}
 #[test]
-fn classifies_boundary() {{ assert_eq!(example::classify(common::LIMIT), "high"); }}
+fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT), "high"); }}
 "#
             ),
         )?;
@@ -1112,6 +1137,22 @@ fn classifies_boundary() {{ assert_eq!(example::classify(common::LIMIT), "high")
             assert_eq!(command.cargo_test_inputs_sha256, Some(sha256_hex(&bytes)));
             let row: serde_json::Value = serde_json::from_slice(&bytes)?;
             assert_eq!(row["target"], "tests/boundary.rs");
+            if refresh && command.side == "base-plus-tests" {
+                assert!(row["inputs"].is_null());
+                assert_eq!(receipt.result, "test_execution_unproven");
+                assert!(receipt.reason.contains("pre-command tree"), "{receipt:?}");
+                return Ok(());
+            }
+            for stream in ["stdout", "stderr"] {
+                let path = out
+                    .path()
+                    .join(&command.stderr)
+                    .with_file_name(format!("{stream}.txt"));
+                assert_eq!(
+                    row[format!("{stream}_sha256")],
+                    sha256_hex(&fs::read(path)?)
+                );
+            }
             inputs.push(
                 row["inputs"][helper]
                     .as_str()

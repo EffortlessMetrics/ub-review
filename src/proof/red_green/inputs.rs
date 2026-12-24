@@ -79,15 +79,40 @@ fn dep_file(root: &Path, target: &str, diagnostics: &str) -> Result<PathBuf> {
     Ok(root.join(regular_path(root, &format!("{exe}.d"))?))
 }
 
-fn collect(root: &Path, target: &str, stderr: &Path, head: Option<&str>) -> Result<Inputs> {
-    let root = root.canonicalize()?;
-    let stream = stderr.symlink_metadata()?;
+/// Pin both source trees before the corresponding commands. A test can
+/// refresh a fixture (or even the index) after rustc consumed the old bytes.
+pub(super) fn snapshot(root: &Path, revision: Option<&str>) -> Option<String> {
+    let oid = match revision {
+        Some(revision) => git_text_owned(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{revision}^{{tree}}"),
+            ],
+        ),
+        None => git_text_owned(root, &["write-tree"]),
+    }
+    .ok()?;
+    let oid = oid.trim();
+    (matches!(oid.len(), 40 | 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| oid.to_owned())
+}
+
+fn read_stream(path: &Path) -> Result<Vec<u8>> {
+    let stream = path.symlink_metadata()?;
     ensure!(
         stream.is_file()
             && stream.len() <= super::super::command::PROOF_COMMAND_STREAM_MAX_BYTES as u64,
         "unsupported Cargo diagnostic stream"
     );
-    let dep = dep_file(&root, target, &fs::read_to_string(stderr)?)?;
+    Ok(fs::read(path)?)
+}
+
+fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<Inputs> {
+    let root = root.canonicalize()?;
+    let dep = dep_file(&root, target, diagnostics)?;
     ensure!(dep.metadata()?.len() <= 1024 * 1024, "large Cargo dep-info");
     let info = fs::read_to_string(&dep)?;
     let sources = info
@@ -124,25 +149,23 @@ fn collect(root: &Path, target: &str, stderr: &Path, head: Option<&str>) -> Resu
         for (key, value) in chunk.iter().zip(objects.lines()) {
             inputs.insert(key.clone(), value.to_owned());
         }
-        if let Some(head) = head {
-            let mut show = vec!["--literal-pathspecs", "ls-tree", "-z", head, "--"];
-            show.extend(chunk.iter().map(String::as_str));
-            let listed = git_text_owned(&root, &show)?;
-            let mut count = 0;
-            for record in listed.split_terminator('\0') {
-                let (info, path) = record
-                    .split_once('\t')
-                    .context("invalid Cargo input entry")?;
-                let (mode, oid) = info.split_once(" blob ").context("non-blob Cargo input")?;
-                ensure!(
-                    matches!(mode, "100644" | "100755")
-                        && inputs.get(path).is_some_and(|actual| actual == oid),
-                    "Cargo input differs from the reviewed head"
-                );
-                count += 1;
-            }
-            ensure!(count == chunk.len(), "uncommitted Cargo input");
+        let mut show = vec!["--literal-pathspecs", "ls-tree", "-z", tree, "--"];
+        show.extend(chunk.iter().map(String::as_str));
+        let listed = git_text_owned(&root, &show)?;
+        let mut count = 0;
+        for record in listed.split_terminator('\0') {
+            let (info, path) = record
+                .split_once('\t')
+                .context("invalid Cargo input entry")?;
+            let (mode, oid) = info.split_once(" blob ").context("non-blob Cargo input")?;
+            ensure!(
+                matches!(mode, "100644" | "100755")
+                    && inputs.get(path).is_some_and(|actual| actual == oid),
+                "Cargo input differs from the pre-command tree"
+            );
+            count += 1;
         }
+        ensure!(count == chunk.len(), "uncommitted Cargo input");
     }
     Ok(inputs)
 }
@@ -153,12 +176,23 @@ pub(super) fn capture(
     root: &Path,
     target: &str,
     stderr: &Path,
-    head: Option<&str>,
+    tree: Option<&str>,
+    base: bool,
     digest: &mut Option<String>,
 ) -> Result<Inputs> {
-    let result = collect(root, target, stderr, head);
-    let mut record = serde_json::json!({"target":target,"inputs":result.as_ref().ok()});
-    if head.is_none() {
+    let mut record = serde_json::json!({"target":target,"inputs":null});
+    let result = (|| -> Result<Inputs> {
+        let tree = tree.context("pre-command tree unavailable")?;
+        let diagnostic_bytes = read_stream(stderr)?;
+        let stdout_bytes = read_stream(&stderr.with_file_name("stdout.txt"))?;
+        let inputs = collect(root, target, std::str::from_utf8(&diagnostic_bytes)?, tree)?;
+        record["inputs"] = serde_json::to_value(&inputs)?;
+        record["tree"] = tree.into();
+        record["stdout_sha256"] = crate::sha256_hex(&stdout_bytes).into();
+        record["stderr_sha256"] = crate::sha256_hex(&diagnostic_bytes).into();
+        Ok(inputs)
+    })();
+    if base {
         let selection = fs::read(stderr.with_file_name("base-plus-tests-selection.json"))
             .context("read Cargo base-plus-tests selection")?;
         record["selection_sha256"] = crate::sha256_hex(&selection).into();
@@ -188,7 +222,15 @@ mod tests {
         let mut digest = None;
         let selection = stderr.with_file_name("base-plus-tests-selection.json");
         fs::write(&selection, b"{}")?;
-        let result = super::capture(root, target, stderr, head, &mut digest);
+        let staged = snapshot(root, None);
+        let result = super::capture(
+            root,
+            target,
+            stderr,
+            head.or(staged.as_deref()),
+            head.is_none(),
+            &mut digest,
+        );
         let bytes = fs::read(stderr.with_file_name("cargo-test-inputs.json"))?;
         assert_eq!(digest, Some(crate::sha256_hex(&bytes)));
         if head.is_none() {
@@ -204,6 +246,7 @@ mod tests {
         let root = repo.path().canonicalize()?;
         let out = tempfile::tempdir()?;
         let stderr = out.path().join("stderr.txt");
+        fs::write(out.path().join("stdout.txt"), b"case output")?;
         let target = "tests/limit.rs";
         let exe = "target/debug/deps/limit-0123456789abcdef";
         let dep = root.join(format!("{exe}.d"));
@@ -245,6 +288,8 @@ mod tests {
         assert_eq!(record["inputs"], serde_json::to_value(&head)?);
         check(Ok(head.clone()), Some(Ok(head.clone())))?;
         fs::write(root.join("src/helper.rs"), "other")?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        git_text_owned(&root, &["add", "src/helper.rs"])?;
         assert!(capture(&root, target, &stderr, tree).is_err());
         let changed = capture(&root, target, &stderr, None)?;
         let different = check(Ok(head.clone()), Some(Ok(changed)))
