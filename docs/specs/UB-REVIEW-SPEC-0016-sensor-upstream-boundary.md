@@ -70,8 +70,8 @@ suppression entry):
 1. **Link the upstream issue** in the workaround's `reason` field (suppression
    entries, `policy/allow.toml` receipts, code comments).
 2. **Make the workaround owned** — every workaround carries an `owner` and a
-   review/expire date (suppressions: see the `non-rust-ripr-suppressions`
-   receipt's dating obligation; threshold raises: see `#585`'s pattern).
+   review and expiry date. The [expired archive](../development/RIPR_EXPIRY_AUDIT.md)
+   confers no active suppression. See #585 for threshold changes.
 3. **Revert when the upstream fix lands** — the workaround is temporary by
    contract. Suppression entries that reference resolved upstream issues
    should be removed in the same PR that pulls the upstream fix.
@@ -85,7 +85,7 @@ Some sensor limitations are known and tracked upstream without blocking
 |---|---|---|
 | ripr content-addressed `finding_id`s follow code across line motion | `ripr-swarm#1093` | re-verify suppressions after semantic edits and RIPR upgrades |
 | ripr cannot trace cross-module test paths (false-negatives) | `ripr-swarm#1054` | some predicate probes need suppression with the test name as oracle witness |
-| ripr suppressions schema rejects `created`/`review_after` fields | #586 | per-entry dating carried by the `non-rust-ripr-suppressions` receipt instead |
+| ripr suppressions schema rejects `created`/`review_after` fields | #586 | the file receipt covers archive retention only and all entries carry past expiry dates |
 | ripr `cfg(test)` skipping not implemented | `ripr-swarm#1055` | test-side probes need suppression twins |
 
 These are not "filed and forgotten" — they are tracked here so local
