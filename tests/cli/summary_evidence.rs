@@ -440,7 +440,16 @@ fn plan_for_new_revision_does_not_relabel_an_old_run_gate_as_current() -> Result
     // Legacy gate-check validates the supplied old receipt, not the plan's
     // revision. Its unchanged pass cannot establish evidence for revision B.
     fixture.gate_check(&out, true)?;
+    fs::write(
+        out.join("tool-gate-outcomes.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "outcomes": [{"tool":"ripr","required":true,"evaluated":false,"reason":"STALE_PLAN_TOOL"}]
+        }))?,
+    )?;
     let planned_summary = fixture.summary(&out)?;
+    assert!(!planned_summary.contains("STALE_PLAN_TOOL"));
+    assert!(!planned_summary.contains("dry-run; sensor not executed"));
+    assert!(planned_summary.contains("Plan only"));
     assert!(
         planned_summary.contains("- `docs/new-plan.md`"),
         "{planned_summary}"
@@ -664,7 +673,14 @@ fn fresh_and_reused_runs_keep_terminal_evidence_out_of_preliminary_model_context
         "STALE_METRICS_1554",
         "STALE_CALIBRATION_1554",
         "STALE_REVIEW_1554",
+        "STALE_TOOL_THRESHOLD_1554",
     ];
+    fs::write(
+        out.join("tool-gate-outcomes.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "outcomes": [{"tool":"ripr","required":true,"evaluated":false,"reason":markers[4]}]
+        }))?,
+    )?;
     let gate_path = out.join("review/gate_outcome.json");
     let mut gate = read_json(&gate_path)?;
     gate["conclusion"] = Value::String("fail".to_owned());
@@ -874,6 +890,49 @@ fn draft_summary_leads_with_revision_bound_evidence_before_legacy_enforcement() 
         assert!(summary.contains("Gate: unavailable"), "{summary}");
         assert!(!summary.contains("Recorded evidence `"));
     }
+    for (field, value) in [
+        ("/gate_result", "pass"),
+        ("/model_coverage/disposition", "available"),
+        ("/model_coverage/disposition", "unavailable"),
+    ] {
+        let mut invalid = gate.clone();
+        *invalid
+            .pointer_mut(field)
+            .context("generated outcome field")? = serde_json::json!(value);
+        fs::write(&path, serde_json::to_vec(&invalid)?)?;
+        let summary = fixture.summary(&out)?;
+        assert!(!summary.contains("Recorded evidence `PASS`"), "{field}");
+        assert!(
+            !summary.contains("model review `available`")
+                && !summary.contains("model review `unavailable`"),
+            "{field}"
+        );
+        assert!(summary.contains("unavailable"), "{field}");
+    }
+
+    // The legacy v1 publication label is written when run prepares a payload.
+    // No post transaction has occurred in this fixture.
+    let terminal_path = out.join("review/terminal_state.json");
+    let terminal_original = fs::read(&terminal_path)?;
+    let mut terminal = read_json(&terminal_path)?;
+    terminal["review_payload_status"] = serde_json::json!("prepared");
+    fs::write(&terminal_path, serde_json::to_vec(&terminal)?)?;
+    let mut prepared = gate.clone();
+    prepared["analysis_result"] = serde_json::json!("findings");
+    prepared["publication_result"] = serde_json::json!("posted");
+    prepared["gate_result"] = serde_json::json!("pass");
+    fs::write(&path, serde_json::to_vec(&prepared)?)?;
+    let summary = fixture.summary(&out)?;
+    assert!(
+        summary.contains("Recorded evidence `PASS`"),
+        "advisory findings may coexist with a pass"
+    );
+    assert!(!summary.contains("publication `posted`"));
+    assert!(summary.contains("prepared, delivery unconfirmed"));
+    prepared["publication_result"] = serde_json::json!("failed");
+    fs::write(&path, serde_json::to_vec(&prepared)?)?;
+    assert!(!fixture.summary(&out)?.contains("Recorded evidence `PASS`"));
+    fs::write(&terminal_path, terminal_original)?;
     let mut legacy = gate.clone();
     let map = legacy.as_object_mut().context("gate object")?;
     for key in [

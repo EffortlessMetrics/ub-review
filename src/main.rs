@@ -4691,7 +4691,8 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         evidence_loop,
         "completed",
     )?;
-    let preliminary_summary = render_preliminary_summary(&args.review.out, &plan, &diff)?;
+    let preliminary_summary =
+        render_preliminary_summary(&args.review.out, &plan, &diff, late_phase.is_some())?;
     fs::write(
         args.review.out.join("running-summary.md"),
         &preliminary_summary,
@@ -4758,7 +4759,7 @@ fn cmd_summary(args: SummaryArgs) -> Result<()> {
         bail!("unsupported schema in {}; {recovery}", phase_path.display());
     }
     let summary = match phase.run_pass.as_str() {
-        "plan-default" => render_preliminary_summary(&args.run_dir, &plan, &diff)?,
+        "plan-default" => render_plan_summary(&args.run_dir, &plan, &diff)?,
         "opened" | "reopened" | "ready_for_review" | "synchronize" | "pull_request_other"
         | "manual" => render_summary(&args.run_dir, &plan, &diff)?,
         _ => bail!(
@@ -16802,6 +16803,7 @@ required_proof_unprooven = true
         let mut run_loop_tracker = super::RunLoopTracker::new();
         let profile = config.selected_profile()?;
 
+        let preliminary = super::render_preliminary_summary(&out, &plan, &diff, true)?;
         let late_phase = super::spawn_late_sensor_phase(
             temp.path(),
             &out,
@@ -16819,7 +16821,7 @@ required_proof_unprooven = true
             &test_box_state(),
             &plan,
             None,
-            "running summary",
+            &preliminary,
             test_pr_thread_context(),
             &args,
             &event_log,
@@ -16850,6 +16852,13 @@ required_proof_unprooven = true
             shared_context.contains("`slowtool`: `scheduled-late`"),
             "shared context must render late sensors as scheduled: {shared_context}"
         );
+        assert_eq!(
+            preliminary,
+            super::render_preliminary_summary(&out, &plan, &diff, true)?,
+            "a late receipt raced into the cached prefix"
+        );
+        assert!(shared_context.contains("| `slowtool` | yes | `scheduled-late`"));
+        assert!(!shared_context.contains("receipt-absent"));
         assert!(shared_context.contains("late is not missing"));
 
         // Join accounting: lifecycle events and the late-sensors scheduler

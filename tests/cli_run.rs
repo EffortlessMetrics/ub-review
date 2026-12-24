@@ -954,6 +954,18 @@ fn dry_run_packets_do_not_promise_late_sensor_evidence() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("repo");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\n",
+    )?;
+    write_file(
+        &repo.join("tests/impact.rs"),
+        "#[test] fn impact() { assert_eq!(impact_fixture::answer(), 42); }\n",
+    )?;
     init_minimal_repo(&repo)?;
     let config = temp.path().join("config.toml");
     write_file(
@@ -1034,5 +1046,33 @@ phase = "late"
         routed |= body.contains("- `unsafe-review`: `skipped`");
     }
     assert!(routed, "expected a lane with an explicit skipped receipt");
+    let calibration: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("review/calibration.json"))?)?;
+    let receipts: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(out.join("review/proof_receipts.json"))?)?;
+    assert!(!receipts.is_empty(), "expected skipped Rust proof receipts");
+    assert!(receipts.iter().all(|r| r["result"] == "skipped_profile"));
+    assert_eq!(calibration["counts"]["proof_requests_model_selected"], 0);
+    let original = fs::read_to_string(out.join("running-summary.md"))?;
+    run(
+        temp.path(),
+        env!("CARGO_BIN_EXE_ub-review"),
+        &["summary", "--run-dir", path_str(&out)?],
+    )?;
+    for summary in [
+        original,
+        fs::read_to_string(out.join("running-summary.md"))?,
+    ] {
+        assert!(
+            !summary.contains("Model-selected proof:"),
+            "skipped proof counted as a model execution"
+        );
+        assert!(!summary.contains("cache-coherent: `true`"));
+        assert!(summary.contains("Model-selected proof requests `0`"));
+        assert!(summary.contains(&format!(
+            "proof receipts across all sources `{}`",
+            receipts.len()
+        )));
+    }
     Ok(())
 }
