@@ -2457,8 +2457,12 @@ mod tests {
                 &[],
                 |_root, argv, _env, _timeout, stdout, stderr, _observe| {
                     requested_commands.push(argv.to_vec());
-                    fs::write(stdout, libtest_fixture_output(false))?;
-                    fs::write(stderr, b"")?;
+                    fs::write(
+                        stdout,
+                        libtest_fixture_output(false)
+                            .replace("classifies_boundary", "test/parser.test.ts"),
+                    )?;
+                    fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                     Ok(CommandStatus {
                         exit_code: Some(1),
                         timed_out: false,
@@ -2544,10 +2548,12 @@ mod tests {
         let mut argv = exit_fixture_argv(code);
         let output = libtest_fixture_output(code == 0);
         #[cfg(unix)]
-        let command = format!("printf '%s' '{output}'; exit {code}");
+        let command = format!(
+            "printf '%s' '{LIBTEST_FIXTURE_STDERR}' >&2; printf '%s' '{output}'; exit {code}"
+        );
         #[cfg(windows)]
         let command = format!(
-            "{}exit {code}",
+            "echo Running tests/check.rs ^(test^)1>&2&{}exit {code}",
             output
                 .lines()
                 .filter(|line| !line.is_empty())
@@ -2827,7 +2833,7 @@ mod tests {
                 let base = stdout.to_string_lossy().contains("base-plus-tests");
                 executed.push(if base { "base-plus-tests" } else { "head" });
                 fs::write(stdout, libtest_fixture_output(!base))?;
-                fs::write(stderr, b"")?;
+                fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                 Ok(CommandStatus {
                     success: !base,
                     exit_code: Some(if base { 7 } else { 0 }),
@@ -3842,7 +3848,7 @@ mod tests {
                 let is_base = stdout.to_string_lossy().contains("base-plus-tests");
                 ensure!(timeout == 60);
                 fs::write(stdout, crate::libtest_fixture_output(!is_base))?;
-                fs::write(stderr, b"")?;
+                fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                 Ok(CommandStatus {
                     exit_code: Some(if is_base { 1 } else { 0 }),
                     timed_out: false,
@@ -5914,7 +5920,7 @@ mod tests {
                     assert_eq!(argv.join(" "), requests[1].command);
                     calls.push(timeout);
                     fs::write(stdout, libtest_fixture_output(true))?;
-                    fs::write(stderr, b"")?;
+                    fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                     runner_clean(argv, env, timeout)
                 },
                 |_, _, _| {

@@ -9454,28 +9454,65 @@ def require_proof_request_schema(request: dict) -> None:
         fail(f"proof request has unsupported status: {request!r}")
 
 
-def cargo_test_cases(root: pathlib.Path, command: dict) -> set[str]:
+def cargo_test_filter(argv: list[str]) -> str | None:
+    # Match focused_cargo_test_filter_name, including selector arguments.
+    index = 2
+    values = {"-p", "--package", "--features", "--target", "--test", "--bin", "--example"}
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--":
+            return None
+        if arg in values:
+            index += 2
+        elif arg.startswith("-"):
+            index += 1
+        else:
+            return arg
+    return None
+
+
+def read_cargo_stream(root: pathlib.Path, relative: str) -> str:
     # A Cargo process status alone cannot distinguish assertion failures from
     # compiler failure, or a passing test from an empty filter. Read only the
     # bounded packet stream whose canonical path was checked above.
-    path = root / pathlib.PurePosixPath(command["stdout"].replace("\\", "/"))
+    path = root / pathlib.PurePosixPath(relative.replace("\\", "/"))
     try:
         if not path.resolve(strict=True).is_relative_to(root.resolve(strict=True)):
-            fail("cargo test stdout resolves outside the review packet")
+            fail("cargo test stream resolves outside the review packet")
         with path.open("rb") as stream:
             data = stream.read(PROOF_COMMAND_STREAM_MAX_BYTES + 1)
         if len(data) > PROOF_COMMAND_STREAM_MAX_BYTES:
-            fail("cargo test stdout exceeds the command stream limit")
-        output = data.decode("utf-8")
+            fail("cargo test stream exceeds the command stream limit")
+        return data.decode("utf-8").replace("\r\n", "\n")
+    except (OSError, RuntimeError) as error:
+        fail(f"cargo test stream is unavailable: {error}")
+
+
+def cargo_test_cases(root: pathlib.Path, command: dict) -> set[tuple[str, str]]:
+    try:
+        output = read_cargo_stream(root, command["stdout"])
+        diagnostics = read_cargo_stream(root, command["stderr"])
     except UnicodeDecodeError:
         return set()
-    except (OSError, RuntimeError) as error:
-        fail(f"cargo test stdout is unavailable: {error}")
-
+    argv = command["command"].split()
+    requested = cargo_test_filter(argv)
+    exact = "--exact" in argv
+    targets = []
+    for line in diagnostics.split("\n"):
+        line = line.lstrip()
+        if line.startswith("Running ") and line.endswith(")"):
+            label, sep, _ = line[8:-1].rpartition(" (")
+            if sep and label.strip():
+                targets.append(label)
+        elif line.startswith("Doc-tests "):
+            targets.append(line)
+    if len(set(targets)) != len(targets):
+        return set()
+    harness = iter(targets)
     passing = command["status"] == "passed"
     expected = None
     passed, failed, cases = [], [], set()
-    for line in output.splitlines():
+    for line in output.split("\n"):
         start = re.fullmatch(r"running ([0-9]{1,20}) tests?", line)
         if start:
             if expected is not None:
@@ -9492,13 +9529,19 @@ def cargo_test_cases(root: pathlib.Path, command: dict) -> set[str]:
                     or result[1] != ("FAILED" if failed else "ok")
                     or not math.isfinite(float(result[6])) or (passing and failed)):
                 return set()
-            cases.update(passed if passing else failed)
+            target = next(harness, None)
+            if not target:
+                return set()
+            cases.update((target, name) for name in (passed if passing else failed))
             expected, passed, failed = None, [], []
         elif expected is not None and line.startswith("test "):
             name, sep, verdict = line[5:].rpartition(" ... ")
             if sep and name.strip() and verdict in {"ok", "FAILED"}:
+                name = name.removesuffix(" - should panic")
+                if requested is not None and (name != requested if exact else requested not in name):
+                    return set()
                 (passed if verdict == "ok" else failed).append(name)
-    return cases if expected is None else set()
+    return cases if expected is None and next(harness, None) is None else set()
 
 
 def require_cargo_test_execution(root: pathlib.Path, receipt: dict) -> None:
@@ -9522,6 +9565,8 @@ def require_cargo_test_execution(root: pathlib.Path, receipt: dict) -> None:
             or any(row["status"] not in {"passed", "failed"}
                    or row["exit_code"] is None or row["timed_out"] for row in commands)):
         fail("cargo test proof has inconsistent command identities or process outcomes")
+    if result == "head_passed" and receipt["kind"] != "focused-head":
+        fail("cargo test HEAD alone cannot prove a red/green comparison")
     if result in expected and expected[result] != [row["status"] for row in commands]:
         fail("cargo test result contradicts the command outcomes")
     cases = [cargo_test_cases(root, command) for command in commands]
@@ -11723,6 +11768,9 @@ def self_test_cargo_test_execution() -> None:
         if routed_status_for_proof_receipt(missing) != "missing-evidence":
             fail("unproven Cargo execution must be missing evidence")
         head, base = (root / command["stdout"] for command in commands)
+        header = "     Running tests/api.rs (target/debug/deps/api-abc)\n"
+        for command in commands:
+            (root / command["stderr"]).write_text(header, encoding="utf-8")
         passed = ("running 1 test\ntest api ... ok\n\ntest result: ok. 1 passed; 0 failed; "
                   "0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n")
         failed = ("running 1 test\ntest api ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; "
@@ -11733,8 +11781,13 @@ def self_test_cargo_test_execution() -> None:
         require_proof_receipt_schema(root, dict(missing, commands=commands[:1]))
         expect_self_test_failure("zero matched", "matching completed cases",
                                  lambda: require_proof_receipt_schema(
-                                     root, dict(receipt, commands=commands[:1], result="head_passed")))
-        head.write_text(empty + passed + empty, encoding="utf-8")
+                                     root, dict(receipt, commands=commands[:1], result="head_passed",
+                                                kind="focused-head", test_patch_mode="head-only")))
+        head.write_text(passed, encoding="utf-8")
+        expect_self_test_failure(
+            "missing baseline", "HEAD alone",
+            lambda: require_proof_receipt_schema(root, dict(receipt, commands=commands[:1], result="head_passed")),
+        )
         for output in ("", "error[E0425]: missing API\n", failed.replace("api", "other"),
                        failed.replace("1 failed", "2 failed"), failed + "running 2 tests\n"):
             base.write_text(output, encoding="utf-8")
@@ -11743,6 +11796,22 @@ def self_test_cargo_test_execution() -> None:
                                      lambda: require_proof_receipt_schema(root, receipt))
         base.write_text(failed, encoding="utf-8")
         require_proof_receipt_schema(root, receipt)
+        for arg in ["other", "pi -- --exact"]:
+            mismatch = [dict(row, command=f"cargo test --locked --test api {arg}") for row in commands]
+            require_proof_receipt_schema(root, dict(missing, commands=mismatch[:1]))
+            expect_self_test_failure(
+                "unrelated test filter", "completed HEAD case",
+                lambda: require_proof_receipt_schema(root, dict(receipt, commands=mismatch)),
+            )
+        for arg in ["pi", "api -- --exact"]:
+            matched = [dict(row, command=f"cargo test --locked --test api {arg}") for row in commands]
+            require_proof_receipt_schema(root, dict(receipt, commands=matched))
+        target = root / commands[1]["stderr"]
+        target.write_text(header.replace("api.rs", "other.rs"), encoding="utf-8")
+        require_proof_receipt_schema(root, missing)
+        expect_self_test_failure("cross-harness case", "matching completed cases",
+                                 lambda: require_proof_receipt_schema(root, receipt))
+        target.write_text(header, encoding="utf-8")
         expect_self_test_failure("inconsistent missing evidence", "matching completed cases",
                                  lambda: require_proof_receipt_schema(root, missing))
         expect_self_test_failure("contradictory process", "command outcomes",
@@ -11983,11 +12052,13 @@ def self_test_proof_command_exit_contract() -> None:
                   "1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n")
         for command in commands:
             (root / command["stdout"]).write_text(passed, encoding="utf-8")
+            (root / command["stderr"]).write_text("Running tests/exits.rs (target/exits)\n", encoding="utf-8")
         verify(receipt)
         skipped = dict(commands[1], status="skipped", exit_code=None, duration_ms=0, timeout_sec=0)
         unresolved = dict(receipt, result="skipped_unresolved", commands=[commands[0], skipped])
         verify(unresolved)
-        verify(dict(receipt, result="head_passed", commands=[commands[0]]))
+        verify(dict(receipt, kind="focused-head", test_patch_mode="head-only",
+                    result="head_passed", commands=[commands[0]]))
         verify(dict(receipt, result="skipped_profile", commands=[dict(skipped, side="head",
                     stdout=commands[0]["stdout"], stderr=commands[0]["stderr"], timeout_sec=30)]))
         (root / commands[0]["stdout"]).write_text(failed, encoding="utf-8")

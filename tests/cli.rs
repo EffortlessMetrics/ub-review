@@ -9865,3 +9865,88 @@ required = true
     }
     Ok(())
 }
+
+#[test]
+fn same_named_cases_in_distinct_cargo_harnesses_do_not_prove_repair() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    let manifest = |features: &str| {
+        format!(
+            "[package]\nname = \"proof-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nnew = []\ndefault = [{features}]\n"
+        )
+    };
+    write_file(&repo.join("Cargo.toml"), &manifest(""))?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"proof-app\"\nversion = \"0.1.0\"\n",
+    )?;
+    init_minimal_repo(&repo)?;
+    write_file(&repo.join("Cargo.toml"), &manifest("\"new\""))?;
+    write_file(&repo.join("src/lib.rs"), "pub const ACTIVE: bool = true;\n")?;
+    write_file(
+        &repo.join("tests/a.rs"),
+        "#[test]\n#[cfg_attr(not(feature=\"new\"), ignore)]\nfn check() {}\n",
+    )?;
+    write_file(
+        &repo.join("tests/b.rs"),
+        "#[test]\n#[cfg_attr(feature=\"new\", ignore)]\nfn check() { assert_eq!(1, 2); }\n",
+    )?;
+    run(&repo, "git", &["add", "."])?;
+    run(
+        &repo,
+        "git",
+        &["commit", "-m", "switch which test is active"],
+    )?;
+    let config = temp.path().join("config.toml");
+    write_file(
+        &config,
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "cross-harness"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "cargo test --locked --offline --test a --test b check -- --exact"
+reason = "Check the selected case"
+cost = "focused-test"
+timeout_sec = 60
+required = true
+"#,
+    )?;
+    run_impact_fixture_with_config(temp.path(), &config)?;
+    let out = temp.path().join("packet");
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(out.join("review/proof_receipts.json"))?)?;
+    let proof = rows
+        .iter()
+        .find(|row| row["kind"] == "focused-red-green")
+        .context("missing focused comparison")?;
+    let commands = json_array_field(proof, "commands")?;
+    assert_eq!(commands.len(), 2, "{proof}");
+    for (command, code, result) in [
+        (&commands[0], 0, "test check ... ok"),
+        (&commands[1], 101, "test check ... FAILED"),
+    ] {
+        assert_eq!(command["exit_code"], code, "{command}");
+        let stdout = fs::read_to_string(out.join(json_str_field(command, "stdout")?))?;
+        assert!(
+            stdout.contains(result) && stdout.contains("test check ... ignored"),
+            "{stdout}"
+        );
+        let stderr =
+            fs::read_to_string(out.join(json_str_field(command, "stderr")?))?.replace('\\', "/");
+        assert!(
+            stderr.contains("Running tests/a.rs") && stderr.contains("Running tests/b.rs"),
+            "{stderr}"
+        );
+    }
+    assert_eq!(proof["result"], "test_execution_unproven", "{proof}");
+    let gate = read_json(&out.join("review/gate_outcome.json"))?;
+    assert_eq!(gate["required_proof"]["passed"], 0);
+    assert_eq!(gate["required_proof"]["skipped"], 1);
+    assert_ne!(gate["gate_result"], "pass");
+    Ok(())
+}

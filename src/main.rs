@@ -10578,8 +10578,12 @@ index 1111111..2222222 100644
                 let is_base = stdout.to_string_lossy().contains("base-plus-tests");
                 assert!(env.is_empty());
                 assert_eq!(timeout, 300);
-                fs::write(stdout, crate::libtest_fixture_output(!is_base))?;
-                fs::write(stderr, b"")?;
+                fs::write(
+                    stdout,
+                    crate::libtest_fixture_output(!is_base)
+                        .replace("classifies_boundary", "cargo_focused_red_green"),
+                )?;
+                fs::write(stderr, crate::LIBTEST_FIXTURE_STDERR)?;
                 Ok(CommandStatus {
                     exit_code: Some(if is_base { 1 } else { 0 }),
                     timed_out: false,

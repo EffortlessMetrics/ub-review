@@ -15,17 +15,20 @@ use crate::*;
 enum CargoWitness {
     NotApplicable,
     Unproven,
-    Cases(BTreeSet<String>),
+    Cases(BTreeSet<(String, String)>),
 }
 
 impl CargoWitness {
     fn read(out: &Path, spec: &ProofCommandSpec, command: &ProofCommandReceipt) -> Self {
         if !matches!(spec.argv.as_slice(), [program, subcommand, ..] if program == "cargo" && subcommand == "test")
             || !matches!(command.status.as_str(), "passed" | "failed")
-            || command.exit_code.is_none()
+            || (command.status == "failed" && command.exit_code.is_none())
             || command.timed_out
         {
             return Self::NotApplicable;
+        }
+        if (command.status == "passed") != (command.exit_code == Some(0)) {
+            return Self::Unproven;
         }
         // This is the broker's own bounded stream, not an arbitrary path
         // supplied by a model or a recorded packet.
@@ -35,6 +38,8 @@ impl CargoWitness {
                 libtest_cases(
                     std::str::from_utf8(&bytes).ok()?,
                     command.status == "passed",
+                    &std::fs::read_to_string(out.join(&command.stderr)).ok()?,
+                    &spec.argv,
                 )
             })
         else {
@@ -60,7 +65,16 @@ impl CargoWitness {
 // multiple harnesses, some of which match zero tests. Require a completed
 // harness and an actual case consistent with the exit status. Decline credit
 // for incomplete output, an unsupported harness, or a zero/ignored-only run.
-fn libtest_cases(output: &str, success: bool) -> Option<BTreeSet<String>> {
+fn libtest_cases(
+    output: &str,
+    success: bool,
+    diagnostics: &str,
+    argv: &[String],
+) -> Option<BTreeSet<(String, String)>> {
+    let filter = focused_cargo_test_filter_name(argv);
+    let exact = argv.iter().any(|arg| arg == "--exact");
+    let mut harnesses = diagnostics.lines().filter_map(cargo_harness_label);
+    let mut seen = BTreeSet::new();
     let mut cases = BTreeSet::new();
     let mut expected = None;
     let mut passed = Vec::new();
@@ -73,11 +87,11 @@ fn libtest_cases(output: &str, success: bool) -> Option<BTreeSet<String>> {
             if expected.is_some() {
                 return None;
             }
-            expected = Some(count.parse::<usize>().ok()?);
+            expected = Some(libtest_count(count)?);
         } else if let Some(row) = line.strip_prefix("test result: ") {
             let (verdict, counts) = row.split_once(". ")?;
             let mut fields = counts.split("; ");
-            let mut count = |suffix| fields.next()?.strip_suffix(suffix)?.parse::<usize>().ok();
+            let mut count = |suffix| libtest_count(fields.next()?.strip_suffix(suffix)?);
             let n_passed = count(" passed")?;
             let n_failed = count(" failed")?;
             let ignored = count(" ignored")?;
@@ -88,7 +102,7 @@ fn libtest_cases(output: &str, success: bool) -> Option<BTreeSet<String>> {
                 .strip_prefix("finished in ")?
                 .strip_suffix('s')?;
             if fields.next().is_some()
-                || !elapsed.parse::<f64>().ok()?.is_finite()
+                || !libtest_seconds(elapsed)
                 || n_passed != passed.len()
                 || n_failed != failed.len()
                 || expected.take()?
@@ -101,10 +115,14 @@ fn libtest_cases(output: &str, success: bool) -> Option<BTreeSet<String>> {
             {
                 return None;
             }
+            let harness = harnesses.next()?;
+            if !seen.insert(harness) {
+                return None;
+            }
             cases.extend(
                 if success { &passed } else { &failed }
                     .iter()
-                    .map(|name: &&str| (*name).to_owned()),
+                    .map(|name: &&str| (harness.to_owned(), (*name).to_owned())),
             );
             passed.clear();
             failed.clear();
@@ -114,6 +132,18 @@ fn libtest_cases(output: &str, success: bool) -> Option<BTreeSet<String>> {
                 .and_then(|line| line.rsplit_once(" ... "))
             && !name.trim().is_empty()
         {
+            let name = name.strip_suffix(" - should panic").unwrap_or(name);
+            if matches!(verdict, "ok" | "FAILED")
+                && filter.as_deref().is_some_and(|requested| {
+                    if exact {
+                        name != requested
+                    } else {
+                        !name.contains(requested)
+                    }
+                })
+            {
+                return None;
+            }
             match verdict {
                 "ok" => passed.push(name),
                 "FAILED" => failed.push(name),
@@ -121,7 +151,38 @@ fn libtest_cases(output: &str, success: bool) -> Option<BTreeSet<String>> {
             }
         }
     }
-    (expected.is_none() && !cases.is_empty()).then_some(cases)
+    (expected.is_none() && !cases.is_empty() && harnesses.next().is_none()).then_some(cases)
+}
+
+// Cargo identifies the executable on stderr before libtest writes its own
+// report on stdout. The path in parentheses includes a build-specific hash.
+// The displayed target label and case name must agree on both sides.
+fn cargo_harness_label(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let label = if let Some(row) = line.strip_prefix("Running ") {
+        row.strip_suffix(')')?.rsplit_once(" (")?.0
+    } else if line.starts_with("Doc-tests ") {
+        line
+    } else {
+        return None;
+    };
+    (!label.trim().is_empty()).then_some(label)
+}
+
+fn libtest_count(text: &str) -> Option<usize> {
+    if text.len() > 20 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn libtest_seconds(text: &str) -> bool {
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let decimal = match text.split_once('.') {
+        Some((integer, fraction)) => digits(integer) && digits(fraction),
+        None => digits(text),
+    };
+    decimal && text.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 fn missing_test_reason(command: &ProofCommandReceipt) -> String {
@@ -555,6 +616,10 @@ where
 }
 
 #[cfg(test)]
+pub(crate) const LIBTEST_FIXTURE_STDERR: &str =
+    "     Running tests/check.rs (target/debug/deps/check-abc)\n";
+
+#[cfg(test)]
 pub(crate) fn libtest_fixture_output(success: bool) -> &'static str {
     if success { tests::PASS } else { tests::FAIL }
 }
@@ -626,15 +691,16 @@ mod tests {
 
     #[test]
     fn rust_test_credit_requires_matching_completed_cases() -> Result<()> {
-        assert!(libtest_cases(EMPTY, true).is_none());
-        assert!(libtest_cases("error[E0425]: missing function", false).is_none());
-        assert!(libtest_cases(PASS, false).is_none());
-        assert!(libtest_cases(FAIL, true).is_none());
-        assert!(libtest_cases(&PASS.replace("1 passed", "2 passed"), true).is_none());
-        assert!(libtest_cases(&FAIL.replace("running 1 test", ""), false).is_none());
-        assert!(libtest_cases(&format!("{PASS}running 1 test\n"), true).is_none());
+        let read = |text: &str, success| libtest_cases(text, success, LIBTEST_FIXTURE_STDERR, &[]);
+        assert!(read(EMPTY, true).is_none());
+        assert!(read("error[E0425]: missing function", false).is_none());
+        assert!(read(PASS, false).is_none());
+        assert!(read(FAIL, true).is_none());
+        assert!(read(&PASS.replace("1 passed", "2 passed"), true).is_none());
+        assert!(read(&FAIL.replace("running 1 test", ""), false).is_none());
+        assert!(read(&format!("{PASS}running 1 test\n"), true).is_none());
         assert!(
-            libtest_cases(
+            read(
                 &PASS
                     .replace(" ... ok", " ... ignored")
                     .replace("1 passed", "0 passed")
@@ -643,14 +709,66 @@ mod tests {
             )
             .is_none()
         );
+        for invalid in ["1e-3", "-1", "+1", "Inf", "1.", ".3"] {
+            assert!(read(&PASS.replace("0.00", invalid), true).is_none());
+        }
+        let target = |filter: &str| {
+            format!("cargo test --locked --test check {filter}")
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        for filter in [
+            "cargo_focused_red_green -- --exact",
+            "boundary -- --exact",
+            "unrelated",
+        ] {
+            for (output, passed) in [(PASS, true), (FAIL, false)] {
+                assert!(
+                    libtest_cases(output, passed, LIBTEST_FIXTURE_STDERR, &target(filter))
+                        .is_none()
+                );
+            }
+        }
+        for filter in ["classifies_boundary -- --exact", "boundary"] {
+            assert!(
+                libtest_cases(
+                    &PASS.replace(" ... ok", " - should panic ... ok"),
+                    true,
+                    LIBTEST_FIXTURE_STDERR,
+                    &target(filter)
+                )
+                .is_some()
+            );
+        }
+        assert!(libtest_cases(PASS, true, "", &[]).is_none());
+        assert!(
+            libtest_cases(
+                &format!("{PASS}{PASS}"),
+                true,
+                &LIBTEST_FIXTURE_STDERR.repeat(2),
+                &[]
+            )
+            .is_none()
+        );
         let head = CargoWitness::Cases(
-            libtest_cases(&format!("{EMPTY}{PASS}{EMPTY}"), true).context("one completed case")?,
+            libtest_cases(
+                &format!("{EMPTY}{PASS}{EMPTY}"),
+                true,
+                &format!("Running tests/other.rs (a)\n{LIBTEST_FIXTURE_STDERR}Doc-tests fixture\n"),
+                &[],
+            )
+            .context("one completed case")?,
         );
-        let base = CargoWitness::Cases(libtest_cases(FAIL, false).context("failure")?);
+        let base = CargoWitness::Cases(read(FAIL, false).context("failure")?);
         let other = CargoWitness::Cases(
-            libtest_cases(&FAIL.replace("classifies_boundary", "other"), false)
-                .context("other failure")?,
+            read(&FAIL.replace("classifies_boundary", "other"), false).context("other failure")?,
         );
+        let unrelated_harness = CargoWitness::Cases(
+            libtest_cases(FAIL, false, "Running tests/unrelated.rs (other)", &[])
+                .context("unrelated target")?,
+        );
+        assert!(!unrelated_harness.comparable_to(&head));
         assert!(base.comparable_to(&head));
         assert!(!other.comparable_to(&head));
         assert!(!CargoWitness::Unproven.comparable_to(&head));
@@ -719,7 +837,7 @@ mod tests {
                 observed.push((has_test, has_fix));
                 let success = !has_test || has_fix;
                 fs::write(stdout, if success { PASS } else { FAIL })?;
-                fs::write(stderr, b"")?;
+                fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                 Ok(CommandStatus {
                     exit_code: Some(i32::from(!success)),
                     timed_out: false,
@@ -1009,8 +1127,9 @@ mod tests {
                 vec![cargo_test_task()],
                 None,
                 ProofExecutionPhase::ModelRequest,
-                |_, _, _, _, stdout, _, _| {
+                |_, _, _, _, stdout, stderr, _| {
                     calls += 1;
+                    fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                     fs::write(stdout, if calls == 1 { PASS } else { FAIL })?;
                     Ok(CommandStatus {
                         exit_code: Some(if calls == 1 { 0 } else { 101 }),
@@ -1061,7 +1180,7 @@ mod tests {
             ProofExecutionPhase::ModelRequest,
             |_root, _argv, _env, _timeout, stdout, stderr, _observe_process| {
                 fs::write(stdout, PASS)?;
-                fs::write(stderr, b"")?;
+                fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                 Ok(CommandStatus {
                     exit_code: Some(0),
                     timed_out: false,
@@ -1118,7 +1237,7 @@ mod tests {
                     command_calls += 1;
                     observe_process(CommandProcessObservation::Spawned);
                     fs::write(stdout, if command_calls == 1 { PASS } else { FAIL })?;
-                    fs::write(stderr, b"")?;
+                    fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                     if command_calls == 1 {
                         return Ok(CommandStatus {
                             exit_code: Some(0),
@@ -1221,7 +1340,7 @@ mod tests {
                         command_calls += 1;
                         observe_process(CommandProcessObservation::Spawned);
                         fs::write(stdout, FAIL)?;
-                        fs::write(stderr, b"")?;
+                        fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                         Ok(CommandStatus {
                             exit_code: head_exit_code,
                             timed_out: false,
@@ -1372,7 +1491,7 @@ mod tests {
             &mut |_root, _argv, _env, _timeout, stdout, stderr, observe_process| {
                 observe_process(CommandProcessObservation::Spawned);
                 fs::write(stdout, PASS)?;
-                fs::write(stderr, b"")?;
+                fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                 Ok(CommandStatus {
                     exit_code: Some(0),
                     timed_out: false,
