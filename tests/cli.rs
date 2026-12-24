@@ -9824,14 +9824,30 @@ fn watchdog_cannot_borrow_markers_from_another_attempt_or_empty_subject() -> Res
     }
     let mut pending = current.clone();
     pending["required_proofs"][0]["terminal"] = serde_json::json!(false);
-    assert_eq!(run(&pending)?["state"], "pending");
+    let waiting = run(&pending)?;
+    assert_eq!(waiting["state"], "pending");
+    assert_eq!(waiting["reason"], "awaiting-proof");
+    assert!(waiting["conclusion"].is_null());
     pending["deadline_passed"] = serde_json::json!(true);
     assert_eq!(run(&pending)?["state"], "inconclusive");
     let unbound = serde_json::json!({
         "runs": [{"run_id":42,"attempt":2,"status":"completed","conclusion":"success"}],
         "gate_artifact":{"present":true,"sha":"","run_id":42,"attempt":2,"conclusion":"pass"}
     });
-    assert_eq!(run(&unbound)?["state"], "inconclusive");
+    for value in [unbound, serde_json::json!({"expected_sha":"   "})] {
+        fs::write(&input, serde_json::to_vec(&value)?)?;
+        let out = temp.path().join("invalid");
+        let output = Command::new(env!("CARGO_BIN_EXE_ub-review"))
+            .arg("gate-watchdog")
+            .arg("--observations")
+            .arg(&input)
+            .arg("--out")
+            .arg(&out)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("nonempty expected_sha"));
+        assert!(!out.join("review/gate_watchdog.json").exists());
+    }
     Ok(())
 }
 

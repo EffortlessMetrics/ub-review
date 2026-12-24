@@ -513,6 +513,10 @@ pub(crate) fn cmd_gate_watchdog(args: GateWatchdogArgs) -> Result<()> {
     let observations: WatchdogObservations = serde_json::from_slice(&bytes)
         .with_context(|| format!("parse frozen observations {}", args.observations.display()))?;
 
+    anyhow::ensure!(
+        !observations.expected_sha.trim().is_empty(),
+        "watchdog observation requires a nonempty expected_sha"
+    );
     let watchdog = build_gate_watchdog(&observations);
 
     let review_dir = args.out.join("review");
