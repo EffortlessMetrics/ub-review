@@ -4682,6 +4682,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         &plan.lanes,
         &pr_thread_context,
         &event_log,
+        late_phase.is_some(),
     )?;
     finish_run_loop(
         &event_log,
@@ -4709,7 +4710,6 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         &event_log,
         &run_started,
         &mut run_loop_tracker,
-        run_started.elapsed(),
         late_phase,
         Some(&proof_task_ledger),
     ) {
@@ -5262,7 +5262,6 @@ fn write_review_artifacts(
     event_log: &EventLog,
     run_started: &Instant,
     run_loop_tracker: &mut RunLoopTracker,
-    elapsed: Duration,
     late_phase: Option<LateSensorPhase>,
     proof_task_ledger: Option<&ProofTaskLedger>,
 ) -> Result<GateOutcome> {
@@ -5290,6 +5289,7 @@ fn write_review_artifacts(
         &pr_thread_context,
         profile,
         &proof_requests,
+        late_phase.is_some(),
     )?;
     fs::write(review_dir.join("shared_context.md"), &shared_context)?;
     // Shared-prefix manifest (Order 6 of #678): records the byte-stable
@@ -6268,7 +6268,9 @@ fn write_review_artifacts(
         follow_up_results: &follow_up_results,
         final_follow_up_tasks: final_orchestrator_plan.follow_up_tasks.len(),
         run: run_loop_metrics,
-        elapsed,
+        // Sample after joining late sensors, proofs and the compiler. The
+        // entry timestamp omitted most of the latency of a real review.
+        elapsed: run_started.elapsed(),
         args,
     });
 
@@ -7921,6 +7923,7 @@ mod tests {
             std::slice::from_ref(&lane),
             &test_pr_thread_context(),
             &event_log,
+            true,
         )?;
         let encoded_lane = sanitize_artifact_name(&lane.id);
         let packet_path = out.join("lanes").join(format!("{encoded_lane}.md"));
@@ -7995,6 +7998,7 @@ mod tests {
                 std::slice::from_ref(&lane),
                 &test_pr_thread_context(),
                 &event_log,
+                false,
             )?;
             let packet = fs::read_to_string(out.join("lanes/tests.md"))?;
             assert!(packet.contains(&format!("- `ast-grep`: `{status}`")));
@@ -8036,6 +8040,7 @@ mod tests {
                 lanes,
                 &test_pr_thread_context(),
                 &log,
+                false,
             )
         };
         let dir = out.join("lanes");
@@ -8079,6 +8084,7 @@ mod tests {
                 lanes,
                 &test_pr_thread_context(),
                 &log,
+                false,
             )
         };
         let role = super::lanes::model_lane("first", "Test", &[], "read");
@@ -8118,6 +8124,7 @@ mod tests {
                 &[lane],
                 &test_pr_thread_context(),
                 &log,
+                false,
             )
         };
         let lane_dir = out.join("lanes");
@@ -8154,6 +8161,7 @@ mod tests {
             &[],
             &test_pr_thread_context(),
             &event_log,
+            false,
         ) {
             Ok(()) => anyhow::bail!("a file at lanes/ must reject packet writes"),
             Err(err) => err,
@@ -16557,7 +16565,6 @@ required_proof_unprooven = true
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
             None,
             None,
         )?;
@@ -16818,7 +16825,6 @@ required_proof_unprooven = true
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
             Some(late_phase),
             None,
         )?;
@@ -19502,7 +19508,9 @@ index 1111111..2222222 100644
         args.model_mode = ModelMode::Off;
         let plan = plan.with_run_lanes(&args)?;
         let event_log = EventLog::open(&out.join("events.ndjson"))?;
-        let run_started = Instant::now();
+        let run_started = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(73))
+            .context("simulate the earlier evidence stage")?;
         let mut run_loop_tracker = super::RunLoopTracker::new();
 
         write_review_artifacts(
@@ -19519,7 +19527,6 @@ index 1111111..2222222 100644
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(73),
             None,
             None,
         )?;
@@ -19539,8 +19546,9 @@ index 1111111..2222222 100644
         assert_eq!(skip["terminal_state"], "artifact-only");
         assert!(skip["github_review_json"].is_null());
         assert_eq!(skip["run_pass"], "manual");
-        assert_eq!(metrics["wall_clock_seconds"], 73);
-        assert_eq!(metrics["wall_clock_ms"], 73_000);
+        let measured = metrics["wall_clock_ms"].as_u64().context("wall clock")?;
+        assert!(measured >= 73_000);
+        assert_eq!(metrics["wall_clock_seconds"], measured / 1_000);
         assert_eq!(metrics["terminal_state"], "artifact-only");
         assert_eq!(metrics["review_payload_status"], "skipped_empty_smoke");
         assert_eq!(metrics["post_status"], "not_attempted_by_run");
@@ -19548,7 +19556,10 @@ index 1111111..2222222 100644
         assert_eq!(metrics["github_review_comments"], 0);
         assert_eq!(metrics["artifact_review_body_bytes"], artifact_body.len());
         assert!(summary.contains("## Review efficiency"));
-        assert!(summary.contains("Runtime: `1m13s`"));
+        assert!(summary.contains(&format!(
+            "Runtime: `{}`",
+            super::format_seconds(measured / 1_000)
+        )));
         assert!(summary.contains("Terminal state: `artifact-only`"));
         assert!(summary.contains("Follow-up results:"));
         assert!(summary.contains("attempted"));
@@ -19591,7 +19602,6 @@ index 1111111..2222222 100644
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
             None,
             None,
         )?;
@@ -19668,7 +19678,6 @@ index 1111111..2222222 100644
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
             None,
             None,
         )?;

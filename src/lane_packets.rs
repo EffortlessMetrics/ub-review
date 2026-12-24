@@ -795,6 +795,7 @@ pub(crate) fn write_lane_packets(
     lanes: &[LanePlan],
     pr_thread_context: &PrThreadContext,
     event_log: &EventLog,
+    late_pool_started: bool,
 ) -> Result<()> {
     // #325: late-phase sensors run behind lane launch; their receipts are not
     // stable when packets are written, so packets render them as scheduled
@@ -802,7 +803,9 @@ pub(crate) fn write_lane_packets(
     let late_sensor_ids = plan
         .sensors
         .iter()
-        .filter(|sensor| sensor.run && matches!(sensor.phase, SensorPhase::Late))
+        .filter(|sensor| {
+            late_pool_started && sensor.run && matches!(sensor.phase, SensorPhase::Late)
+        })
         .map(|sensor| sensor.id.as_str())
         .collect::<std::collections::BTreeSet<_>>();
     use io::Write as _;
@@ -838,7 +841,7 @@ pub(crate) fn write_lane_packets(
         for sensor_id in &lane.receives {
             if late_sensor_ids.contains(sensor_id.as_str()) {
                 text.push_str(&format!(
-                    "- `{sensor_id}`: `scheduled-late` (runs during the model wave; late is not missing — request it via the reporter follow-up if load-bearing)\n"
+                    "- `{sensor_id}`: `scheduled-late` (the late pool joins before the gate, so late is not missing)\n"
                 ));
                 continue;
             }
