@@ -230,10 +230,24 @@ The broker checks the complete committed test trees against each checkout,
 including raw helper and fixture bytes. Divergent helpers, missing or extra
 files, unsupported targets and ambiguous selection withhold proof.
 
-This is a conventional Cargo layout check. It cannot infer every dependency
-introduced by a build script, dynamic file access or generated code.
-Completed test cases and the same observed harness are still required.
-The original admission and command task identities apply to both sides.
+For this single changed integration target the broker also checks the
+inputs in rustc's dep-info for the actual test executable on each side.
+It records repository-relative paths and Git blob IDs beside each command
+in `cargo-test-inputs.json`. It discards raw environment and machine
+paths. A conditional module, computed include or file read at compile
+time can pull expectations from outside the three trees. If the inputs
+differ, are uncommitted on the head, or cannot be established, the
+broker withholds test credit even if one command passed and one failed.
+The base checkout is always removed after confirmed process completion.
+
+This check supports ordinary local Cargo debug output and simple
+repository paths. An unsupported output location or dep-info escape
+withholds credit. A compile-time reference in another test in the same
+binary can require separating that test into its own target. Rustc's
+test dep-info cannot identify all dynamic reads, build script effects
+or transitive dependencies. Completed cases and the same observed
+harness are still required. The original admission and command task
+identities apply to both sides.
 
 ## Exit-code contract
 

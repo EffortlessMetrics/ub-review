@@ -172,9 +172,10 @@ fn write_base_plus_tests_selection(
     let mut directories = vec![legacy.clone()];
     if let Some(id) = &selection.proof_id {
         directories.push(
-            legacy
-                .join(sanitize_artifact_name(id))
-                .join("base-plus-tests"),
+            std::path::absolute(out)?.join(super::command::proof_command_directory(
+                id,
+                "base-plus-tests",
+            )),
         );
     }
     let body = format!("{}\n", serde_json::to_string_pretty(selection)?);
@@ -822,14 +823,7 @@ mod tests {
 
     #[test]
     fn stale_or_untracked_helpers_and_divergent_bases_cannot_supply_a_red() -> Result<()> {
-        for case in [
-            "base",
-            "local",
-            "extra",
-            "omitted",
-            "production",
-            "external",
-        ] {
+        for case in ["base", "local", "extra", "omitted", "production", "mode"] {
             let repo = tempfile::tempdir()?;
             let out = tempfile::tempdir()?;
             let root = repo.path();
@@ -865,12 +859,13 @@ mod tests {
                     "nonstandard production path"
                 }
                 _ => {
-                    fs::write(
-                        root.join("tests/boundary.rs"),
-                        "#[path = \"../src/helper.rs\"]\nmod support;\n",
+                    // A mode change in the index leaves text unchanged.
+                    run_test_command(
+                        root,
+                        "git",
+                        &["update-index", "--chmod=+x", "tests/boundary.rs"],
                     )?;
-                    diff.head = commit_all(root, "external test helper")?;
-                    "external Rust test helper"
+                    "index differs"
                 }
             };
             let problem = prepare_base_plus_tests_worktree(

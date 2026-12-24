@@ -1,0 +1,285 @@
+//! Bind the code rustc actually compiled into the selected integration
+//! harness. A module path, cfg_attr or include macro can reach outside
+//! tests/. A different helper or expected value is not a regression.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context, Result, bail, ensure};
+
+use crate::git_text_owned;
+
+pub(super) type Inputs = BTreeMap<String, String>;
+
+fn regular_path(root: &Path, path: &str) -> Result<PathBuf> {
+    let mut relative = PathBuf::new();
+    let source = Path::new(path);
+    let path = if source.is_absolute() {
+        source.strip_prefix(root).context("non-local Cargo input")?
+    } else {
+        source
+    };
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        match part {
+            Component::CurDir => continue,
+            Component::ParentDir if relative.pop() => continue,
+            Component::Normal(name) if name != ".git" => relative.push(name),
+            _ => bail!("unsafe Cargo input path"),
+        }
+        let item = root.join(&relative).symlink_metadata()?;
+        ensure!(
+            if parts.peek().is_none() {
+                item.is_file()
+            } else {
+                item.is_dir()
+            },
+            "non-regular Cargo input"
+        );
+    }
+    ensure!(!relative.as_os_str().is_empty(), "empty Cargo input");
+    Ok(relative)
+}
+
+// Only the conventional local debug-profile spelling is supported. Never
+// trust arbitrary paths or filenames printed by a command on stderr.
+fn dep_file(root: &Path, target: &str, diagnostics: &str) -> Result<PathBuf> {
+    let mut rows = diagnostics
+        .lines()
+        .filter_map(|s| s.trim_start().strip_prefix("Running "));
+    let (label, exe) = rows
+        .next()
+        .and_then(|s| s.strip_suffix(')'))
+        .and_then(|s| s.rsplit_once(" ("))
+        .context("missing Cargo integration executable")?;
+    ensure!(
+        label == target && rows.next().is_none(),
+        "ambiguous Cargo executable"
+    );
+    let exe = exe.strip_suffix(".exe").unwrap_or(exe);
+    let (name, hash) = exe
+        .strip_prefix("target/debug/deps/")
+        .and_then(|s| s.rsplit_once('-'))
+        .context("unsupported Cargo output location")?;
+    let expected = target
+        .strip_prefix("tests/")
+        .and_then(|s| s.strip_suffix(".rs"))
+        .context("unsupported integration target")?;
+    ensure!(
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            && (name == expected || name == expected.replace('-', "_"))
+            && hash.len() == 16
+            && hash.bytes().all(|c| c.is_ascii_hexdigit()),
+        "invalid Cargo integration executable"
+    );
+    Ok(root.join(regular_path(root, &format!("{exe}.d"))?))
+}
+
+fn collect(root: &Path, target: &str, stderr: &Path, head: Option<&str>) -> Result<Inputs> {
+    let root = root.canonicalize()?;
+    let stream = stderr.symlink_metadata()?;
+    ensure!(
+        stream.is_file()
+            && stream.len() <= super::super::command::PROOF_COMMAND_STREAM_MAX_BYTES as u64,
+        "unsupported Cargo diagnostic stream"
+    );
+    let dep = dep_file(&root, target, &fs::read_to_string(stderr)?)?;
+    ensure!(dep.metadata()?.len() <= 1024 * 1024, "large Cargo dep-info");
+    let info = fs::read_to_string(&dep)?;
+    let sources = info
+        .lines()
+        .next()
+        .and_then(|s| s.strip_prefix(dep.to_str()?))
+        .and_then(|s| s.strip_prefix(": "))
+        .context("unexpected Cargo dep-info rule")?;
+    ensure!(
+        !sources.contains(['\\', '\t', '\r']),
+        "unsupported Cargo dep-info escape"
+    );
+    let mut inputs = Inputs::new();
+    for item in sources.split(' ') {
+        let path = regular_path(&root, item)?
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid Cargo input name"))?;
+        inputs.insert(path, String::new());
+    }
+    ensure!(
+        inputs.contains_key(target),
+        "missing integration root in Cargo dep-info"
+    );
+    let names: Vec<_> = inputs.keys().cloned().collect();
+    for chunk in names.chunks(64) {
+        let mut hash = vec!["hash-object", "--no-filters", "--"];
+        hash.extend(chunk.iter().map(String::as_str));
+        let objects = git_text_owned(&root, &hash)?;
+        ensure!(
+            objects.lines().count() == chunk.len(),
+            "missing Cargo input digest"
+        );
+        for (key, value) in chunk.iter().zip(objects.lines()) {
+            inputs.insert(key.clone(), value.to_owned());
+        }
+        if let Some(head) = head {
+            let mut show = vec!["--literal-pathspecs", "ls-tree", "-z", head, "--"];
+            show.extend(chunk.iter().map(String::as_str));
+            let listed = git_text_owned(&root, &show)?;
+            let mut count = 0;
+            for record in listed.split_terminator('\0') {
+                let (info, path) = record
+                    .split_once('\t')
+                    .context("invalid Cargo input entry")?;
+                let (mode, oid) = info.split_once(" blob ").context("non-blob Cargo input")?;
+                ensure!(
+                    matches!(mode, "100644" | "100755")
+                        && inputs.get(path).is_some_and(|actual| actual == oid),
+                    "Cargo input differs from the reviewed head"
+                );
+                count += 1;
+            }
+            ensure!(count == chunk.len(), "uncommitted Cargo input");
+        }
+    }
+    Ok(inputs)
+}
+
+/// Capture only repo-relative paths and blob IDs. The raw dep-info can
+/// contain absolute machine paths and environment values.
+pub(super) fn capture(
+    root: &Path,
+    target: &str,
+    stderr: &Path,
+    head: Option<&str>,
+) -> Result<Inputs> {
+    let result = collect(root, target, stderr, head);
+    let record = match &result {
+        Ok(entries) => serde_json::json!({"target":target,"inputs":entries}),
+        Err(_) => serde_json::json!({"target":target,"inputs":null}),
+    };
+    fs::write(
+        stderr.with_file_name("cargo-test-inputs.json"),
+        serde_json::to_vec_pretty(&record)?,
+    )?;
+    result
+}
+
+pub(super) fn check(head: Result<Inputs>, base: Option<Result<Inputs>>) -> Result<()> {
+    let head = head.context("head integration inputs unavailable")?;
+    let base = base.context("base integration evidence missing")??;
+    for path in head.keys().chain(base.keys()) {
+        if base.get(path) != head.get(path) {
+            bail!("Cargo integration input {path} differs between head and base plus tests");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_inputs_keep_the_actual_modules_and_ignore_unrelated_sources() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path().canonicalize()?;
+        let out = tempfile::tempdir()?;
+        let stderr = out.path().join("stderr.txt");
+        let target = "tests/limit.rs";
+        let exe = "target/debug/deps/limit-0123456789abcdef";
+        let dep = root.join(format!("{exe}.d"));
+        let valid = format!("     Running {target} ({exe})\n");
+        for path in ["target/debug/deps", "tests", "src", "docs"] {
+            fs::create_dir_all(root.join(path))?;
+        }
+        for path in [
+            target,
+            "tests/unrelated.rs",
+            "src/helper.rs",
+            "docs/limit.txt",
+        ] {
+            fs::write(root.join(path), path)?;
+        }
+        git_text_owned(&root, &["init", "-q"])?;
+        git_text_owned(&root, &["add", "tests", "docs", "src"])?;
+        let tree = git_text_owned(&root, &["write-tree"])?;
+        let tree = Some(tree.trim());
+        let set_rule = |inputs: &str| {
+            fs::write(
+                &dep,
+                format!("{}: {inputs}\n\n# env-dep:FOO=private\n", dep.display()),
+            )
+        };
+        fs::write(&stderr, &valid)?;
+        set_rule(&format!(
+            "{target} tests/../docs/limit.txt {}/src/helper.rs",
+            root.display()
+        ))?;
+        let head = capture(&root, target, &stderr, tree)?;
+        assert_eq!(
+            head.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["docs/limit.txt", "src/helper.rs", target]
+        );
+        let recorded = fs::read_to_string(out.path().join("cargo-test-inputs.json"))?;
+        assert!(!recorded.contains("private") && !recorded.contains(&*root.to_string_lossy()));
+        let record: serde_json::Value = serde_json::from_str(&recorded)?;
+        assert_eq!(record["inputs"], serde_json::to_value(&head)?);
+        check(Ok(head.clone()), Some(Ok(head.clone())))?;
+        fs::write(root.join("src/helper.rs"), "other")?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        let changed = capture(&root, target, &stderr, None)?;
+        let different = check(Ok(head.clone()), Some(Ok(changed)))
+            .err()
+            .context("different test inputs accepted")?;
+        assert_eq!(
+            different.to_string(),
+            "Cargo integration input src/helper.rs differs between head and base plus tests"
+        );
+        set_rule(target)?;
+        let fewer = capture(&root, target, &stderr, tree)?;
+        assert!(check(Ok(head.clone()), Some(Ok(fewer.clone()))).is_err());
+        assert!(check(Ok(fewer), Some(Ok(head.clone()))).is_err());
+        assert!(check(Ok(head), None).is_err());
+        for names in [
+            "tests/../docs/limit.txt",
+            "tests/limit.rs ../../file",
+            "tests/limit.rs .git/config",
+            "tests/limit.rs docs/missing",
+            r"tests/limit.rs docs/limit\ text",
+            "tests/limit.rs /outside",
+        ] {
+            set_rule(names)?;
+            assert!(capture(&root, target, &stderr, tree).is_err(), "{names}");
+        }
+        set_rule(target)?;
+        for row in [
+            String::new(),
+            valid.repeat(2),
+            valid.replace("0123456789abcdef", "42"),
+            valid.replace(exe, "../other"),
+            valid.replace("deps/limit", "deps/other"),
+            valid.replace(target, "tests/other.rs"),
+        ] {
+            fs::write(&stderr, &row)?;
+            assert!(capture(&root, target, &stderr, tree).is_err(), "{row}");
+        }
+        fs::write(&stderr, &valid)?;
+        fs::remove_file(&dep)?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(target), &dep)?;
+            assert!(capture(&root, target, &stderr, tree).is_err());
+        }
+        let missing: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.path().join("cargo-test-inputs.json"))?)?;
+        assert_eq!(
+            missing,
+            serde_json::json!({"target": target,"inputs": null})
+        );
+        Ok(())
+    }
+}

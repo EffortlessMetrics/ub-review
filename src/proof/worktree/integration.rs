@@ -120,20 +120,5 @@ pub(super) fn verify(root: &Path, base: &Path, diff: &DiffContext, target: &str)
             }
         }
     }
-    for &(path, _) in &files {
-        if path.ends_with(".rs") {
-            let code = fs::read_to_string(root.join(path))?;
-            let compact = code.split_whitespace().collect::<String>();
-            for (start, end) in [("#[path=", ']'), ("include!(", ')')] {
-                if compact.split(start).skip(1).any(|rest| {
-                    rest.split(end)
-                        .next()
-                        .is_some_and(|value| value.contains(".."))
-                }) {
-                    bail!("external Rust test helper in {path} requires the general patch");
-                }
-            }
-        }
-    }
     Ok(())
 }

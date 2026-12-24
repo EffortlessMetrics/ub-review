@@ -9,6 +9,8 @@ use anyhow::{Context, Result};
 use crate::task_ledger::TaskNonExecutionDisposition;
 use crate::*;
 
+mod inputs;
+
 /// Cargo returns 101 for both compilation errors and failing tests, and
 /// returns zero when a filter selected nothing. Keep the process outcome in
 /// the command receipt. A test verdict additionally requires completed cases.
@@ -616,7 +618,24 @@ where
             ));
         }
     };
-    let mut cleanup = || cleanup_base_plus_tests(root, &base_root);
+    let head_inputs = request
+        .cargo_integration
+        .map(|target| inputs::capture(root, target, &out.join(&head.stderr), Some(&diff.head)));
+    let mut base_inputs = None;
+    // Read dep-info only after child completion and before the temporary
+    // checkout disappears. Failure to read evidence must not block cleanup.
+    let mut cleanup = || {
+        if let Some(target) = request.cargo_integration {
+            let stderr = out
+                .join(super::command::proof_command_directory(
+                    &task.id,
+                    "base-plus-tests",
+                ))
+                .join("stderr.txt");
+            base_inputs = Some(inputs::capture(&base_root, target, &stderr, None));
+        }
+        cleanup_base_plus_tests(root, &base_root)
+    };
     let base = run_proof_command_receipt_for_task_with_cleanup(
         &base_root,
         out,
@@ -631,27 +650,32 @@ where
         runner,
     )?;
     let base_witness = CargoWitness::read(out, &base_spec, &base);
-    let (result, reason) = match base.status.as_str() {
+    let input_failure = head_inputs.and_then(|head| inputs::check(head, base_inputs).err());
+    let (result, reason) = match (base.status.as_str(), input_failure) {
         _ if !base_witness.comparable_to(&head_witness) => (
             "test_execution_unproven".to_owned(),
             missing_test_reason(&base),
         ),
-        "failed" if base.exit_code.is_some() => (
+        ("passed" | "failed", Some(error)) if base.exit_code.is_some() => (
+            "test_execution_unproven".to_owned(),
+            format!("Cargo test inputs unproven: {error:#}"),
+        ),
+        ("failed", _) if base.exit_code.is_some() => (
             "discriminating".to_owned(),
             format!("HEAD passed; base+tests failed: {}", base.reason),
         ),
-        "failed" => (
+        ("failed", _) => (
             "terminated_without_exit_code".to_owned(),
             format!(
                 "HEAD passed; base+tests terminated without an exit code: {}",
                 base.reason
             ),
         ),
-        "passed" => (
+        ("passed", _) => (
             "non_discriminating".to_owned(),
             "HEAD and base+tests both passed".to_owned(),
         ),
-        "timed_out" => (
+        ("timed_out", _) => (
             "timed_out".to_owned(),
             format!("base+tests timed out: {}", base.reason),
         ),
