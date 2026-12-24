@@ -4731,6 +4731,13 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         }
     };
     sensor_task_ledger.write_artifacts(&args.review.out)?;
+    // Summary reconstruction needs a complete attempt, including the
+    // physical execution ledger. A failed write leaves the attempt open.
+    event_log.append(
+        "run_finished",
+        serde_json::json!({"run_dir": args.review.out}),
+    )?;
+    event_log.sync()?;
     let summary = render_summary(&args.review.out, &plan, &diff)?;
     fs::write(args.review.out.join("running-summary.md"), &summary)?;
     if config.review.github_summary && !args.no_github_summary {
@@ -6377,8 +6384,6 @@ fn write_review_artifacts(
             build_github_review_skip_receipt(args, &review, config.review_body.summary_only_body),
         )?;
     }
-    event_log.append("run_finished", serde_json::json!({"run_dir": out}))?;
-    event_log.sync()?;
     Ok(gate_outcome)
 }
 

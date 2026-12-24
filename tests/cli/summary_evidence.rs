@@ -1174,3 +1174,82 @@ fn unresolved_latest_run_cannot_overwrite_the_retained_summary() -> Result<()> {
     assert_eq!(fixture.summary(&out)?.as_bytes(), before);
     Ok(())
 }
+
+#[test]
+fn interrupted_plan_write_cannot_mix_a_new_header_with_an_old_gate() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("interrupted-plan", "", false)?;
+    let gate = out.join("review/gate_outcome.json");
+    let before = fs::read(&gate)?;
+    let cfg = fixture.temp.path().join("interrupted-plan.toml");
+    write_file(&fixture.repo.join("B.md"), "New revision\n")?;
+    run(&fixture.repo, "git", &["add", "."])?;
+    run(&fixture.repo, "git", &["commit", "-m", "new revision"])?;
+    let head = super::run_capture_with_env(&fixture.repo, "git", &["rev-parse", "HEAD"], &[])?;
+    let args = [
+        "plan",
+        "--write",
+        "--root",
+        path_str(&fixture.repo)?,
+        "--config",
+        path_str(&cfg)?,
+        "--base",
+        "HEAD~1",
+        "--head",
+        head.trim(),
+        "--out",
+        path_str(&out)?,
+    ];
+    let broken = out.join("effective-config.json");
+    fs::rename(&broken, fixture.temp.path().join("saved-config.json"))?;
+    fs::create_dir(&broken)?;
+    run_expect_failure(fixture.temp.path(), BIN, &args)?;
+    assert!(fs::read_to_string(out.join("plan.json"))?.contains(head.trim()));
+    let error = run_expect_failure(
+        fixture.temp.path(),
+        BIN,
+        &["summary", "--run-dir", path_str(&out)?],
+    )?;
+    assert!(
+        error.contains("resolved-plan.json") && error.contains("recover"),
+        "{error}"
+    );
+    assert!(!fs::read_to_string(out.join("running-summary.md"))?.contains("Compatibility Gate"));
+    fs::remove_dir(&broken)?;
+    run(fixture.temp.path(), BIN, &args)?;
+    let saved = fs::read_to_string(out.join("running-summary.md"))?;
+    assert!(
+        saved.contains(head.trim()) && !saved.contains("Compatibility Gate"),
+        "{saved}"
+    );
+    assert_eq!(fixture.summary(&out)?, saved);
+    assert_eq!(fs::read(gate)?, before);
+    Ok(())
+}
+
+#[test]
+fn failed_task_ledger_write_keeps_the_run_incomplete() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("unfinished", "", false)?;
+    let ledger = out.join("review/task_ledger_snapshot.json");
+    fs::rename(&ledger, fixture.temp.path().join("original-ledger.json"))?;
+    fs::create_dir(&ledger)?;
+    let error = fixture
+        .packet("unfinished", "", false)
+        .err()
+        .context("retry unexpectedly completed")?;
+    assert!(
+        format!("{error:#}").contains("task_ledger_snapshot.json"),
+        "{error:#}"
+    );
+    let summary = run_expect_failure(
+        fixture.temp.path(),
+        BIN,
+        &["summary", "--run-dir", path_str(&out)?],
+    )?;
+    assert!(summary.contains("incomplete run"), "{summary}");
+    assert!(!fs::read_to_string(out.join("running-summary.md"))?.contains("Compatibility Gate"));
+    Ok(())
+}
