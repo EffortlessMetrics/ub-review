@@ -211,6 +211,30 @@ The distinct outcomes a proof receipt can record, and the test that pins each:
 > emits a synthetic `skipped` base-plus-tests command receipt without running
 > anything (`red_green.rs:248-257`).
 
+### Inspect the actual test patch
+
+Use the directory containing the recorded base-plus-tests command streams.
+Each attempted selection writes `base-plus-tests-selection.json` there with
+the proof ID, base, head, included and excluded paths, and any refusal.
+When the patch has content, `patch_sha256` identifies the adjacent
+`base-plus-tests.patch`. A refused patch supplies no test verdict.
+The copies immediately under `proof/` describe only the last selection.
+
+The general selector still runs first. A mixed Rust module can prevent
+a safe unit-test transplant even when the selected command runs a separate
+Cargo integration binary. The broker can retry selection for a single
+changed `tests/<name>.rs` observed on the head with the same explicit
+`cargo test --test <name>` command and environment on both sides.
+The scoped patch takes changes under `tests/`, `test/` and `fixtures/`.
+The broker checks the complete committed test trees against each checkout,
+including raw helper and fixture bytes. Divergent helpers, missing or extra
+files, unsupported targets and ambiguous selection withhold proof.
+
+This is a conventional Cargo layout check. It cannot infer every dependency
+introduced by a build script, dynamic file access or generated code.
+Completed test cases and the same observed harness are still required.
+The original admission and command task identities apply to both sides.
+
 ## Exit-code contract
 
 The broker does **not** interpret exit codes by numeric value. The runner

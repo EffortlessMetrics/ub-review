@@ -17,6 +17,8 @@ use serde::Serialize;
 
 use crate::*;
 
+mod integration;
+
 pub(crate) const BASE_PLUS_TESTS_SELECTION_SCHEMA: &str = "ub-review.base_plus_tests_selection.v1";
 
 /// What the base+tests patch builder decided about one changed file.
@@ -41,6 +43,14 @@ pub(crate) struct BasePlusTestsSelection {
     /// Set when no trustworthy patch could be built; the caller must turn this
     /// into `base_patch_failed` rather than run a misleading base proof.
     pub(crate) refusal: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proof_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cargo_integration: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    patch_sha256: Option<String>,
+    #[serde(skip)]
+    mixed_rust: bool,
     #[serde(skip)]
     pub(crate) patch: String,
 }
@@ -50,6 +60,7 @@ pub(crate) struct BasePlusTestsSelection {
 #[derive(Clone, Copy)]
 pub(crate) struct BasePlusTestsRequest<'a> {
     pub(crate) diff: &'a DiffContext,
+    pub(crate) proof_id: Option<&'a str>,
     pub(crate) cargo_integration: Option<&'a str>,
 }
 
@@ -58,6 +69,7 @@ impl<'a> From<&'a DiffContext> for BasePlusTestsRequest<'a> {
         Self {
             diff,
             cargo_integration: None,
+            proof_id: None,
         }
     }
 }
@@ -68,10 +80,19 @@ pub(crate) fn prepare_base_plus_tests_worktree(
     request: BasePlusTestsRequest<'_>,
 ) -> Result<PathBuf> {
     let diff = request.diff;
-    let selection = base_plus_tests_selection(root, request)?;
-    if !selection.files.is_empty() {
-        write_base_plus_tests_selection(out, &selection)?;
+    // Preserve every successful general selection, including fixtures
+    // outside tests/. Fall back only on a mixed Rust hunk, never on an
+    // unreadable diff or a missing command witness.
+    let mut selection = base_plus_tests_selection(root, diff)?;
+    let scoped =
+        selection.mixed_rust && request.cargo_integration.is_some() && integration::supports(diff);
+    if scoped {
+        selection = base_plus_tests_selection(root, request)?;
     }
+    selection.proof_id = request.proof_id.map(str::to_owned);
+    selection.patch_sha256 =
+        (!selection.patch.is_empty()).then(|| sha256_hex(selection.patch.as_bytes()));
+    let patch_path = write_base_plus_tests_selection(out, &selection)?;
     if let Some(refusal) = &selection.refusal {
         bail!("{refusal}");
     }
@@ -105,56 +126,71 @@ pub(crate) fn prepare_base_plus_tests_worktree(
     })?;
 
     if !selection.patch.trim().is_empty() {
-        let proof_dir = out.join("proof");
-        fs::create_dir_all(&proof_dir)
-            .with_context(|| format!("create {}", proof_dir.display()))?;
-        let patch_path = proof_dir.join("base-plus-tests.patch");
-        fs::write(&patch_path, &selection.patch)
-            .with_context(|| format!("write {}", patch_path.display()))?;
-
         let mut apply_args = vec!["apply".as_ref(), "--whitespace=nowarn".as_ref()];
         if request.cargo_integration.is_some() {
-            apply_args.push("--include=tests/*".as_ref());
+            apply_args.push("--index".as_ref());
+        }
+        if scoped {
+            for pattern in [
+                "--include=tests/*",
+                "--include=test/*",
+                "--include=fixtures/*",
+            ] {
+                apply_args.push(pattern.as_ref());
+            }
         }
         apply_args.push(patch_path.as_os_str());
         if let Err(error) = git_text_owned(&worktree, &apply_args)
             .with_context(|| format!("apply test-only patch in {}", worktree.display()))
         {
             let _ = cleanup_base_plus_tests_worktree(root, &worktree);
+            selection.refusal = Some("the selected patch could not be applied".to_owned());
+            write_base_plus_tests_selection(&out, &selection)?;
             return Err(error);
         }
     }
 
     if let Some(target) = request.cargo_integration
-        && let Err(error) = check_integration_test(root, &worktree, &diff.head, target)
+        && let Err(error) = integration::verify(root, &worktree, diff, target)
     {
         let _ = cleanup_base_plus_tests_worktree(root, &worktree);
+        selection.refusal = Some(error.to_string());
+        write_base_plus_tests_selection(&out, &selection)?;
         return Err(error);
     }
     Ok(worktree)
 }
 
-fn check_integration_test(root: &Path, base: &Path, head: &str, target: &str) -> Result<()> {
-    let expected = git_show_content(root, head, target)
-        .with_context(|| format!("read committed Cargo integration test {target}"))?;
-    for checkout in [root, base] {
-        if !checkout.join("tests").symlink_metadata()?.is_dir()
-            || !checkout.join(target).symlink_metadata()?.is_file()
-            || fs::read(checkout.join(target))? != expected.as_bytes()
-        {
-            bail!("Cargo integration test {target} differs from the reviewed file");
-        }
+/// Keep the selection and patch next to the command streams. A different
+/// proof may choose a different patch or be refused. The legacy top-level
+/// files only describe the most recent selection.
+fn write_base_plus_tests_selection(
+    out: &Path,
+    selection: &BasePlusTestsSelection,
+) -> Result<PathBuf> {
+    let legacy = std::path::absolute(out)?.join("proof");
+    let mut directories = vec![legacy.clone()];
+    if let Some(id) = &selection.proof_id {
+        directories.push(
+            legacy
+                .join(sanitize_artifact_name(id))
+                .join("base-plus-tests"),
+        );
     }
-    Ok(())
-}
-
-fn write_base_plus_tests_selection(out: &Path, selection: &BasePlusTestsSelection) -> Result<()> {
-    let proof_dir = out.join("proof");
-    fs::create_dir_all(&proof_dir).with_context(|| format!("create {}", proof_dir.display()))?;
-    let path = proof_dir.join("base-plus-tests-selection.json");
-    let body = serde_json::to_string_pretty(selection)?;
-    fs::write(&path, format!("{body}\n")).with_context(|| format!("write {}", path.display()))?;
-    Ok(())
+    let body = format!("{}\n", serde_json::to_string_pretty(selection)?);
+    let mut path = legacy;
+    for dir in directories {
+        fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        path = dir.join("base-plus-tests.patch");
+        if !selection.patch.is_empty() {
+            fs::write(&path, &selection.patch)?;
+        } else if path.try_exists()? {
+            fs::remove_file(&path)?;
+        }
+        let record = dir.join("base-plus-tests-selection.json");
+        fs::write(&record, &body).with_context(|| format!("write {}", record.display()))?;
+    }
+    Ok(path)
 }
 
 /// Build the base+tests patch: whole sections for genuinely test-only paths,
@@ -167,6 +203,7 @@ pub(crate) fn base_plus_tests_selection<'a>(
     let BasePlusTestsRequest {
         diff,
         cargo_integration,
+        ..
     } = request.into();
     let mut files = Vec::new();
     let mut whole_file_paths = Vec::new();
@@ -176,7 +213,7 @@ pub(crate) fn base_plus_tests_selection<'a>(
         if !is_repo_relative_path(&path) {
             files.push(excluded(&path, "path is not repo-relative"));
         } else if let Some(target) = cargo_integration {
-            if path.starts_with("tests/") {
+            if integration::in_tree(&path) {
                 whole_file_paths.push(path);
             } else {
                 files.push(excluded(
@@ -201,6 +238,10 @@ pub(crate) fn base_plus_tests_selection<'a>(
         head: diff.head.clone(),
         files,
         refusal: None,
+        proof_id: None,
+        cargo_integration: cargo_integration.map(str::to_owned),
+        patch_sha256: None,
+        mixed_rust: false,
         patch: String::new(),
     };
     if whole_file_paths.is_empty() && split_paths.is_empty() {
@@ -308,7 +349,8 @@ pub(crate) fn base_plus_tests_selection<'a>(
             RustFileDecision::Excluded(reason) => {
                 selection.files.push(excluded(&key, &reason));
             }
-            RustFileDecision::Refused(reason) => {
+            RustFileDecision::Refused(reason, mixed) => {
+                selection.mixed_rust = mixed;
                 selection.refusal = Some(reason);
                 selection
                     .files
@@ -347,7 +389,7 @@ enum RustFileDecision {
         dropped: usize,
     },
     Excluded(String),
-    Refused(String),
+    Refused(String, bool),
 }
 
 /// Classify one Rust file's hunks against the `#[cfg(test)]` regions of the old
@@ -411,16 +453,22 @@ fn classify_rust_patch_file(
                 Some(true) => kept.push(range),
                 Some(false) => dropped += 1,
                 None if new_file => {
-                    return Ok(RustFileDecision::Refused(format!(
-                        "{} is a new Rust file adding production code and its tests together; a base+tests patch cannot add the test without the code under test",
-                        file.new_path
-                    )));
+                    return Ok(RustFileDecision::Refused(
+                        format!(
+                            "{} is a new Rust file adding production code and its tests together; a base+tests patch cannot add the test without the code under test",
+                            file.new_path
+                        ),
+                        true,
+                    ));
                 }
                 None => {
-                    return Ok(RustFileDecision::Refused(format!(
-                        "{} hunk at old line {} mixes test and production changes; refusing to build a base+tests patch that could carry the fix",
-                        file.new_path, hunk.old_start
-                    )));
+                    return Ok(RustFileDecision::Refused(
+                        format!(
+                            "{} hunk at old line {} mixes test and production changes; refusing to build a base+tests patch that could carry the fix",
+                            file.new_path, hunk.old_start
+                        ),
+                        true,
+                    ));
                 }
             }
         }
@@ -451,9 +499,12 @@ fn classify_rust_patch_file(
 
 fn unscannable(mentions_test: bool, subject: &str) -> RustFileDecision {
     if mentions_test {
-        RustFileDecision::Refused(format!(
-            "could not resolve Rust test regions of {subject}, and the diff touches test code; refusing to guess which hunks are tests"
-        ))
+        RustFileDecision::Refused(
+            format!(
+                "could not resolve Rust test regions of {subject}, and the diff touches test code; refusing to guess which hunks are tests"
+            ),
+            false,
+        )
     } else {
         RustFileDecision::Excluded(format!(
             "could not resolve Rust test regions of {subject}, and the diff touches no test code"
@@ -666,6 +717,186 @@ mod tests {
     /// live in the same `src/*.rs` file.
     const BASE_SOURCE: &str = "pub fn classify(value: u8) -> &'static str {\n    if value > 10 {\n        \"high\"\n    } else {\n        \"low\"\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn classifies_high() {\n        assert_eq!(classify(11), \"high\");\n    }\n}\n";
     const HEAD_SOURCE: &str = "pub fn classify(value: u8) -> &'static str {\n    if value >= 10 {\n        \"high\"\n    } else {\n        \"low\"\n    }\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn classifies_high() {\n        assert_eq!(classify(11), \"high\");\n    }\n\n    #[test]\n    fn classifies_boundary() {\n        assert_eq!(classify(10), \"high\");\n    }\n}\n";
+
+    fn integration_subject(root: &Path, divergent: bool) -> Result<DiffContext> {
+        init_repo(root)?;
+        fs::create_dir_all(root.join("tests/common"))?;
+        fs::create_dir_all(root.join("fixtures"))?;
+        fs::create_dir_all(root.join("src"))?;
+        fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname='example'\nversion='0.1.0'\nedition='2021'\n",
+        )?;
+        fs::write(root.join("src/lib.rs"), BASE_SOURCE)?;
+        fs::write(root.join("fixtures/limit.txt"), "9\n")?;
+        fs::write(
+            root.join("tests/common/mod.rs"),
+            "pub const LIMIT: u8 = 10;\n",
+        )?;
+        let mut base = commit_all(root, "base")?;
+        if divergent {
+            run_test_command(root, "git", &["switch", "-c", "other-base"])?;
+            fs::write(
+                root.join("tests/common/mod.rs"),
+                "pub const LIMIT: u8 = 9;\n",
+            )?;
+            base = commit_all(root, "different helper only on base")?;
+            run_test_command(root, "git", &["switch", "main"])?;
+        }
+        fs::write(root.join("fixtures/limit.txt"), "10\n")?;
+        fs::write(
+            root.join("tests/boundary.rs"),
+            "mod common;\n#[test]\nfn limit() { assert_eq!(common::LIMIT.to_string(), include_str!(\"../fixtures/limit.txt\").trim()); }\n",
+        )?;
+        fs::write(root.join("src/mixed.rs"), HEAD_SOURCE)?;
+        let head = commit_all(root, "fixture, test and unrelated module")?;
+        Ok(diff_context(
+            &base,
+            &head,
+            &["fixtures/limit.txt", "tests/boundary.rs", "src/mixed.rs"],
+        ))
+    }
+
+    #[test]
+    fn each_attempt_keeps_its_fixture_and_selection_in_both_orders() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let diff = integration_subject(root, false)?;
+        for order in [[true, false], [false, true]] {
+            let out = tempfile::tempdir()?;
+            for scoped in order {
+                let result = prepare_base_plus_tests_worktree(
+                    root,
+                    out.path(),
+                    BasePlusTestsRequest {
+                        diff: &diff,
+                        proof_id: Some(if scoped { "integration" } else { "general" }),
+                        cargo_integration: scoped.then_some("tests/boundary.rs"),
+                    },
+                );
+                if scoped {
+                    let worktree = result?;
+                    assert_eq!(
+                        fs::read_to_string(worktree.join("fixtures/limit.txt"))?,
+                        "10\n"
+                    );
+                    assert!(!worktree.join("src/mixed.rs").exists());
+                    cleanup_base_plus_tests_worktree(root, &worktree)?;
+                } else {
+                    assert!(result.is_err_and(|e| e.to_string().contains("src/mixed.rs")));
+                }
+            }
+            let proof = out.path().join("proof");
+            for id in ["integration", "general"] {
+                let attempt = proof.join(id).join("base-plus-tests");
+                let record: serde_json::Value = serde_json::from_slice(&fs::read(
+                    attempt.join("base-plus-tests-selection.json"),
+                )?)?;
+                assert_eq!(record["proof_id"], id);
+                assert_eq!(record["head"], diff.head);
+                assert_eq!(record["base"], diff.base);
+                let patch = attempt.join("base-plus-tests.patch");
+                if id == "integration" {
+                    assert_eq!(record["cargo_integration"], "tests/boundary.rs");
+                    assert!(record["refusal"].is_null());
+                    let actual = fs::read_to_string(patch)?;
+                    assert_eq!(record["patch_sha256"], sha256_hex(actual.as_bytes()));
+                    assert!(
+                        actual.contains("fixtures/limit.txt")
+                            && actual.contains("tests/boundary.rs")
+                    );
+                    assert!(!actual.contains("src/mixed.rs"));
+                } else {
+                    assert!(
+                        record["refusal"]
+                            .as_str()
+                            .is_some_and(|s| s.contains("src/mixed.rs"))
+                    );
+                    assert!(record.get("patch_sha256").is_none() && !patch.exists());
+                }
+            }
+            assert_eq!(proof.join("base-plus-tests.patch").exists(), order[1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stale_or_untracked_helpers_and_divergent_bases_cannot_supply_a_red() -> Result<()> {
+        for case in [
+            "base",
+            "local",
+            "extra",
+            "omitted",
+            "production",
+            "external",
+        ] {
+            let repo = tempfile::tempdir()?;
+            let out = tempfile::tempdir()?;
+            let root = repo.path();
+            let mut diff = integration_subject(root, case == "base")?;
+            let diagnostic = match case {
+                "base" => "index differs",
+                "local" => {
+                    fs::write(
+                        root.join("tests/common/mod.rs"),
+                        "pub const LIMIT: u8 = 0;\n",
+                    )?;
+                    "tree differs"
+                }
+                "extra" => {
+                    fs::write(
+                        root.join("tests/common/extra.rs"),
+                        "pub const LIMIT: u8 = 1;\n",
+                    )?;
+                    "untracked integration support"
+                }
+                "omitted" => {
+                    // Model a quoted path omitted by a name-only reader.
+                    fs::write(root.join("tests/common/é.txt"), "10\n")?;
+                    diff.head = commit_all(root, "unlisted Unicode support")?;
+                    "index differs"
+                }
+                "production" => {
+                    fs::write(
+                        root.join("Cargo.toml"),
+                        "[package]\nname='example'\nversion='0.1.0'\n[lib]\npath='tests/common/mod.rs'\n",
+                    )?;
+                    diff.head = commit_all(root, "production target under tests")?;
+                    "nonstandard production path"
+                }
+                _ => {
+                    fs::write(
+                        root.join("tests/boundary.rs"),
+                        "#[path = \"../src/helper.rs\"]\nmod support;\n",
+                    )?;
+                    diff.head = commit_all(root, "external test helper")?;
+                    "external Rust test helper"
+                }
+            };
+            let problem = prepare_base_plus_tests_worktree(
+                root,
+                out.path(),
+                BasePlusTestsRequest {
+                    diff: &diff,
+                    proof_id: Some("test"),
+                    cargo_integration: Some("tests/boundary.rs"),
+                },
+            )
+            .err()
+            .context("drifting integration checkout accepted")?;
+            assert!(
+                problem.to_string().contains(diagnostic),
+                "{case}: {problem:#}"
+            );
+            let evidence: serde_json::Value = serde_json::from_slice(&fs::read(
+                out.path()
+                    .join("proof/test/base-plus-tests/base-plus-tests-selection.json"),
+            )?)?;
+            assert_eq!(evidence["refusal"], problem.to_string());
+            assert!(!out.path().join("proof-worktrees/base-plus-tests").exists());
+        }
+        Ok(())
+    }
 
     fn mixed_rust_repo(root: &Path) -> Result<(String, String)> {
         init_repo(root)?;

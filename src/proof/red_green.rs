@@ -579,6 +579,7 @@ where
     let base_spec = proof_task_command_spec(task, "base-plus-tests");
     let request = BasePlusTestsRequest {
         diff,
+        proof_id: Some(&task.id),
         cargo_integration: head_witness.changed_integration_test(&head_spec, &base_spec, diff),
     };
     let base_root = match prepare_base_plus_tests(root, out, request) {
@@ -1047,6 +1048,7 @@ mod tests {
             out.path(),
             BasePlusTestsRequest {
                 diff: &diff,
+                proof_id: None,
                 cargo_integration: Some("tests/boundary.rs"),
             },
         );
