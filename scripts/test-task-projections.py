@@ -457,6 +457,25 @@ class Projections(unittest.TestCase):
                 self.assertEqual(subject.request_status("a", receipts), status)
                 self.assertEqual(subject.request_status("b", receipts), "deduplicated")
 
+    def test_consistent_scheduler_copies_can_still_disagree_with_source_clocks(self):
+        metrics = read_json(self.root, "review/metrics.json")
+        scheduler = read_json(self.root, "review/scheduler.json")
+        for key in ("compiler_wall_ms", "proof_overlap_ms", "model", "proof"):
+            with self.subTest(key=key):
+                doc, other = copy.deepcopy(metrics), copy.deepcopy(scheduler)
+                run = doc["run"]
+                if key == "compiler_wall_ms":
+                    run[key] = 15
+                elif key == "proof_overlap_ms":
+                    run[key] = other["overlaps"][key] = 1
+                else:
+                    field = "loops" if key == "model" else "streams"
+                    for value in [run, other]:
+                        value[field][key]["started_at_offset_ms"] = 3
+                write_json(self.root, "review/metrics.json", doc)
+                write_json(self.root, "review/scheduler.json", other)
+                self.assertEqual(self.codes(), {"inconsistent_run_clocks"})
+
     def test_required_clock_projections_and_scalar_types(self):
         for name, code, mutate in [
                 ("scheduler", "scheduler_metric_mismatch", lambda s: s["loops"]["model"].update(wall_ms=False)),

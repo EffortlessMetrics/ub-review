@@ -1194,11 +1194,23 @@ def source_requests(packet: Packet, verifier: Any, requests: list[dict], proofs:
 def run_clocks(packet: Packet, verifier: Any, metrics: dict, scheduler: dict | None) -> None:
     """Compare duplicated clocks. Phase spans cannot reconstruct command time."""
     path = "review/scheduler.json"
-    capture_validation(packet, "review/metrics.json", lambda: verifier.require_run_loop_metrics(metrics),
-                       "invalid_run_timing")
+    source = "review/metrics.json"
+    valid = capture_validation(packet, source, lambda: (verifier.require_run_loop_metrics(metrics), True)[1],
+                               "invalid_run_timing")
+    run = packet.mapping(metrics, source, "run")
+    if valid:
+        # RunLoopMetrics v0 copies these values from the same accumulators.
+        # Coordination instead takes a union, so do not sum its contributors.
+        loops, roles, streams = run["loops"], run["scheduler_roles"], run["streams"]
+        if (not same(loops["compiler"]["wall_ms"], run["compiler_wall_ms"])
+                or any(not same(loops[key], roles[key]) for key in ("model", "proof", "evidence"))
+                or not same(streams["investigation"], loops["model"])
+                or not same(streams["proof"], loops["proof"])
+                or not same(run["model_proof_overlap_ms"], run["proof_overlap_ms"])
+                or not same(run["investigation_proof_overlap_ms"], run["proof_overlap_ms"])):
+            packet.issue("inconsistent_run_clocks", source)
     if scheduler is None:
         return
-    run = packet.mapping(metrics, "review/metrics.json", "run")
     for key in ("concurrency_model", "scheduler_profile", "local_proof_wall_excludes_model_wait",
                 "elapsed_wall_ms", "scheduler_roles", "streams", "loops", "phases"):
         if key not in scheduler or not same(scheduler[key], run.get(key)):
