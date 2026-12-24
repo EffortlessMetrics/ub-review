@@ -100,11 +100,27 @@ impl TaskLedgerRecorder {
         Ok(())
     }
 
-    pub(crate) fn seal(&self) -> Result<BTreeMap<String, String>> {
+    /// Bind the exact byte pair generated from this recorder. Replaying a
+    /// different valid pair for the same revision is insufficient.
+    pub(crate) fn seal_and_write(&self, out: &std::path::Path) -> Result<BTreeMap<String, String>> {
         let mut state = self.recording()?;
         ensure!(!state.sealed, "task recorder already sealed");
         state.sealed = true;
-        Ok(std::mem::take(&mut state.receipt_sha256))
+        let mut pins = std::mem::take(&mut state.receipt_sha256);
+        if state.inputs.is_empty() {
+            remove_task_ledger_artifacts(out)?;
+        } else {
+            let bytes = write_task_ledger_artifacts(out, &self.inner.revision, &state.inputs)?;
+            pins.insert(
+                "task_ledger_events.ndjson".into(),
+                crate::sha256_hex(&bytes.events_ndjson),
+            );
+            pins.insert(
+                "review/task_ledger_snapshot.json".into(),
+                crate::sha256_hex(&bytes.snapshot_json),
+            );
+        }
+        Ok(pins)
     }
 
     /// Append one event without making adapters rebuild the input envelope.
@@ -116,12 +132,11 @@ impl TaskLedgerRecorder {
     }
 
     pub(crate) fn write_artifacts(&self, out: &std::path::Path) -> Result<()> {
-        crate::execution_accounting::clear(out)?;
         let inputs = self.recording()?.inputs.clone();
         if inputs.is_empty() {
             return remove_task_ledger_artifacts(out);
         }
-        write_task_ledger_artifacts(out, &self.inner.revision, &inputs)
+        write_task_ledger_artifacts(out, &self.inner.revision, &inputs).map(|_| ())
     }
 
     #[cfg(test)]

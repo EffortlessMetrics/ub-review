@@ -10066,3 +10066,84 @@ fn terminal_execution_accounts_for_both_proof_sides_once_across_reused_runs() ->
     );
     Ok(())
 }
+
+#[test]
+fn narrowing_tools_preserves_prior_evidence_and_refuses_unclaimed_statuses() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    let out = temp.path().join("packet");
+    let draft = |tools: &str| -> Result<std::process::Output> {
+        Ok(Command::new(env!("CARGO_BIN_EXE_ub-review"))
+            .current_dir(&repo)
+            .args([
+                "run", "--root", ".", "--base", "HEAD~1", "--head", "HEAD", "--out",
+            ])
+            .arg(&out)
+            .args([
+                "--dry-run",
+                "--model-mode",
+                "off",
+                "--no-github-summary",
+                "--tools",
+                tools,
+            ])
+            .output()?)
+    };
+    let success = |result: std::process::Output| {
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    };
+    success(draft("tokmd,ripr")?);
+    let path = "sensors/tokmd/ub-review-sensor-status.json";
+    let old = fs::read(out.join(path))?;
+    let accounting = out.join("review/execution_accounting.json");
+    let first = read_json(&accounting)?;
+    let digest = json_str_field(&first["source_sha256"], path)?;
+    let retired = out.join(format!("sensors/tokmd/previous-status-{digest}.json"));
+
+    success(draft("ripr")?);
+    assert!(!out.join(path).exists());
+    assert_eq!(fs::read(&retired)?, old);
+    let current = read_json(&accounting)?;
+    assert!(current["source_sha256"].get(path).is_none());
+    assert_eq!(current["physical_executions"], 0);
+    let summary = fs::read_to_string(out.join("running-summary.md"))?;
+    let receipts = read_json(&out.join("review/proof_receipts.json"))?;
+    let count = receipts.as_array().context("receipt series")?.len();
+    assert!(summary.contains(&format!(
+        "Recorded `{count}` proof receipts across all sources, including skips"
+    )));
+    assert!(!summary.contains("Model-selected proof:"));
+    assert!(
+        json_array_field(&current, "tasks")?
+            .iter()
+            .all(|row| row["task_id"] != "sensor-tokmd")
+    );
+
+    // An unclaimed status is not ours. Refuse before rewriting the plan
+    // or replacing the previous generation's completion marker.
+    let plan = fs::read(out.join("plan.json"))?;
+    let marker = fs::read(&accounting)?;
+    fs::write(out.join(path), &old)?;
+    let unknown = draft("ripr")?;
+    assert!(!unknown.status.success());
+    assert_eq!(fs::read(out.join(path))?, old);
+    assert_eq!(fs::read(out.join("plan.json"))?, plan);
+    assert_eq!(fs::read(&accounting)?, marker);
+    fs::remove_file(out.join(path))?;
+
+    // Repeated narrowing is safe even when the archived bytes exist.
+    success(draft("tokmd,ripr")?);
+    success(draft("ripr")?);
+    assert_eq!(fs::read(&retired)?, old);
+    success(draft("tokmd,ripr")?);
+    fs::write(out.join(path), b"manual edit")?;
+    assert!(!draft("ripr")?.status.success());
+    assert_eq!(fs::read(out.join(path))?, b"manual edit");
+    Ok(())
+}

@@ -310,11 +310,11 @@ pub(crate) fn cmd_status(args: StatusArgs) -> Result<()> {
         cal.counts.proof_requests_model_selected
     );
     println!(
-        "  proof executed:               {}",
+        "  proof receipts (incl. skips)  {}",
         cal.counts.proof_requests_executed
     );
     println!(
-        "  proof receipts routed:        {}",
+        "  lane answers                  {}",
         cal.counts.proof_receipts_routed
     );
     println!(

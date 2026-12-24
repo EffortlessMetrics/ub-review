@@ -96,6 +96,20 @@ or grant posting or merge authority.
   bytes at aggregate publication. An absent, contradictory or stale join
   leaves the terminal record unavailable. Preserve ledger diagnostics.
   A new plan, proof publication or ledger write invalidates the old marker.
+  The ledger event stream and snapshot must also match the exact bytes
+  recorded by the current run, even for another attempt on the same revision.
+
+The legacy calibration field `proof_requests_executed` counts aggregate
+receipts, including skips. Its companion `proof_receipts_routed` counts
+lane answers. Neither measures physical execution.
+
+Use a single writer per output directory. When a new plan narrows the
+sensor selection, the producer checks the previous ledger and receipt
+digests before moving obsolete statuses into
+`sensors/<id>/previous-status-<sha256>.json`. Only the canonical
+`ub-review-sensor-status.json` belongs to the current inventory. Choose a
+fresh `--out` for older packets without a matching marker, unclaimed or
+modified files, links, or filesystems without hard links.
 
 `review/fill-ledger.json` covers optional investment and planner skips.
 Its new `investment_scope` is `optional_investment_v1`. The prior

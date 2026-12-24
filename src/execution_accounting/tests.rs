@@ -17,11 +17,15 @@ fn revision() -> RevisionRef {
 type Pins = BTreeMap<String, String>;
 
 fn fixture(out: &Path) -> Result<(Plan, Pins)> {
+    fixture_with_requirement(out, true)
+}
+
+fn fixture_with_requirement(out: &Path, require_success: bool) -> Result<(Plan, Pins)> {
     use TaskTerminalDisposition::*;
     let mut sensors = Vec::new();
     for status in ["ok", "failed", "timed_out", "missing", "skipped"] {
         let mut sensor = sensor_plan(status, "probe", status != "skipped");
-        sensor.required = matches!(status, "missing" | "ok");
+        sensor.required = status == "missing" || (status == "ok" && require_success);
         sensor.reason = "retained status detail".into();
         sensors.push(sensor);
     }
@@ -64,9 +68,8 @@ fn fixture(out: &Path) -> Result<(Plan, Pins)> {
     write_proof_receipt_artifacts(out, &[], Some(&revision))?;
     publish_terminal_portfolio(out, &revision, &[], &[], &[])?;
     ProofTaskLedger::new(recorder.clone()).reconcile_published_receipts(out)?;
-    let pins = recorder.seal()?;
-    ledger.write_artifacts(out)?;
-    assert!(recorder.seal().is_err());
+    let pins = recorder.seal_and_write(out)?;
+    assert!(recorder.seal_and_write(out).is_err());
     assert!(ledger.setup_started(&plan.sensors[0]).is_err());
     assert!(
         recorder
@@ -215,5 +218,34 @@ fn duplicate_commands_stale_receipts_and_unresolved_portfolio_entries_are_reject
     row.commands.pop();
     row.revision = None;
     assert!(collect(terminal, &row).is_err());
+    Ok(())
+}
+
+#[test]
+fn same_revision_valid_pair_cannot_replace_current_sensor_authority() -> Result<()> {
+    let old = tempfile::tempdir()?;
+    let current = tempfile::tempdir()?;
+    let (old_plan, old_pins) = fixture_with_requirement(old.path(), false)?;
+    let (plan, pins) = fixture(current.path())?;
+    publish(old.path(), &revision(), &old_plan, old_pins)?;
+    publish(current.path(), &revision(), &plan, pins.clone())?;
+    for name in [EVENTS, SNAPSHOT] {
+        fs::copy(old.path().join(name), current.path().join(name))?;
+    }
+    let outcome = publish(current.path(), &revision(), &plan, pins);
+    assert!(outcome.is_err());
+    assert!(!current.path().join(OUTPUT).exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_unknown_sensor_directory_is_not_silently_ignored() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let out = temp.path();
+    let (plan, pins) = fixture(out)?;
+    std::os::unix::fs::symlink(out.join("sensors/ok"), out.join("sensors/alias"))?;
+    assert!(publish(out, &revision(), &plan, pins).is_err());
+    assert!(!out.join(OUTPUT).exists());
     Ok(())
 }

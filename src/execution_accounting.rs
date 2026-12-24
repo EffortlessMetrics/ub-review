@@ -20,6 +20,10 @@ use crate::task_ledger::{
 use crate::task_ledger_artifact::verified_snapshots;
 use crate::{Plan, ProofReceipt, RevisionRef, remove_stale_file, sha256_hex};
 
+mod reuse;
+pub(crate) use reuse::prepare_reuse;
+
+const SCOPE: &str = "sensor_attempts_and_proof_commands_v1";
 const OUTPUT: &str = "review/execution_accounting.json";
 const TEMP: &str = "review/.execution_accounting.json.tmp";
 const EVENTS: &str = "task_ledger_events.ndjson";
@@ -396,34 +400,11 @@ pub(crate) fn publish(
             sensor.id
         );
     }
-    // Refuse extra terminal receipts even if no adapter claimed them. A
-    // reused output directory must not silently import a previous attempt.
-    let sensors = out.join("sensors");
-    if sensors.try_exists()? {
+    for id in reuse::status_ids(out)? {
         ensure!(
-            fs::symlink_metadata(&sensors)?.is_dir(),
-            "invalid sensors directory"
+            rows.contains_key(&format!("sensor-{id}")),
+            "orphan sensor receipt {id}"
         );
-        for entry in fs::read_dir(sensors)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let id = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| anyhow::anyhow!("invalid sensor name"))?;
-            if entry
-                .path()
-                .join("ub-review-sensor-status.json")
-                .try_exists()?
-            {
-                ensure!(
-                    rows.contains_key(&format!("sensor-{id}")),
-                    "orphan sensor receipt {id}"
-                );
-            }
-        }
     }
     let tasks = if rows.is_empty()
         && !out.join(EVENTS).try_exists()?
@@ -431,16 +412,23 @@ pub(crate) fn publish(
     {
         vec![]
     } else {
-        verified_snapshots(
-            &read_source(out, EVENTS, &mut digests)?,
-            &read_source(out, SNAPSHOT, &mut digests)?,
-            revision,
-        )?
+        let events = read_source(out, EVENTS, &mut digests)?;
+        let snapshot = read_source(out, SNAPSHOT, &mut digests)?;
+        for key in [EVENTS, SNAPSHOT] {
+            let pin = observed
+                .remove(key)
+                .with_context(|| format!("unsealed task ledger source {key}"))?;
+            ensure!(
+                digests.get(key) == Some(&pin),
+                "ledger source differs from this run's recorder: {key}"
+            );
+        }
+        verified_snapshots(&events, &snapshot, revision)?
     };
     let entries = join(revision, &tasks, rows, observed, &digests)?;
     let report = Accounting {
         schema: crate::artifacts::EXECUTION_ACCOUNTING_SCHEMA,
-        scope: "sensor_attempts_and_proof_commands_v1",
+        scope: SCOPE,
         authority: "shadow-only",
         revision,
         source_sha256: digests,

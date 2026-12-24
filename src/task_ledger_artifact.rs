@@ -91,14 +91,17 @@ pub(crate) fn write_task_ledger_artifacts(
     out: &Path,
     revision: &RevisionRef,
     inputs: &[TaskLedgerInput],
-) -> Result<()> {
+) -> Result<TaskLedgerArtifactBytes> {
+    crate::execution_accounting::clear(out)?;
     let artifacts = build_task_ledger_artifacts(revision, inputs)?;
     verify_task_ledger_artifacts(&artifacts.events_ndjson, &artifacts.snapshot_json, revision)?;
-    publish_task_ledger_artifacts(out, &artifacts, |_| Ok(()))
+    publish_task_ledger_artifacts(out, &artifacts, |_| Ok(()))?;
+    Ok(artifacts)
 }
 
 /// Remove the optional pair as one rollback-safe state transition.
 pub(crate) fn remove_task_ledger_artifacts(out: &Path) -> Result<()> {
+    crate::execution_accounting::clear(out)?;
     remove_task_ledger_artifacts_with_hook(out, |_| Ok(()))
 }
 

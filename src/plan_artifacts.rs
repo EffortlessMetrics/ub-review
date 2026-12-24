@@ -140,6 +140,7 @@ pub(crate) fn write_plan_artifacts(
     revision: Option<&RevisionAdmission>,
     selectors: PlanArtifactSelectors<'_>,
 ) -> Result<()> {
+    crate::execution_accounting::prepare_reuse(out, plan)?;
     clear_terminal_portfolio(out)?;
     fs::create_dir_all(out.join("input"))?;
     let profile = config.selected_profile()?;

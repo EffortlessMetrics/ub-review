@@ -400,8 +400,8 @@ fn render_calibration_summary(text: &mut String, out: &Path) {
             cal.reporter_questions
         ));
         text.push_str(&format!(
-            "- Model-selected proof: `{}` requested, `{}` executed, `{}` routed\n",
-            cal.proof_model_selected, cal.proof_executed, cal.proof_routed
+            "- Model selected `{}` proof requests\n- Recorded `{}` proof receipts across all sources, including skips\n- Recorded `{}` lane answers\n",
+            cal.proof_model_selected, cal.proof_receipts, cal.lane_answers
         ));
         text.push_str(&format!(
             "- Proof changed conclusions: `{}`\n",
@@ -422,8 +422,8 @@ struct CalibrationSummary {
     lane_continuations: usize,
     reporter_questions: usize,
     proof_model_selected: usize,
-    proof_executed: usize,
-    proof_routed: usize,
+    proof_receipts: usize,
+    lane_answers: usize,
     proof_changed_conclusions: usize,
     inline_comments: usize,
     summary_comments: usize,
@@ -461,11 +461,11 @@ fn read_calibration_summary(out: &Path) -> Option<CalibrationSummary> {
             .get("proof_requests_model_selected")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize,
-        proof_executed: counts
+        proof_receipts: counts
             .get("proof_requests_executed")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize,
-        proof_routed: counts
+        lane_answers: counts
             .get("proof_receipts_routed")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize,

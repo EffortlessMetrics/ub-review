@@ -956,7 +956,19 @@ mod worker_proof_tests {
         let encoded_absolute = out.join("proof").join(sanitize_artifact_name(&absolute_id));
         fs::create_dir_all(&encoded_absolute)?;
 
+        let superseded = [
+            "task_ledger_events.ndjson",
+            "review/task_ledger_snapshot.json",
+            "review/execution_accounting.json",
+        ];
+        fs::create_dir_all(out.join("review"))?;
+        for name in superseded {
+            fs::write(out.join(name), "prior run")?;
+        }
         prepare_worker_attempt(&out, "../escape")?;
+        for name in superseded {
+            ensure!(!out.join(name).exists(), "stale {name}");
+        }
         ensure!(traversal_victim.join("sentinel").exists());
         ensure!(!encoded_traversal.exists());
         prepare_worker_attempt(&out, &absolute_id)?;
@@ -4728,8 +4740,9 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     // All late sensor joins, proof publications and receipt references
     // precede this one-way boundary. No later ledger event can invalidate
     // the terminal execution accounting silently.
-    let observed = sensor_task_ledger.recorder().seal()?;
-    sensor_task_ledger.write_artifacts(&args.review.out)?;
+    let observed = sensor_task_ledger
+        .recorder()
+        .seal_and_write(&args.review.out)?;
     execution_accounting::publish(&args.review.out, &revision_ref, &plan, observed)?;
     let summary = render_summary(&args.review.out, &plan, &diff)?;
     fs::write(args.review.out.join("running-summary.md"), &summary)?;
