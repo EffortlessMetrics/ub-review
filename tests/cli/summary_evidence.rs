@@ -828,3 +828,66 @@ fn summary_rejects_gate_receipt_from_another_revision() -> Result<()> {
     assert_gate(&fixture.summary(&second)?, "pass", 0);
     Ok(())
 }
+
+#[test]
+fn draft_summary_leads_with_revision_bound_evidence_before_legacy_enforcement() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("draft-evidence", "", false)?;
+    let path = out.join("review/gate_outcome.json");
+    let original = fs::read(&path)?;
+    let gate = read_json(&path)?;
+    assert_eq!(gate["conclusion"], "pass");
+    assert_eq!(gate["gate_result"], "not_proven");
+    assert_eq!(gate["model_coverage"]["disposition"], "disabled");
+    let reviewed = gate["revision"]["reviewed_commit"]
+        .as_str()
+        .context("reviewed commit")?;
+    for summary in [
+        fs::read_to_string(out.join("running-summary.md"))?,
+        fixture.summary(&out)?,
+    ] {
+        let evidence = summary
+            .find("Recorded evidence `NOT_PROVEN`")
+            .context("missing evidence verdict")?;
+        let compatibility = summary
+            .find("Compatibility Gate: `pass`")
+            .context("missing legacy enforcement")?;
+        assert!(evidence < compatibility);
+        assert!(summary.contains("model review `disabled`"));
+        assert!(summary.contains(&format!("`candidate_head` `{reviewed}`")));
+        assert!(!summary.contains("- Gate: `pass`"));
+    }
+    fixture.gate_check(&out, true)?;
+    assert_eq!(fs::read(&path)?, original);
+    let rest = std::str::from_utf8(&original)?
+        .strip_prefix('{')
+        .context("object")?;
+    for duplicate in [
+        r#""gate_result":"pass","#,
+        r#""analysis_result":"clean","#,
+        r#""publication_result":"posted","#,
+        r#""model_coverage":{"disposition":"available"},"#,
+    ] {
+        fs::write(&path, format!("{{{duplicate}{rest}"))?;
+        let summary = fixture.summary(&out)?;
+        assert!(summary.contains("Gate: unavailable"), "{summary}");
+        assert!(!summary.contains("Recorded evidence `"));
+    }
+    let mut legacy = gate.clone();
+    let map = legacy.as_object_mut().context("gate object")?;
+    for key in [
+        "gate_result",
+        "analysis_result",
+        "publication_result",
+        "model_coverage",
+    ] {
+        map.remove(key);
+    }
+    fs::write(&path, serde_json::to_vec(&legacy)?)?;
+    let summary = fixture.summary(&out)?;
+    assert!(summary.contains("Recorded evidence unavailable"));
+    assert_gate(&summary, "pass", 0);
+    fs::write(&path, original)?;
+    Ok(())
+}

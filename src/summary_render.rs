@@ -219,13 +219,14 @@ pub(crate) fn render_review_efficiency_section(text: &mut String, out: &Path) {
 
     text.push_str("\n## Review efficiency\n\n");
     match read_gate_outcome(out) {
-        Ok((gate, admitted)) => {
+        Ok((gate, admitted, evidence)) => {
+            evidence.render(text);
             // Admission below restricts the conclusion to the gate-check
             // vocabulary; calibration is never a substitute for this input.
             let conclusion = admitted.conclusion.as_deref().unwrap_or("unknown");
             let blocking_reasons = admitted.reasons.len();
             text.push_str(&format!(
-                "- Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`)\n"
+                "- Compatibility Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`)\n"
             ));
             render_planner_required_proofs(text, &gate);
             render_configured_required_proofs(text, &gate);
@@ -660,9 +661,90 @@ fn render_planner_required_proofs(text: &mut String, gate: &serde_json::Value) {
     }
 }
 
-pub(crate) fn read_gate_outcome(
+// Parse from the original gate bytes, just like the compatibility verdict.
+// A Value round-trip would collapse duplicate keys and let an ambiguous
+// packet display an apparently definitive result.
+#[derive(Deserialize)]
+struct RecordedModelCoverage {
+    disposition: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RecordedEvidence {
+    revision: crate::RevisionRef,
+    gate_result: Option<String>,
+    analysis_result: Option<String>,
+    publication_result: Option<String>,
+    model_coverage: Option<RecordedModelCoverage>,
+}
+
+impl RecordedEvidence {
+    fn validate(&self, raw: &serde_json::Value) -> std::result::Result<(), &'static str> {
+        self.revision
+            .validate()
+            .map_err(|_| "has a missing or invalid revision")?;
+        if ["gate_result", "analysis_result", "publication_result"]
+            .iter()
+            .any(|field| raw.get(field).is_some())
+            && !(matches!(
+                self.gate_result.as_deref(),
+                Some("pass" | "finding" | "not_proven")
+            ) && matches!(
+                self.analysis_result.as_deref(),
+                Some("clean" | "findings" | "limited" | "not_proven")
+            ) && matches!(
+                self.publication_result.as_deref(),
+                Some("posted" | "not_needed" | "failed" | "not_proven")
+            ))
+        {
+            return Err("has missing or invalid recorded evidence");
+        }
+        if raw.pointer("/model_coverage/disposition").is_some()
+            && !matches!(
+                self.model_disposition(),
+                Some("disabled" | "unscheduled" | "unavailable" | "partial" | "available")
+            )
+        {
+            return Err("has an invalid model disposition");
+        }
+        Ok(())
+    }
+
+    fn model_disposition(&self) -> Option<&str> {
+        self.model_coverage.as_ref()?.disposition.as_deref()
+    }
+
+    fn render(&self, text: &mut String) {
+        if let (Some(result), Some(analysis), Some(publication)) = (
+            &self.gate_result,
+            &self.analysis_result,
+            &self.publication_result,
+        ) {
+            text.push_str(&format!(
+                "- Recorded evidence `{}` · analysis `{analysis}` · publication `{publication}` · model review `{}`\n",
+                result.to_ascii_uppercase(),
+                self.model_disposition().unwrap_or("unknown")
+            ));
+        } else {
+            text.push_str("- Recorded evidence unavailable in this legacy packet.\n");
+        }
+        text.push_str(&format!(
+            "- Reviewed `{}` `{}`. This packet applies only to its recorded revision.\n",
+            self.revision.semantics, self.revision.reviewed_commit
+        ));
+    }
+}
+
+fn read_gate_outcome(
     out: &Path,
-) -> std::result::Result<(serde_json::Value, crate::gate::GateCheckOutcome), &'static str> {
+) -> std::result::Result<
+    (
+        serde_json::Value,
+        crate::gate::GateCheckOutcome,
+        RecordedEvidence,
+    ),
+    &'static str,
+> {
     let bytes = read_summary_bytes(&out.join("review/gate_outcome.json"))?;
     let value = parse_summary_object(&bytes)?;
     // Deserialize the original bytes like gate-check: a Value round-trip
@@ -678,19 +760,9 @@ pub(crate) fn read_gate_outcome(
     ) {
         return Err("has a missing or unsupported gate conclusion");
     }
-    #[derive(Deserialize)]
-    struct GateRevision {
-        revision: crate::RevisionRef,
-    }
-    // Deserialize from the original bytes so duplicate revision fields cannot
-    // be hidden by the Value parser. A well-shaped gate is not current until
-    // its revision joins the packet's validated admission.
-    let gate_revision: GateRevision =
-        serde_json::from_slice(&bytes).map_err(|_| "has a missing or invalid revision")?;
-    gate_revision
-        .revision
-        .validate()
-        .map_err(|_| "has a missing or invalid revision")?;
+    let evidence: RecordedEvidence =
+        serde_json::from_slice(&bytes).map_err(|_| "has invalid recorded evidence or revision")?;
+    evidence.validate(&value)?;
     let admission_bytes = read_summary_bytes(&out.join("input/revision-admission.json"))
         .map_err(|_| "has no readable packet revision admission")?;
     let admission: crate::revision_admission::RevisionAdmission =
@@ -699,10 +771,10 @@ pub(crate) fn read_gate_outcome(
     admission
         .validate()
         .map_err(|_| "has an invalid packet revision admission")?;
-    if gate_revision.revision != crate::RevisionRef::from_admission(&admission) {
+    if evidence.revision != crate::RevisionRef::from_admission(&admission) {
         return Err("does not match the packet revision admission");
     }
-    Ok((value, admitted))
+    Ok((value, admitted, evidence))
 }
 
 pub(crate) fn format_seconds(seconds: u64) -> String {
@@ -956,7 +1028,7 @@ mod tests {
             crate::RevisionRef::from_admission(&admission)
         );
         assert_eq!(digest, canonical.identity_digest());
-        let (_, gate) = read_gate_outcome(out).map_err(anyhow::Error::msg)?;
+        let (_, gate, _) = read_gate_outcome(out).map_err(anyhow::Error::msg)?;
         assert_eq!(gate.conclusion.as_deref(), Some("pass"));
 
         let path = out.join("review/gate_outcome.json");
@@ -1021,7 +1093,10 @@ mod tests {
             let mut summary = String::new();
             render_review_efficiency_section(&mut summary, out);
             assert!(summary.contains("Review metrics: unavailable"), "{summary}");
-            assert!(summary.contains("- Gate: `pass`"), "{summary}");
+            assert!(
+                summary.contains("- Compatibility Gate: `pass`"),
+                "{summary}"
+            );
             assert!(!summary.contains("Inline comments: `7"), "{summary}");
         }
         metrics
@@ -1147,7 +1222,7 @@ mod tests {
             let mut summary = String::new();
             render_review_efficiency_section(&mut summary, out);
             assert!(
-                summary.contains(&format!("- Gate: `{expected_gate}`")),
+                summary.contains(&format!("- Compatibility Gate: `{expected_gate}`")),
                 "{summary}"
             );
             assert!(
