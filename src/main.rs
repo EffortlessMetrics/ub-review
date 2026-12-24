@@ -31,6 +31,7 @@ use builtin::*;
 mod gate;
 use gate::*;
 mod artifacts;
+pub mod finalized_outcome;
 mod gate_truth;
 use artifacts::*;
 mod proof;
