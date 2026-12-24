@@ -537,7 +537,7 @@ where
     H: FnMut(&Path, &Path) -> Result<()>,
 {
     let head_spec = proof_task_command_spec(task, "head");
-    let head = run_proof_command_receipt_for_task(
+    let mut head = run_proof_command_receipt_for_task(
         root,
         out,
         task,
@@ -618,10 +618,17 @@ where
             ));
         }
     };
-    let head_inputs = request
-        .cargo_integration
-        .map(|target| inputs::capture(root, target, &out.join(&head.stderr), Some(&diff.head)));
+    let head_inputs = request.cargo_integration.map(|target| {
+        inputs::capture(
+            root,
+            target,
+            &out.join(&head.stderr),
+            Some(&diff.head),
+            &mut head.cargo_test_inputs_sha256,
+        )
+    });
     let mut base_inputs = None;
+    let mut base_digest = None;
     // Read dep-info only after child completion and before the temporary
     // checkout disappears. Failure to read evidence must not block cleanup.
     let mut cleanup = || {
@@ -632,11 +639,17 @@ where
                     "base-plus-tests",
                 ))
                 .join("stderr.txt");
-            base_inputs = Some(inputs::capture(&base_root, target, &stderr, None));
+            base_inputs = Some(inputs::capture(
+                &base_root,
+                target,
+                &stderr,
+                None,
+                &mut base_digest,
+            ));
         }
         cleanup_base_plus_tests(root, &base_root)
     };
-    let base = run_proof_command_receipt_for_task_with_cleanup(
+    let mut base = run_proof_command_receipt_for_task_with_cleanup(
         &base_root,
         out,
         task,
@@ -649,6 +662,7 @@ where
         Some(&mut cleanup),
         runner,
     )?;
+    base.cargo_test_inputs_sha256 = base_digest;
     let base_witness = CargoWitness::read(out, &base_spec, &base);
     let input_failure = head_inputs.and_then(|head| inputs::check(head, base_inputs).err());
     let (result, reason) = match (base.status.as_str(), input_failure) {
@@ -958,11 +972,20 @@ mod tests {
 
     #[test]
     fn explicit_cargo_integration_runs_the_changed_test_on_unmodified_base_code() -> Result<()> {
+        compare_integration_test(false)
+    }
+
+    #[test]
+    fn changed_external_expectation_cannot_turn_a_failure_into_a_repair() -> Result<()> {
+        compare_integration_test(true)
+    }
+
+    fn compare_integration_test(external: bool) -> Result<()> {
         let repo = tempfile::tempdir()?;
         let root = repo.path();
         let out = tempfile::tempdir()?;
-        // Commit both a Cargo package and a failing implementation. The
-        // selected integration test and its helper exist only at the head.
+        // Same outcome pair. Only the first case changes production code.
+        // In the second a conditional module changes the expected input.
         same_file_fix_and_test_repo(root)?;
         let commit = |message: &str| -> Result<String> {
             run_test_command(root, "git", &["add", "-A"])?;
@@ -982,17 +1005,37 @@ mod tests {
             "[package]\nname='example'\nversion='0.1.0'\nedition='2021'\n",
         )?;
         fs::write(root.join("src/lib.rs"), BASE_SOURCE)?;
+        if external {
+            fs::write(
+                root.join("src/test_support.rs"),
+                "pub const LIMIT: u8 = 9;\n",
+            )?;
+        }
         let base = commit("package")?;
         fs::create_dir_all(root.join("tests/common"))?;
+        let (module, helper, limit) = if external {
+            (
+                r#"#[cfg_attr(test, path = "../src/test_support.rs")] mod common;"#,
+                "src/test_support.rs",
+                11,
+            )
+        } else {
+            fs::write(root.join("src/lib.rs"), HEAD_SOURCE)?;
+            ("mod common;", "tests/common/mod.rs", 10)
+        };
         fs::write(
-            root.join("tests/common/mod.rs"),
-            "pub const LIMIT: u8 = 10;\n",
+            root.join(helper),
+            format!("pub const LIMIT: u8 = {limit};\n"),
         )?;
         fs::write(
             root.join("tests/boundary.rs"),
-            "mod common;\n#[test]\nfn classifies_boundary() { assert_eq!(example::classify(common::LIMIT), \"high\"); }\n",
+            format!(
+                r#"{module}
+#[test]
+fn classifies_boundary() {{ assert_eq!(example::classify(common::LIMIT), "high"); }}
+"#
+            ),
         )?;
-        fs::write(root.join("src/lib.rs"), HEAD_SOURCE)?;
         // This module mixes production code with tests, so a general
         // base-plus-tests request must still refuse to import the file.
         fs::write(root.join("src/mixed.rs"), HEAD_SOURCE)?;
@@ -1000,14 +1043,11 @@ mod tests {
         let diff = DiffContext {
             base,
             head,
-            changed_files: [
-                "src/lib.rs",
-                "src/mixed.rs",
-                "tests/boundary.rs",
-                "tests/common/mod.rs",
-            ]
-            .map(str::to_owned)
-            .to_vec(),
+            changed_files: ["src/mixed.rs", "tests/boundary.rs", helper]
+                .into_iter()
+                .chain((!external).then_some("src/lib.rs"))
+                .map(str::to_owned)
+                .collect(),
             ..test_diff()
         };
         let general = base_plus_tests_selection(root, &diff)?;
@@ -1058,6 +1098,34 @@ mod tests {
             .proof_receipts
             .first()
             .context("missing integration proof")?;
+        assert_eq!(receipt.commands.len(), 2);
+        assert_eq!(receipt.commands[0].exit_code, Some(0));
+        assert_eq!(receipt.commands[1].exit_code, Some(101));
+        assert!(!out.path().join("proof-worktrees/base-plus-tests").exists());
+        let mut inputs = Vec::new();
+        for command in &receipt.commands {
+            let bytes = fs::read(
+                out.path()
+                    .join(&command.stderr)
+                    .with_file_name("cargo-test-inputs.json"),
+            )?;
+            assert_eq!(command.cargo_test_inputs_sha256, Some(sha256_hex(&bytes)));
+            let row: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(row["target"], "tests/boundary.rs");
+            inputs.push(
+                row["inputs"][helper]
+                    .as_str()
+                    .context("missing test helper")?
+                    .to_owned(),
+            );
+        }
+        if external {
+            assert_ne!(inputs[0], inputs[1]);
+            assert_eq!(receipt.result, "test_execution_unproven");
+            assert!(receipt.reason.contains("src/test_support.rs differs"));
+            return Ok(());
+        }
+        assert_eq!(inputs[0], inputs[1]);
         assert_eq!(receipt.result, "discriminating", "{receipt:?}");
         let patch = fs::read_to_string(out.path().join("proof/base-plus-tests.patch"))?;
         assert!(patch.contains("tests/boundary.rs") && patch.contains("tests/common/mod.rs"));

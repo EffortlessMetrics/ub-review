@@ -483,6 +483,10 @@ pub(crate) struct ProofReceipt {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct ProofCommandReceipt {
+    /// Raw cargo-test-inputs.json bytes from the observed integration
+    /// harness. Legacy, non-Cargo and unexecuted comparisons omit this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) cargo_test_inputs_sha256: Option<String>,
     pub(crate) side: String,
     pub(crate) command: String,
     #[serde(default)]

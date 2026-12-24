@@ -323,6 +323,7 @@ where
         ),
     };
     Ok(ProofCommandReceipt {
+        cargo_test_inputs_sha256: None,
         side: side.to_owned(),
         command,
         env: spec.env.clone(),
@@ -561,6 +562,7 @@ fn skipped_proof_command_receipt_for_id(
 ) -> Result<ProofCommandReceipt> {
     let paths = proof_command_paths(out, receipt_id, side)?;
     Ok(ProofCommandReceipt {
+        cargo_test_inputs_sha256: None,
         side: side.to_owned(),
         command: command_display_with_env(&spec.env, &spec.argv),
         env: spec.env.clone(),

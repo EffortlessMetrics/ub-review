@@ -238,6 +238,7 @@ mod tests {
             requested_by: Vec::new(),
             request_ids: Vec::new(),
             commands: vec![ProofCommandReceipt {
+                cargo_test_inputs_sha256: None,
                 side: "head".to_owned(),
                 command: "fixture".to_owned(),
                 env: Default::default(),

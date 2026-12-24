@@ -2204,6 +2204,7 @@ where
             requested_by: Vec::new(),
             request_ids: Vec::new(),
             commands: vec![ProofCommandReceipt {
+                cargo_test_inputs_sha256: None,
                 side: "head".to_owned(),
                 command: cmd.argv.join(" "),
                 env: env_map,
@@ -5535,6 +5536,7 @@ mod tests {
 
     fn passed_cargo_head(request: &ProofRequest) -> ProofCommandReceipt {
         ProofCommandReceipt {
+            cargo_test_inputs_sha256: None,
             side: "head".to_owned(),
             command: request.command.clone(),
             env: BTreeMap::new(),
@@ -5629,6 +5631,7 @@ mod tests {
         let budget = proof_budget_for_test(3, 600);
         let head = passed_cargo_head(&request);
         let base = ProofCommandReceipt {
+            cargo_test_inputs_sha256: None,
             side: "base-plus-tests".to_owned(),
             ..head.clone()
         };

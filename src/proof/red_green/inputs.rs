@@ -154,16 +154,18 @@ pub(super) fn capture(
     target: &str,
     stderr: &Path,
     head: Option<&str>,
+    digest: &mut Option<String>,
 ) -> Result<Inputs> {
     let result = collect(root, target, stderr, head);
-    let record = match &result {
-        Ok(entries) => serde_json::json!({"target":target,"inputs":entries}),
-        Err(_) => serde_json::json!({"target":target,"inputs":null}),
-    };
-    fs::write(
-        stderr.with_file_name("cargo-test-inputs.json"),
-        serde_json::to_vec_pretty(&record)?,
-    )?;
+    let mut record = serde_json::json!({"target":target,"inputs":result.as_ref().ok()});
+    if head.is_none() {
+        let selection = fs::read(stderr.with_file_name("base-plus-tests-selection.json"))
+            .context("read Cargo base-plus-tests selection")?;
+        record["selection_sha256"] = crate::sha256_hex(&selection).into();
+    }
+    let bytes = serde_json::to_vec_pretty(&record)?;
+    fs::write(stderr.with_file_name("cargo-test-inputs.json"), &bytes)?;
+    *digest = Some(crate::sha256_hex(&bytes));
     result
 }
 
@@ -181,6 +183,20 @@ pub(super) fn check(head: Result<Inputs>, base: Option<Result<Inputs>>) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn capture(root: &Path, target: &str, stderr: &Path, head: Option<&str>) -> Result<Inputs> {
+        let mut digest = None;
+        let selection = stderr.with_file_name("base-plus-tests-selection.json");
+        fs::write(&selection, b"{}")?;
+        let result = super::capture(root, target, stderr, head, &mut digest);
+        let bytes = fs::read(stderr.with_file_name("cargo-test-inputs.json"))?;
+        assert_eq!(digest, Some(crate::sha256_hex(&bytes)));
+        if head.is_none() {
+            let record: serde_json::Value = serde_json::from_slice(&bytes)?;
+            assert_eq!(record["selection_sha256"], crate::sha256_hex(b"{}"));
+        }
+        result
+    }
 
     #[test]
     fn cargo_inputs_keep_the_actual_modules_and_ignore_unrelated_sources() -> Result<()> {

@@ -295,6 +295,7 @@ mod routed_packet_tests {
             requested_by: vec!["tests".to_owned()],
             request_ids: Vec::new(),
             commands: vec![ProofCommandReceipt {
+                cargo_test_inputs_sha256: None,
                 side: "head".to_owned(),
                 command: "cargo check --locked".to_owned(),
                 env: BTreeMap::new(),

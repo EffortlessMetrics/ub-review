@@ -233,12 +233,17 @@ files, unsupported targets and ambiguous selection withhold proof.
 For this single changed integration target the broker also checks the
 inputs in rustc's dep-info for the actual test executable on each side.
 It records repository-relative paths and Git blob IDs beside each command
-in `cargo-test-inputs.json`. It discards raw environment and machine
-paths. A conditional module, computed include or file read at compile
+in `cargo-test-inputs.json`. The command's `cargo_test_inputs_sha256`
+binds that record. The base record binds the raw selection by
+`selection_sha256`, which in turn binds the selected patch. The verifier
+checks those bytes against the proof ID, base, head and changed paths.
+The input record discards raw environment values and machine paths.
+A conditional module, computed include or file read at compile
 time can pull expectations from outside the three trees. If the inputs
 differ, are uncommitted on the head, or cannot be established, the
 broker withholds test credit even if one command passed and one failed.
-The base checkout is always removed after confirmed process completion.
+The broker collects the base inputs after confirmed process completion
+and before cleanup. Missing evidence cannot prevent cleanup.
 
 This check supports ordinary local Cargo debug output and simple
 repository paths. An unsupported output location or dep-info escape

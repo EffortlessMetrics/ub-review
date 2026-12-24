@@ -118,8 +118,10 @@ def proof_result_consistent(proof: dict, kind: str) -> bool:
         if result == "terminated_without_exit_code":
             return commands[-1]["status"] == "failed" and commands[-1].get("exit_code") is None
         return (proof["kind"] != "focused-build" and all(
-            isinstance(c.get("command"), str) and c["command"].split()[:2] == ["cargo", "test"]
-            and c["command"] == commands[0]["command"] and c["status"] in {"passed", "failed"}
+            isinstance(c.get("command"), str) and isinstance(c.get("env"), dict)
+            and verifier_module().cargo_test_argv(c)[:2] == ["cargo", "test"]
+            and c["env"] == commands[0]["env"] and c["command"] == commands[0]["command"]
+            and c["status"] in {"passed", "failed"}
             and type(c.get("exit_code")) is int and c.get("timed_out") is False for c in commands))
     if head != "passed":
         expected = {"failed": {"head_failed"}, "timed_out": {"timed_out"},
@@ -700,9 +702,12 @@ def proof_evidence(packet: Packet, verifier: Any, binding: dict | None,
     if not ready:
         packet.issue("invalid_proof_execution_evidence", PROOFS, identity)
         return False
-    valid = capture_validation(packet, PROOFS,
-                               lambda: (verifier.require_proof_receipt_schema(packet.root, proof), True)[1],
-                               "invalid_proof_execution_evidence")
+    def verify() -> bool:
+        verifier.require_proof_receipt_schema(
+            packet.root, proof, read_extra=lambda name: packet.read(name, True))
+        return True
+
+    valid = capture_validation(packet, PROOFS, verify, "invalid_proof_execution_evidence")
     return ok and valid is True
 
 

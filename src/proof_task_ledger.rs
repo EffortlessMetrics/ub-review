@@ -960,6 +960,7 @@ mod tests {
 
     fn command(side: &str) -> ProofCommandReceipt {
         ProofCommandReceipt {
+            cargo_test_inputs_sha256: None,
             side: side.to_owned(),
             command: format!("cargo test {side}"),
             env: BTreeMap::new(),

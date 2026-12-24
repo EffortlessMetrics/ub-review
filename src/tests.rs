@@ -272,6 +272,7 @@ fn red_green_receipt(
         request_ids,
         commands: vec![
             ProofCommandReceipt {
+                cargo_test_inputs_sha256: None,
                 side: "head".to_owned(),
                 command: "cargo test --locked empty_buffer_returns_empty_slice".to_owned(),
                 env: BTreeMap::new(),
@@ -285,6 +286,7 @@ fn red_green_receipt(
                 reason: "focused test executed on HEAD".to_owned(),
             },
             ProofCommandReceipt {
+                cargo_test_inputs_sha256: None,
                 side: "base-plus-tests".to_owned(),
                 command: "cargo test --locked empty_buffer_returns_empty_slice".to_owned(),
                 env: BTreeMap::new(),

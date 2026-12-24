@@ -562,6 +562,7 @@ mod tests {
                     receipt.commands = sides
                         .iter()
                         .map(|side| ProofCommandReceipt {
+                            cargo_test_inputs_sha256: None,
                             side: (*side).to_owned(),
                             ..template.clone()
                         })
@@ -598,6 +599,7 @@ mod tests {
             receipt.commands = sides
                 .iter()
                 .map(|side| ProofCommandReceipt {
+                    cargo_test_inputs_sha256: None,
                     side: (*side).to_owned(),
                     ..template.clone()
                 })
@@ -640,6 +642,7 @@ mod tests {
             receipt.commands = ["head", "base-plus-tests"]
                 .iter()
                 .map(|side| ProofCommandReceipt {
+                    cargo_test_inputs_sha256: None,
                     side: (*side).to_owned(),
                     ..template.clone()
                 })
@@ -667,6 +670,7 @@ mod tests {
         receipt.commands = ["head", "base-plus-tests"]
             .iter()
             .map(|side| ProofCommandReceipt {
+                cargo_test_inputs_sha256: None,
                 side: (*side).to_owned(),
                 ..template.clone()
             })

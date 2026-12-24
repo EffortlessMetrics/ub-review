@@ -3,6 +3,7 @@ use super::*;
 
 fn completed_command(side: &str, status: &str) -> ProofCommandReceipt {
     ProofCommandReceipt {
+        cargo_test_inputs_sha256: None,
         side: side.to_owned(),
         command: "cargo test --locked queue_terminal".to_owned(),
         env: BTreeMap::new(),
@@ -19,6 +20,7 @@ fn completed_command(side: &str, status: &str) -> ProofCommandReceipt {
 
 fn skipped_unresolved_command(side: &str) -> ProofCommandReceipt {
     ProofCommandReceipt {
+        cargo_test_inputs_sha256: None,
         side: side.to_owned(),
         command: String::new(),
         env: BTreeMap::new(),

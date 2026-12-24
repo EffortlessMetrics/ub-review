@@ -9596,13 +9596,154 @@ def read_cargo_stream(root: pathlib.Path, relative: str) -> str:
         fail(f"cargo test stream is unavailable: {error}")
 
 
+def cargo_test_argv(command: dict) -> list[str]:
+    display = command["command"]
+    env = command["env"]
+    if env:
+        prefix = " ".join(f"{k}={v}" for k, v in sorted(env.items())) + " "
+        if display.startswith(prefix):
+            display = display[len(prefix):]
+    return display.split()
+
+
+def named_integration_target(argv: list[str]) -> str | None:
+    if argv[:2] != ["cargo", "test"]:
+        return None
+    args = iter(argv[2:])
+    name = None
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in ("--offline", "--locked", "--frozen") or not arg.startswith("-"):
+            continue
+        if name is None and arg == "--test":
+            name = next(args, "")
+        elif name is None and arg.startswith("--test="):
+            name = arg.partition("=")[2]
+        else:
+            return None
+    return f"tests/{name}.rs" if name and re.fullmatch("[A-Za-z0-9_-]+", name) else None
+
+
+def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
+                            head_cases: set[tuple[str, str]],
+                            read_extra: Callable[[str], bytes | None] | None) -> bool:
+    """Recompute the comparison over the recorded test and patch bytes."""
+    commands = receipt["commands"]
+    marked = any("cargo_test_inputs_sha256" in row for row in commands)
+    target = named_integration_target(argv)
+    if (not target or len(commands) != 2
+            or {harness for harness, _ in head_cases} != {target}):
+        if marked:
+            fail("cargo test inputs do not name the observed comparison")
+        return True
+
+    def read(rel: str, digest: str | None = None) -> bytes:
+        cap = 4 * 1024 * 1024
+        raw = None
+        if read_extra:
+            raw = read_extra(rel)
+        else:
+            try:
+                path = root
+                for part in pathlib.PurePosixPath(rel).parts:
+                    path /= part
+                    if part in ("..", "/") or path.is_symlink():
+                        fail("unsafe cargo comparison evidence path")
+                with require_file(path).open("rb") as stream:
+                    raw = stream.read(cap + 1)
+            except (OSError, ValueError):
+                fail("unavailable cargo comparison evidence")
+        if raw is None or len(raw) > cap:
+            fail("missing or oversized cargo comparison evidence")
+        if digest is not None and hashlib.sha256(raw).hexdigest() != digest:
+            fail("cargo comparison evidence digest mismatch")
+        return raw
+
+    def obj(data: bytes) -> dict:
+        def unique(pairs: list[tuple[str, Any]]) -> dict:
+            row = dict(pairs)
+            if len(row) != len(pairs):
+                fail("duplicate key in cargo comparison evidence")
+            return row
+
+        try:
+            parsed = json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+        except (ValueError, RecursionError):
+            fail("invalid cargo comparison evidence")
+        if not isinstance(parsed, dict):
+            fail("cargo comparison evidence is not an object")
+        return parsed
+
+    # The changed path digest in admission prevents stripping both links
+    # from a comparison that needed the scoped integration check. A worker
+    # without a run admission remains limited to its published observations.
+    admission = root / "input/revision-admission.json"
+    if admission.exists() or admission.is_symlink():
+        canonical = obj(read("input/revision-admission.json")).get("identity_canonical")
+        _canonical_revision_sides(canonical)
+        try:
+            paths = sorted(set(read("input/changed-files.txt").decode("utf-8").split("\n")))
+        except UnicodeDecodeError:
+            fail("invalid cargo changed paths")
+        raw = b"ub-review.revision-identity.changed-paths.v1\x00"
+        digest = hashlib.sha256(raw + b"".join(p.encode() + b"\0" for p in paths)).hexdigest()
+        if f"\nchanged_paths={digest}\n" not in canonical:
+            fail("cargo changed paths do not match admission")
+        if marked != (target in paths):
+            fail("cargo comparison inputs missing or inconsistent with the admitted change")
+    if not marked:
+        return True
+    if commands[0]["env"] != commands[1]["env"]:
+        fail("cargo comparison environments differ")
+
+    def bound(path: str, row: dict, key: str) -> bytes:
+        value = row.get(key)
+        if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+            fail("missing cargo comparison digest")
+        return read(path, value)
+
+    inputs = []
+    for command in commands:
+        base_side = command["side"] == "base-plus-tests"
+        directory = f"proof/{receipt['id']}/{command['side']}/"
+        record = obj(bound(directory + "cargo-test-inputs.json", command, "cargo_test_inputs_sha256"))
+        expected_keys = {"inputs", "target"} | ({"selection_sha256"} if base_side else set())
+        if set(record) != expected_keys or record["target"] != target:
+            fail("wrong cargo comparison input target or shape")
+        values = record["inputs"]
+        if values is not None:
+            if not isinstance(values, dict) or target not in values:
+                fail("cargo comparison omits the selected test")
+            for path, oid in values.items():
+                if (any(part in ("", ".", "..", ".git") for part in path.split("/"))
+                        or "\\" in path or "\x00" in path or not isinstance(oid, str)
+                        or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", oid) or not oid.strip("0")):
+                    fail("invalid cargo comparison input")
+        inputs.append(values)
+        if base_side:
+            selection = obj(bound(directory + "base-plus-tests-selection.json", record, "selection_sha256"))
+            if (selection.get("schema") != "ub-review.base_plus_tests_selection.v1"
+                    or selection.get("proof_id") != receipt["id"]
+                    or any(selection.get(k) != receipt[k] for k in ("base", "head"))
+                    or selection.get("refusal") is not None
+                    or selection.get("cargo_integration") not in (None, target)):
+                fail("cargo comparison selection mismatch")
+            patch = bound(directory + "base-plus-tests.patch", selection, "patch_sha256")
+            if not patch or not isinstance(selection.get("files"), list) or not any(
+                    isinstance(row, dict) and row.get("path") == target
+                    and row.get("mode") == "whole-file" for row in selection["files"]):
+                fail("cargo comparison does not select the changed integration root")
+    return inputs[0] is not None and inputs[0] == inputs[1]
+
+
 def cargo_test_cases(root: pathlib.Path, command: dict) -> set[tuple[str, str]]:
     try:
         output = read_cargo_stream(root, command["stdout"])
         diagnostics = read_cargo_stream(root, command["stderr"])
     except UnicodeDecodeError:
         return set()
-    argv = command["command"].split()
+    argv = cargo_test_argv(command)
     requested = cargo_test_filter(argv)
     exact = "--exact" in argv
     targets = []
@@ -9653,7 +9794,8 @@ def cargo_test_cases(root: pathlib.Path, command: dict) -> set[tuple[str, str]]:
     return cases if expected is None and next(harness, None) is None else set()
 
 
-def require_cargo_test_execution(root: pathlib.Path, receipt: dict) -> None:
+def require_cargo_test_execution(root: pathlib.Path, receipt: dict,
+                                 read_extra: Callable[[str], bytes | None] | None = None) -> None:
     result, commands = receipt["result"], receipt["commands"]
     if result == "terminated_without_exit_code":
         if commands[-1]["status"] != "failed" or commands[-1].get("exit_code") is not None:
@@ -9665,7 +9807,7 @@ def require_cargo_test_execution(root: pathlib.Path, receipt: dict) -> None:
     }
     if result not in expected and result != "test_execution_unproven":
         return
-    argv = [record["command"].split() for record in commands]
+    argv = [cargo_test_argv(record) for record in commands]
     if not any(tokens[:2] == ["cargo", "test"] for tokens in argv):
         if result == "test_execution_unproven":
             fail("unproven Cargo execution requires a cargo test command")
@@ -9681,13 +9823,15 @@ def require_cargo_test_execution(root: pathlib.Path, receipt: dict) -> None:
     cases = [cargo_test_cases(root, command) for command in commands]
     if len(cases) == 2 and not cases[0]:
         fail("cargo test baseline lacks a completed HEAD case")
-    established = bool(set.intersection(*cases))
+    same_inputs = cargo_comparison_inputs(root, receipt, argv[0], cases[0], read_extra)
+    established = bool(set.intersection(*cases)) and same_inputs
     if established != (result != "test_execution_unproven"):
         fail("cargo test result contradicts matching completed cases")
 
 
 
-def require_proof_receipt_schema(root: pathlib.Path, receipt: dict) -> None:
+def require_proof_receipt_schema(root: pathlib.Path, receipt: dict, *,
+                                 read_extra: Callable[[str], bytes | None] | None = None) -> None:
     if receipt.get("schema") != "ub-review.proof_receipt.v1":
         fail(f"proof receipt has wrong schema: {receipt!r}")
     for field in ["id", "kind", "base", "head", "test_patch_mode", "result", "reason"]:
@@ -9731,7 +9875,7 @@ def require_proof_receipt_schema(root: pathlib.Path, receipt: dict) -> None:
         fail("proof receipt command sides contradict kind or cardinality")
     if len(commands) == 2 and commands[0]["status"] != "passed":
         fail("proof receipt command roles require passed HEAD before baseline")
-    require_cargo_test_execution(root, receipt)
+    require_cargo_test_execution(root, receipt, read_extra)
     if receipt["result"] == "skipped_unresolved":
         statuses = [command["status"] for command in commands]
         if statuses != (["skipped"] if len(commands) == 1 else ["passed", "skipped"]):
@@ -11930,6 +12074,70 @@ def self_test_cargo_test_execution() -> None:
         expect_self_test_failure("unbound process", "without an exit code",
                                  lambda: require_proof_receipt_schema(
                                      root, dict(receipt, result="terminated_without_exit_code")))
+        self_test_cargo_comparison_bindings(root, receipt)
+
+
+def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> None:
+    target = "tests/api.rs"
+    commands = [dict(row) for row in receipt["commands"]]
+    current = dict(receipt, commands=commands)
+    missing = dict(current, result="test_execution_unproven")
+    head, base = [(root / row["stdout"]).parent for row in commands]
+    admission = root / "input"
+    admission.mkdir()
+    paths = admission / "changed-files.txt"
+    paths.write_text(target, encoding="utf-8")
+    digest = hashlib.sha256(b"ub-review.revision-identity.changed-paths.v1\0tests/api.rs\0").hexdigest()
+    canonical = (f"ub-review.revision-identity.v1\nsemantics=candidate_head\nbase={'a'*40} {'c'*40}\n"
+                 f"head={'b'*40} {'d'*40}\nreviewed={'b'*40} {'d'*40}\nmerge=-\n"
+                 f"changed_paths={digest}\ndiff={'e'*64}\n")
+    write_self_test_json(admission / "revision-admission.json", {"identity_canonical": canonical})
+    check = lambda: require_proof_receipt_schema(root, current)
+    expect_self_test_failure("stripped comparison", "comparison inputs missing", check)
+    patch = base / "base-plus-tests.patch"
+    patch.write_bytes(b"diff --git a/tests/api.rs b/tests/api.rs\n")
+    selection = {
+        "schema": "ub-review.base_plus_tests_selection.v1", "proof_id": receipt["id"],
+        "base": receipt["base"], "head": receipt["head"], "cargo_integration": target,
+        "patch_sha256": hashlib.sha256(patch.read_bytes()).hexdigest(),
+        "files": [{"mode": "whole-file", "path": target}], "refusal": None,
+    }
+
+    def write(path: pathlib.Path, value: dict) -> str:
+        write_self_test_json(path, value)
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def bind(left: dict | None, right: dict | None, decision: dict = selection) -> None:
+        anchor = write(base / "base-plus-tests-selection.json", decision)
+        commands[0]["cargo_test_inputs_sha256"] = write(
+            head / "cargo-test-inputs.json", {"target": target, "inputs": left})
+        commands[1]["cargo_test_inputs_sha256"] = write(
+            base / "cargo-test-inputs.json", {"target": target, "inputs": right, "selection_sha256": anchor})
+
+    original = {target: "1" * 40, "src/limit.rs": "2" * 40}
+    bind(original, original)
+    check()
+    for invalid in (None, {target: "1" * 40}, {target: "1" * 40, "src/limit.rs": "3" * 40}):
+        bind(original, invalid)
+        require_proof_receipt_schema(root, missing)
+        expect_self_test_failure("mismatched compiler input", "matching completed cases", check)
+    for field, value in [("head", "f" * 40), ("proof_id", "other"), ("refusal", "refused")]:
+        bind(original, original, dict(selection, **{field: value}))
+        expect_self_test_failure("foreign selection", "selection mismatch", check)
+    for name in ["../outside", ".git/config", "tests//file", "tests/a/./b"]:
+        bind({target: "1" * 40, name: "7" * 40}, original)
+        expect_self_test_failure("invalid compiler input", "invalid cargo comparison input", check)
+    bind(original, original)
+    for path in [head / "cargo-test-inputs.json", base / "cargo-test-inputs.json",
+                 base / "base-plus-tests-selection.json", patch]:
+        before = path.read_bytes()
+        path.write_bytes(before + b" ")
+        expect_self_test_failure("replaced cargo evidence", "digest mismatch", check)
+        path.write_bytes(before)
+    paths.write_text("tests/other.rs", encoding="utf-8")
+    expect_self_test_failure("unbound changed paths", "paths do not match admission", check)
+    paths.write_text(target, encoding="utf-8")
+    check()
 
 
 

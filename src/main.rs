@@ -808,6 +808,7 @@ mod worker_proof_tests {
 
     fn receipt_with_status(status: &str) -> ProofCommandReceipt {
         ProofCommandReceipt {
+            cargo_test_inputs_sha256: None,
             side: "head".to_owned(),
             command: "cargo test --locked --test x".to_owned(),
             env: BTreeMap::new(),
@@ -21612,6 +21613,7 @@ index 1111111..2222222 100644
         let mut receipt = test_red_green_proof_receipt("head_failed", "failed");
         receipt.id = "proof-build-abc".to_owned();
         receipt.commands = vec![ProofCommandReceipt {
+            cargo_test_inputs_sha256: None,
             side: "head".to_owned(),
             command: "cargo test focused_case".to_owned(),
             env: BTreeMap::new(),
@@ -25474,6 +25476,7 @@ index 1111111..2222222 100644
             requested_by: vec!["tests-oracle".to_owned()],
             request_ids: vec!["proof-tests-001".to_owned()],
             commands: vec![ProofCommandReceipt {
+                cargo_test_inputs_sha256: None,
                 side: "head".to_owned(),
                 command: "bun bd test test/js/bun/md/md-edge-cases.test.ts -t 'snapshots input'"
                     .to_owned(),
@@ -25505,6 +25508,7 @@ index 1111111..2222222 100644
             request_ids: vec!["proof-tests-001".to_owned()],
             commands: vec![
                 ProofCommandReceipt {
+                    cargo_test_inputs_sha256: None,
                     side: "head".to_owned(),
                     command:
                         "bun bd test test/js/bun/md/md-edge-cases.test.ts -t 'snapshots input'"
@@ -25520,6 +25524,7 @@ index 1111111..2222222 100644
                     reason: "test receipt fixture".to_owned(),
                 },
                 ProofCommandReceipt {
+                    cargo_test_inputs_sha256: None,
                     side: "base-plus-tests".to_owned(),
                     command: "USE_SYSTEM_BUN=1 bun test test/js/bun/md/md-edge-cases.test.ts -t 'snapshots input'"
                         .to_owned(),

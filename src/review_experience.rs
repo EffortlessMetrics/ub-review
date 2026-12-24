@@ -833,6 +833,7 @@ mod tests {
             requested_by: vec![reply_claim_id.clone()],
             request_ids: vec![reply_claim_id],
             commands: vec![ProofCommandReceipt {
+                cargo_test_inputs_sha256: None,
                 side: "head".to_owned(),
                 command: fixture.pr_body.focused_command.clone(),
                 env: std::collections::BTreeMap::new(),
