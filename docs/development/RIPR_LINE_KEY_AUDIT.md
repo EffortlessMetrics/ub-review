@@ -59,14 +59,17 @@ The Linux RIPR 0.10.0 executable SHA-256 was
 `a11bacd678aaf90e3b3008800256b749e5800144c5906e1d33d62034784758a7`.
 In one clean disposable checkout at the input revision, run these checks
 twice. Between passes change only the ledger to the output bytes above.
-Keep the checkout path fixed for byte comparison. The synthetic base
-restores the pre-#1700 file contents against this exact current tree.
+Keep the checkout path fixed for byte comparison. Set `before` as above.
+The #1700 command below reproduces the same patch as replacing just
+`patch_split.rs` with its pre-#1700 contents on the exact input tree.
 The other comparison uses the actual parent of #1708.
 
 ```sh
-for base in bb71243332303468fb63fcc8146b727dfb1bbaa9 115933e2381cb5859550ee6bc97adfa61adca4fe
+git diff --binary 21237d32f3a498127e8e17949c3b1a7126cebb4d "$before" \
+  -- src/proof/patch_split.rs > 1700.patch
+git diff --binary 115933e2381cb5859550ee6bc97adfa61adca4fe "$before" > 1708.patch
+for base in 1700 1708
 do
-  git diff --binary "$base" "$before" > "$base.patch"
   for root in . "$PWD"
   do
     spelling=relative
