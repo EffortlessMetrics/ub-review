@@ -196,7 +196,7 @@ pub(crate) struct ProofPlannerArtifactContext<'a> {
 
 pub(crate) fn write_proof_planner_artifacts(
     context: ProofPlannerArtifactContext<'_>,
-) -> Result<()> {
+) -> Result<Vec<ProofTaskArtifact>> {
     let ProofPlannerArtifactContext {
         out,
         diff,
@@ -239,7 +239,7 @@ pub(crate) fn write_proof_planner_artifacts(
     fs::write(out.join("proof_tasks.ndjson"), ndjson)?;
     write_work_queue_artifacts(out, plan, &output.proof_tasks)?;
     refresh_portfolio_consumers(&review_dir, &diff.head, &output.proof_tasks, proof_requests)?;
-    Ok(())
+    Ok(output.proof_tasks)
 }
 
 pub(crate) fn proof_planner_skips(diff: &DiffContext, profile: &Profile) -> Vec<ProofPlannerSkip> {

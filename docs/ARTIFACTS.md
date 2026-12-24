@@ -56,8 +56,11 @@ and inspect its result and commands before giving it execution credit.
 For example, a skipped proof still has a receipt.
 
 The plan history keeps each phase's own candidate list, decisions and
-produced receipt IDs. A later model request cannot replace a prior impact
-round. `missing_receipt_ids` lists references without a final receipt.
+produced receipt IDs. The final planner binds late consumers through
+`planner_request_ids`, including when the broker reuses settled work.
+A follow-up with candidates is recorded even if no new command runs.
+A follow-up with neither candidates nor receipts adds no round.
+A later model request cannot replace a prior impact round. `missing_receipt_ids` lists references without a final receipt.
 The compatibility portfolio, scheduler and gate keep their existing roles.
 
 ## Packet layout

@@ -6107,6 +6107,13 @@ required = {policy_required}
         let consumers = if extra { 1 } else { 2 };
         let ids = json_array_field(task, "request_ids")?;
         assert_eq!(ids.len(), consumers);
+        let candidate = json_array_field(&terminal, "candidates")?
+            .iter()
+            .find(|entry| entry["id"] == task["id"])
+            .context("terminal candidate")?;
+        let bound = json_array_field(candidate, "request_ids")?;
+        assert_eq!(bound.len(), ids.len(), "settled proof lost a late consumer");
+        assert!(ids.iter().all(|id| bound.contains(id)));
         if follow_up {
             let request = late
                 .iter()

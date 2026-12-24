@@ -52,6 +52,7 @@ struct PlanHistory<'a> {
     schema: &'static str,
     revision: &'a RevisionRef,
     rounds: &'a [PortfolioRound],
+    planner_request_ids: &'a BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Serialize)]
@@ -95,6 +96,7 @@ fn project(
     revision: &RevisionRef,
     rounds: &[PortfolioRound],
     receipts: &[ProofReceipt],
+    planner_request_ids: &BTreeMap<String, Vec<String>>,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
     revision.validate()?;
     terminal::validate_proof_receipts(receipts)?;
@@ -180,6 +182,16 @@ fn project(
         }
     }
 
+    // A late requester can reuse settled work without another broker pass.
+    // Bind those consumers by the exact planner task, preserving the
+    // earlier round and keeping the physical receipt count unchanged.
+    for (id, requests) in planner_request_ids {
+        if let Some(candidate) = candidates.get_mut(id.as_str()) {
+            candidate
+                .request_ids
+                .extend(requests.iter().map(String::as_str));
+        }
+    }
     let mut links = Vec::with_capacity(receipts.len());
     for (source_index, row) in receipts.iter().enumerate() {
         let id = row.id.as_str();
@@ -224,6 +236,7 @@ fn project(
         schema: "ub-review.proof_portfolio_plan.v1",
         revision,
         rounds,
+        planner_request_ids,
     })?;
     let terminal = serde_json::to_vec_pretty(&TerminalPortfolio {
         schema: "ub-review.proof_portfolio_terminal.v1",
@@ -251,9 +264,20 @@ pub(crate) fn publish_terminal_portfolio(
     revision: &RevisionRef,
     rounds: &[PortfolioRound],
     receipts: &[ProofReceipt],
+    planner_tasks: &[ProofTaskArtifact],
 ) -> Result<()> {
     clear_terminal_portfolio(out)?;
-    let (plan, terminal) = project(revision, rounds, receipts)?;
+    let mut requests = BTreeMap::new();
+    for task in planner_tasks {
+        ensure!(
+            requests
+                .insert(task.id.clone(), task.request_ids.clone())
+                .is_none(),
+            "duplicate portfolio planner task {}",
+            task.id
+        );
+    }
+    let (plan, terminal) = project(revision, rounds, receipts, &requests)?;
     ensure!(
         fs::read(out.join(RECEIPTS))? == serde_json::to_vec_pretty(receipts)?,
         "published portfolio receipt bytes changed"

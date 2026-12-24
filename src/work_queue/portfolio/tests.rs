@@ -72,12 +72,19 @@ fn replay_keeps_impact_and_separates_physical_receipts_from_consumers() -> Resul
         round(FollowUp, "missing", Some("missing")),
     ];
     let receipts = [receipt("unplanned"), receipt("impact")];
-    let (plan, terminal) = project(&revision(), &rounds, &receipts)?;
+    let bindings = BTreeMap::from([
+        (
+            "impact".to_owned(),
+            vec!["request".to_owned(), "late".to_owned()],
+        ),
+        ("other".to_owned(), vec!["unrelated".to_owned()]),
+    ]);
+    let (plan, terminal) = project(&revision(), &rounds, &receipts, &bindings)?;
     let view: Value = serde_json::from_slice(&terminal)?;
     let history: Value = serde_json::from_slice(&plan)?;
     let replay: Vec<PortfolioRound> = serde_json::from_value(history["rounds"].clone())?;
     assert_eq!(
-        project(&revision(), &replay, &receipts)?,
+        project(&revision(), &replay, &receipts, &bindings)?,
         (plan.clone(), terminal)
     );
     assert_eq!(view["schema"], "ub-review.proof_portfolio_terminal.v1");
@@ -105,6 +112,12 @@ fn replay_keeps_impact_and_separates_physical_receipts_from_consumers() -> Resul
     assert_eq!(tasks[0]["shared_evidence_ids"], json!(["impact"]));
     assert_eq!(tasks[0]["receipt_state"], "no_receipt");
     assert_eq!(tasks[1]["rounds"], json!([0, 2]));
+    assert_eq!(tasks[1]["request_ids"], json!(["late", "request"]));
+    assert_eq!(
+        history["rounds"][0]["candidates"][0]["request_ids"],
+        json!(["request"])
+    );
+    assert_eq!(history["planner_request_ids"], json!(bindings));
     assert_eq!(tasks[1]["receipt_state"], "receipt_recorded");
     assert_eq!(tasks[3]["id"], "missing");
     assert_eq!(tasks[3]["receipt_state"], "missing_receipt");
@@ -118,7 +131,7 @@ fn ambiguous_direct_links_duplicates_and_cross_revision_receipts_fail_closed() -
     let receipts = [receipt("task")];
     let rev = revision();
     let reject = |plans: &[PortfolioRound], rows: &[ProofReceipt], expected: &str| -> Result<()> {
-        let error = project(&rev, plans, rows)
+        let error = project(&rev, plans, rows, &BTreeMap::new())
             .err()
             .context("accepted an ambiguous history")?;
         assert!(error.to_string().contains(expected), "{error:#}");
@@ -173,16 +186,16 @@ fn stale_publication_is_invalidated_before_input_validation() -> Result<()> {
     fs::create_dir(root.join("review"))?;
     let rows = [receipt("unplanned")];
     fs::write(root.join(RECEIPTS), serde_json::to_vec_pretty(&rows)?)?;
-    publish_terminal_portfolio(root, &revision(), &[], &rows)?;
+    publish_terminal_portfolio(root, &revision(), &[], &rows, &[])?;
     let original = fs::read(root.join(TERMINAL))?;
-    publish_terminal_portfolio(root, &revision(), &[], &rows)?;
+    publish_terminal_portfolio(root, &revision(), &[], &rows, &[])?;
     assert_eq!(fs::read(root.join(TERMINAL))?, original);
     fs::write(root.join(RECEIPTS), b"[]")?;
-    assert!(publish_terminal_portfolio(root, &revision(), &[], &rows).is_err());
+    assert!(publish_terminal_portfolio(root, &revision(), &[], &rows, &[]).is_err());
     assert!(!root.join(TERMINAL).exists());
     assert!(!root.join(PLAN).exists());
     fs::create_dir(root.join(PLAN_TMP))?;
-    assert!(publish_terminal_portfolio(root, &revision(), &[], &[]).is_err());
+    assert!(publish_terminal_portfolio(root, &revision(), &[], &[], &[]).is_err());
     assert!(!root.join(TERMINAL).exists());
     Ok(())
 }

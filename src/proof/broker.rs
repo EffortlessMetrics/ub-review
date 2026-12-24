@@ -1504,6 +1504,18 @@ pub(crate) fn run_follow_up_proof_broker_v0(
     // another diff test. Refresh just those receipts, so freed time cannot
     // mark an undispatched candidate as selected after the final pass.
     let replan_portfolio = should_replan_follow_up_portfolio(out, new_requests);
+    // The legacy writer may only refresh completed diff tasks. Keep the
+    // original follow-up selection separately, even when every answer was
+    // already known and the compatibility file must stay byte-identical.
+    let considered = PortfolioSnapshot {
+        candidates: portfolio_candidate_tasks(
+            &test_candidates,
+            &build_candidates,
+            budget,
+            proof_requests,
+        ),
+        decisions: selection.decisions,
+    };
     if !replan_portfolio {
         let completed = current_head_receipt_ids(&result.proof_receipts, &diff.head);
         test_candidates.retain(|task| completed.contains(&task.id));
@@ -1528,7 +1540,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         &final_files,
     );
     if replan_portfolio || !result.proof_receipts.is_empty() {
-        let snapshot = write_proof_portfolio_selection_artifact(
+        write_proof_portfolio_selection_artifact(
             out,
             diff,
             final_budget,
@@ -1537,7 +1549,9 @@ pub(crate) fn run_follow_up_proof_broker_v0(
             proof_requests,
             final_selection,
         )?;
-        result.record_round(ProofExecutionPhase::FollowUp, snapshot);
+    }
+    if !considered.candidates.is_empty() || !result.proof_receipts.is_empty() {
+        result.record_round(ProofExecutionPhase::FollowUp, considered);
     }
     Ok(result)
 }
@@ -4206,6 +4220,40 @@ mod tests {
         assert_eq!(result.proof_receipts.len(), 0);
         assert_eq!(result.resource_leases.len(), 0);
         assert_eq!(fs::read(&portfolio_path)?, original);
+
+        let mut changed = test_diff();
+        changed.changed_files = vec!["tests/parser.test.ts".to_owned()];
+        let tasks = focused_test_candidates_from_diff(&changed, &[], None);
+        let id = &tasks.first().context("missing changed Bun test")?.id;
+        let mut receipt = test_receipt(id, Vec::new(), "discriminating");
+        receipt.head.clone_from(&changed.head);
+        let settled = run_follow_up_proof_broker_v0(
+            temp.path(),
+            &out,
+            &changed,
+            &profile,
+            &[],
+            0,
+            &[receipt],
+            &[],
+            &args,
+            &box_state,
+            &Instant::now(),
+            &tasks,
+            None,
+        )?;
+        assert!(settled.proof_receipts.is_empty());
+        assert!(settled.resource_leases.is_empty());
+        assert_eq!(fs::read(&portfolio_path)?, original);
+        let rounds = serde_json::to_value(&settled.portfolio_rounds)?;
+        assert_eq!(rounds[0]["phase"], "follow-up");
+        assert_eq!(rounds[0]["produced_receipt_ids"], serde_json::json!([]));
+        assert_eq!(rounds[0]["candidates"][0]["id"], *id);
+        assert_eq!(
+            rounds[0]["decisions"][0]["status"],
+            "answered_by_existing_receipt"
+        );
+        assert_eq!(rounds[0]["decisions"][0]["receipt_ids"][0], *id);
 
         let result = run(1)?;
         assert_eq!(result.proof_receipts.len(), 1);

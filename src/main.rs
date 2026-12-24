@@ -5660,7 +5660,7 @@ fn write_review_artifacts(
         &proof_requests,
         &mut proof_result.proof_receipts,
     );
-    write_proof_planner_artifacts(ProofPlannerArtifactContext {
+    let mut planner_tasks = write_proof_planner_artifacts(ProofPlannerArtifactContext {
         out,
         diff,
         plan,
@@ -5967,7 +5967,7 @@ fn write_review_artifacts(
             &review.proof_requests,
             &mut review.proof_receipts,
         );
-        write_proof_planner_artifacts(ProofPlannerArtifactContext {
+        planner_tasks = write_proof_planner_artifacts(ProofPlannerArtifactContext {
             out,
             diff,
             plan,
@@ -6174,7 +6174,13 @@ fn write_review_artifacts(
     write_witness_artifacts(out, &witnesses)?;
     write_proof_receipt_artifacts(out, &review.proof_receipts, revision)?;
     if let Some(revision) = revision {
-        publish_terminal_portfolio(out, revision, &portfolio_rounds, &review.proof_receipts)?;
+        publish_terminal_portfolio(
+            out,
+            revision,
+            &portfolio_rounds,
+            &review.proof_receipts,
+            &planner_tasks,
+        )?;
     }
     write_resource_lease_artifacts(out, &review.resource_leases, revision)?;
     if let Some(task_ledger) = proof_task_ledger {
