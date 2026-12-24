@@ -62,6 +62,7 @@ pub(crate) struct BasePlusTestsRequest<'a> {
     pub(crate) diff: &'a DiffContext,
     pub(crate) proof_id: Option<&'a str>,
     pub(crate) cargo_integration: Option<&'a str>,
+    pub(crate) allow_test_tree_only: bool,
 }
 
 impl<'a> From<&'a DiffContext> for BasePlusTestsRequest<'a> {
@@ -69,6 +70,7 @@ impl<'a> From<&'a DiffContext> for BasePlusTestsRequest<'a> {
         Self {
             diff,
             cargo_integration: None,
+            allow_test_tree_only: false,
             proof_id: None,
         }
     }
@@ -84,8 +86,10 @@ pub(crate) fn prepare_base_plus_tests_worktree(
     // outside tests/. Fall back only on a mixed Rust hunk, never on an
     // unreadable diff or a missing command witness.
     let mut selection = base_plus_tests_selection(root, diff)?;
-    let scoped =
-        selection.mixed_rust && request.cargo_integration.is_some() && integration::supports(diff);
+    let scoped = selection.mixed_rust
+        && request.allow_test_tree_only
+        && request.cargo_integration.is_some()
+        && integration::supports(diff);
     if scoped {
         selection = base_plus_tests_selection(root, request)?;
     }
@@ -779,6 +783,7 @@ mod tests {
                         diff: &diff,
                         proof_id: Some(if scoped { "integration" } else { "general" }),
                         cargo_integration: scoped.then_some("tests/boundary.rs"),
+                        allow_test_tree_only: scoped,
                     },
                 );
                 if scoped {
@@ -881,6 +886,7 @@ mod tests {
                     diff: &diff,
                     proof_id: Some("test"),
                     cargo_integration: Some("tests/boundary.rs"),
+                    allow_test_tree_only: true,
                 },
             )
             .err()

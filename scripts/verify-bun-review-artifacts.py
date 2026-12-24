@@ -9633,14 +9633,17 @@ def named_integration_target(argv: list[str]) -> str | None:
 
 
 def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
-                            head_cases: set[tuple[str, str]],
+                            cases: list[set[tuple[str, str]]],
                             read_extra: Callable[[str], bytes | None] | None) -> bool:
     """Recompute the comparison over the recorded test and patch bytes."""
     commands = receipt["commands"]
     marked = any("cargo_test_inputs_sha256" in row for row in commands)
-    target = named_integration_target(argv)
-    if (not target or len(commands) != 2
-            or {harness for harness, _ in head_cases} != {target}):
+    # A package, feature or bare filter can run the same test. The
+    # restriction to a single explicit changed root applies only to the
+    # fallback transplant, never to matching compiled inputs.
+    target = next((name for name, _ in sorted(cases[0])
+                   if name.endswith(".rs") and not name.startswith(("unittests ", "Doc-tests "))), None)
+    if not target or len(commands) != 2:
         if marked:
             fail("cargo test inputs do not name the observed comparison")
         return True
@@ -9682,11 +9685,12 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
             fail("cargo comparison evidence is not an object")
         return parsed
 
-    # The changed path digest in admission prevents stripping both links
-    # from a comparison that needed the scoped integration check. A worker
-    # without a run admission remains limited to its published observations.
+    # A current admitted run must carry both bindings, even if only
+    # a helper or compile-time fixture changed. A legacy worker remains
+    # limited to its published observations without a run admission.
     admission = root / "input/revision-admission.json"
     reviewed_tree = None
+    paths = []
     expected_pair = receipt["base"], receipt["head"]
     if admission.exists() or admission.is_symlink():
         admitted = obj(read("input/revision-admission.json"))
@@ -9698,15 +9702,16 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
         if marked and admitted.get("worktree_dirty") is not False:
             fail("cargo comparison requires clean admission")
         try:
-            paths = sorted(set(read("input/changed-files.txt").decode("utf-8").split("\n")))
+            listing = read("input/changed-files.txt").decode("utf-8")
+            paths = sorted(set(listing.split("\n"))) if listing else []
         except UnicodeDecodeError:
             fail("invalid cargo changed paths")
         raw = b"ub-review.revision-identity.changed-paths.v1\x00"
         digest = hashlib.sha256(raw + b"".join(p.encode() + b"\0" for p in paths)).hexdigest()
         if f"\nchanged_paths={digest}\n" not in canonical:
             fail("cargo changed paths do not match admission")
-        if marked != (target in paths):
-            fail("cargo comparison inputs missing or inconsistent with the admitted change")
+        if not marked:
+            fail("cargo comparison inputs missing for observed integration harness")
     if not marked:
         return True
     if commands[0]["env"] != commands[1]["env"]:
@@ -9739,7 +9744,7 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
             raw = bound(directory + "stderr.txt", record, "stderr_sha256")
             try:
                 running = [s.lstrip() for s in raw.decode("utf-8").split("\n")
-                           if s.lstrip().startswith("Running ")]
+                           if s.lstrip().startswith("Running ") and not s.lstrip().startswith("Running unittests ")]
             except UnicodeDecodeError:
                 fail("invalid cargo executable stream")
             name = target[6:-3]
@@ -9762,12 +9767,27 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                     or selection.get("refusal") is not None
                     or selection.get("cargo_integration") not in (None, target)):
                 fail("cargo comparison selection mismatch")
-            patch = bound(directory + "base-plus-tests.patch", selection, "patch_sha256")
-            if not patch or not isinstance(selection.get("files"), list) or not any(
-                    isinstance(row, dict) and row.get("path") == target
-                    and row.get("mode") == "whole-file" for row in selection["files"]):
+            if selection.get("cargo_integration") is not None and (
+                    named_integration_target(argv) != target or target not in paths
+                    or any(harness != target for harness, _ in cases[0])):
+                fail("cargo comparison selection exceeds allowed scope")
+            changed = target in paths
+            files = selection.get("files")
+            if not isinstance(files, list) or not all(isinstance(row, dict) for row in files):
+                fail("invalid cargo comparison selection")
+            selected = any(row.get("path") == target and row.get("mode") == "whole-file" for row in files)
+            if reviewed_tree is not None and selected != changed:
                 fail("cargo comparison does not select the changed integration root")
-    return inputs[0] is not None and inputs[0] == inputs[1]
+            patch_path = directory + "base-plus-tests.patch"
+            if "patch_sha256" in selection:
+                if not bound(patch_path, selection, "patch_sha256"):
+                    fail("empty cargo comparison patch")
+            elif (any(row.get("mode") != "excluded" for row in files)
+                  or (read_extra(patch_path) is not None if read_extra else
+                      (root / patch_path).exists() or (root / patch_path).is_symlink())):
+                fail("missing or unexpected cargo comparison patch")
+    return (inputs[0] is not None and inputs[0] == inputs[1]
+            and all({harness for harness, _ in side} == {target} for side in cases))
 
 
 def cargo_test_cases(root: pathlib.Path, command: dict) -> set[tuple[str, str]]:
@@ -9860,7 +9880,7 @@ def require_cargo_test_execution(root: pathlib.Path, receipt: dict,
     cases = [cargo_test_cases(root, command) for command in commands]
     if len(cases) == 2 and not cases[0]:
         fail("cargo test baseline lacks a completed HEAD case")
-    same_inputs = cargo_comparison_inputs(root, receipt, argv[0], cases[0], read_extra)
+    same_inputs = cargo_comparison_inputs(root, receipt, argv[0], cases, read_extra)
     established = bool(set.intersection(*cases)) and same_inputs
     if established != (result != "test_execution_unproven"):
         fail("cargo test result contradicts matching completed cases")
@@ -12188,6 +12208,31 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
         bind(original, invalid)
         require_proof_receipt_schema(root, missing)
         expect_self_test_failure("mismatched compiler input", "matching completed cases", check)
+    for args in ("--package example --test api", "api"):
+        for command in commands:
+            command["command"] = f"cargo test --locked {args}"
+        bind(original, original)
+        expect_self_test_failure("unsupported scoped transplant", "exceeds allowed scope", check)
+        bind(original, original, dict(selection, cargo_integration=None))
+        check()
+        bind(original, {target: "1" * 40}, dict(selection, cargo_integration=None))
+        require_proof_receipt_schema(root, missing)
+    for command in commands:
+        command["command"] = "cargo test --locked --test api"
+    paths.write_bytes(b"")
+    no_paths = hashlib.sha256(b"ub-review.revision-identity.changed-paths.v1\0").hexdigest()
+    write_self_test_json(admission / "revision-admission.json",
+                         {"identity_canonical": canonical.replace(digest, no_paths), "worktree_dirty": False})
+    no_patch = dict(selection, files=[], cargo_integration=None)
+    del no_patch["patch_sha256"]
+    bind(original, original, no_patch)
+    expect_self_test_failure("unexpected patch", "unexpected cargo comparison patch", check)
+    before = patch.read_bytes()
+    patch.unlink()
+    check()
+    patch.write_bytes(before)
+    paths.write_text(target, encoding="utf-8")
+    write_self_test_json(admission / "revision-admission.json", {"identity_canonical": canonical, "worktree_dirty": False})
     bind(original, original)
     require_proof_receipt_schema(root, dict(current, base="moving", head="HEAD"))
     write_self_test_json(admission / "revision-admission.json", {"identity_canonical": canonical, "worktree_dirty": True})

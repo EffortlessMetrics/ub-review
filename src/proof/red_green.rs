@@ -62,6 +62,23 @@ impl CargoWitness {
         }
     }
 
+    /// The executable decides whether a dependency comparison is needed,
+    /// independent of how Cargo selected it or which input actually changed.
+    fn integration_root(&self) -> Option<&str> {
+        let Self::Cases(cases) = self else {
+            return None;
+        };
+        cases.iter().map(|(path, _)| path.as_str()).find(|path| {
+            path.ends_with(".rs")
+                && !path.starts_with("unittests ")
+                && !path.starts_with("Doc-tests ")
+        })
+    }
+
+    fn only_harness(&self, target: &str) -> bool {
+        matches!(self, Self::Cases(cases) if !cases.is_empty() && cases.iter().all(|(name, _)| name == target))
+    }
+
     /// Only an observed, single root integration harness permits limiting
     /// the test transplant to tests/. Neither a request label nor a filter
     /// proves which binary Cargo actually ran.
@@ -83,14 +100,10 @@ impl CargoWitness {
     }
 }
 
-// The impact planner can qualify the target with --package. Its HEAD-only
-// command requires the same checkout as a configured red/green comparison.
-// A named invocation alone never grants test-tree-only patch selection.
-fn names_cargo_integration(spec: &ProofCommandSpec) -> bool {
-    matches!(spec.argv.as_slice(), [cargo, test, args @ ..]
-        if cargo == "cargo" && test == "test"
-            && args.iter().take_while(|arg| arg.as_str() != "--")
-                .any(|arg| arg == "--test" || arg.starts_with("--test=")))
+// A filter, package selector or feature flag can also run an integration
+// test. No Cargo invocation may opt out of the run's checkout admission.
+fn is_cargo_test(spec: &ProofCommandSpec) -> bool {
+    matches!(spec.argv.as_slice(), [cargo, test, ..] if cargo == "cargo" && test == "test")
 }
 
 fn changed_integration_target<'a>(
@@ -339,7 +352,7 @@ where
             || (task_ledger
                 .and_then(ProofTaskLedger::admitted_base)
                 .is_some()
-                && names_cargo_integration(&head_spec))
+                && is_cargo_test(&head_spec))
         {
             inputs::require_reviewed_inputs(root, &diff.head, task_ledger)
                 .err()
@@ -573,7 +586,7 @@ where
     H: FnMut(&Path, &Path) -> Result<()>,
 {
     let head_spec = proof_task_command_spec(task, "head");
-    let head_tree = if names_cargo_integration(&head_spec) {
+    let head_tree = if is_cargo_test(&head_spec) {
         let reviewed = task_ledger.map_or(diff.head.as_str(), ProofTaskLedger::reviewed_commit);
         inputs::snapshot(root, Some(reviewed))
     } else {
@@ -621,11 +634,13 @@ where
     }
 
     let base_spec = proof_task_command_spec(task, "base-plus-tests");
-    let cargo_integration = head_witness.changed_integration_test(&head_spec, &base_spec, diff);
+    let cargo_integration = head_witness.integration_root();
+    let allow_test_tree_only = head_witness
+        .changed_integration_test(&head_spec, &base_spec, diff)
+        .is_some();
     // The head command can outlive a fetch or branch update. Never resolve
     // mutable labels again when choosing the patch or the actual base.
-    let pinned = cargo_integration
-        .and(task_ledger)
+    let pinned = task_ledger
         .and_then(|ledger| Some((ledger.admitted_base()?, ledger.reviewed_commit())))
         .filter(|&(base, head)| diff.base != base || diff.head != head)
         .map(|(base, head)| DiffContext {
@@ -637,6 +652,7 @@ where
         diff: pinned.as_ref().unwrap_or(diff),
         proof_id: Some(&task.id),
         cargo_integration,
+        allow_test_tree_only,
     };
     let base_root = match prepare_base_plus_tests(root, out, request) {
         Ok(path) => path,
@@ -724,8 +740,12 @@ where
     base.cargo_test_inputs_sha256 = base_digest;
     let base_witness = CargoWitness::read(out, &base_spec, &base);
     let input_failure = head_inputs.and_then(|head| inputs::check(head, base_inputs).err());
+    let ambiguous = matches!(base_witness, CargoWitness::Cases(_))
+        && cargo_integration.is_some_and(|target| {
+            !head_witness.only_harness(target) || !base_witness.only_harness(target)
+        });
     let (result, reason) = match (base.status.as_str(), input_failure) {
-        _ if !base_witness.comparable_to(&head_witness) => (
+        _ if ambiguous || !base_witness.comparable_to(&head_witness) => (
             "test_execution_unproven".to_owned(),
             missing_test_reason(&base),
         ),
@@ -966,12 +986,14 @@ mod tests {
         let mut cases = BTreeSet::from([(harness.to_owned(), "checks".to_owned())]);
         let witness = CargoWitness::Cases(cases.clone());
         let valid = spec("cargo test --locked --offline --test lib checks");
-        assert!(names_cargo_integration(&spec(
+        assert!(is_cargo_test(&spec(
             "cargo test --package example --test lib"
         )));
-        assert!(names_cargo_integration(&spec("cargo test --test=lib")));
-        assert!(!names_cargo_integration(&spec("cargo test -- --test lib")));
-        assert!(!names_cargo_integration(&spec("other test --test lib")));
+        assert!(is_cargo_test(&spec("cargo test --test=lib")));
+        assert!(is_cargo_test(&spec("cargo test --locked checks")));
+        assert_eq!(witness.integration_root(), Some(harness));
+        assert!(witness.only_harness(harness));
+        assert!(!is_cargo_test(&spec("other test --test lib")));
         for cmd in [
             valid.clone(),
             spec("cargo test --test=lib checks -- --exact"),
@@ -1037,20 +1059,25 @@ mod tests {
 
     #[test]
     fn explicit_cargo_integration_runs_the_changed_test_on_unmodified_base_code() -> Result<()> {
-        compare_integration_test(false, false)
+        compare_integration_test(false, false, false)
     }
 
     #[test]
     fn changed_external_expectation_cannot_turn_a_failure_into_a_repair() -> Result<()> {
-        compare_integration_test(true, false)
+        compare_integration_test(true, false, false)
     }
 
     #[test]
     fn updating_the_fixture_and_index_after_compilation_cannot_prove_a_repair() -> Result<()> {
-        compare_integration_test(true, true)
+        compare_integration_test(true, true, false)
     }
 
-    fn compare_integration_test(external: bool, refresh: bool) -> Result<()> {
+    #[test]
+    fn ordinary_package_command_compares_the_compiler_inputs_on_the_admitted_base() -> Result<()> {
+        compare_integration_test(true, false, true)
+    }
+
+    fn compare_integration_test(external: bool, refresh: bool, package: bool) -> Result<()> {
         let repo = tempfile::tempdir()?;
         let root = repo.path();
         let out = tempfile::tempdir()?;
@@ -1114,27 +1141,24 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
         )?;
         // This module mixes production code with tests, so a general
         // base-plus-tests request must still refuse to import the file.
-        fs::write(root.join("src/mixed.rs"), HEAD_SOURCE)?;
+        if !package {
+            fs::write(root.join("src/mixed.rs"), HEAD_SOURCE)?;
+        }
         let head = commit("fix and tests")?;
-        let diff = DiffContext {
-            base,
-            head,
-            changed_files: ["src/mixed.rs", "tests/boundary.rs", helper]
-                .into_iter()
-                .chain((!external).then_some("src/lib.rs"))
-                .map(str::to_owned)
-                .collect(),
-            ..test_diff()
-        };
+        let diff = DiffContext::from_git(root, &base, &head)?;
         let general = base_plus_tests_selection(root, &diff)?;
-        assert!(
-            general
-                .refusal
-                .as_deref()
-                .is_some_and(|s| s.contains("src/mixed.rs"))
-        );
+        if package {
+            assert!(general.refusal.is_none());
+        } else {
+            assert!(
+                general
+                    .refusal
+                    .as_deref()
+                    .is_some_and(|s| s.contains("src/mixed.rs"))
+            );
+        }
         let mut task = cargo_test_task();
-        let spec = ProofCommandSpec {
+        let mut spec = ProofCommandSpec {
             argv: [
                 "cargo",
                 "test",
@@ -1147,6 +1171,10 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
             .to_vec(),
             env: BTreeMap::new(),
         };
+        if package {
+            spec.argv
+                .splice(3..3, ["--package".to_owned(), "example".to_owned()]);
+        }
         task.command_specs = Some(FocusedTestCommandSpecs {
             head: spec.clone(),
             base_plus_tests: spec,
@@ -1257,6 +1285,7 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
                 diff: &diff,
                 proof_id: None,
                 cargo_integration: Some("tests/boundary.rs"),
+                allow_test_tree_only: true,
             },
         );
         assert!(drift.is_err_and(|e| e.to_string().contains("differs from the reviewed file")));

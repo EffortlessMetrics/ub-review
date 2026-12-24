@@ -703,8 +703,9 @@ def proof_evidence(packet: Packet, verifier: Any, binding: dict | None,
         packet.issue("invalid_proof_execution_evidence", PROOFS, identity)
         return False
     def verify() -> bool:
-        verifier.require_proof_receipt_schema(
-            packet.root, proof, read_extra=lambda name: packet.read(name, True))
+        # The verifier requires every bound file. An ordinary comparison
+        # with unchanged tests also checks that no patch was supplied.
+        verifier.require_proof_receipt_schema(packet.root, proof, read_extra=packet.read)
         return True
 
     valid = capture_validation(packet, PROOFS, verify, "invalid_proof_execution_evidence")

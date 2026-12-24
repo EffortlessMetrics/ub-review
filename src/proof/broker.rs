@@ -2554,7 +2554,7 @@ mod tests {
         );
         #[cfg(windows)]
         let command = format!(
-            "echo Running tests/check.rs ^(test^)1>&2&{}exit {code}",
+            "echo Running unittests src/lib.rs ^(test^)1>&2&{}exit {code}",
             output
                 .lines()
                 .filter(|line| !line.is_empty())

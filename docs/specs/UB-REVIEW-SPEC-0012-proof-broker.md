@@ -223,8 +223,8 @@ The copies immediately under `proof/` describe only the last selection.
 Before executing a run, the CLI checks that the checkout is at the admitted
 reviewed commit, including the reviewed merge when applicable. Use
 `--dry-run` to inspect an earlier diff without executing its proof plan.
-For an explicitly named Cargo integration target the broker refuses a
-dirty admission, including a package-qualified head-only task. It checks again before granting a lease for
+The broker refuses focused Cargo tests on a dirty admission, including
+package-qualified head-only tasks. Before granting a lease it checks for
 a moved ref, another checkout, tracked changes or hidden index entries.
 The broker selects the patch and creates the temporary worktree from
 the admitted base and reviewed commit IDs. A fetch during the head
@@ -240,8 +240,12 @@ The broker checks the complete committed test trees against each checkout,
 including raw helper and fixture bytes. Divergent helpers, missing or extra
 files, unsupported targets and ambiguous selection withhold proof.
 
-For this single changed integration target the broker also checks the
-inputs in rustc's dep-info for the actual test executable on each side.
+Every observed Cargo integration comparison requires matching compiler
+inputs. This includes package and feature selectors, a bare test filter
+and a changed helper with an unchanged test root. Only one active
+integration harness can establish this comparison. An unchanged test
+can run without a patch when the general selector retains no changes.
+The broker reads rustc dep-info for the actual executable on each side.
 It records repository-relative paths and Git blob IDs beside each command
 in `cargo-test-inputs.json`. The command's `cargo_test_inputs_sha256`
 binds that record. The base record binds the raw selection by

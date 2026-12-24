@@ -47,7 +47,10 @@ fn regular_path(root: &Path, path: &str) -> Result<PathBuf> {
 fn dep_file(root: &Path, target: &str, diagnostics: &str) -> Result<PathBuf> {
     let mut rows = diagnostics
         .lines()
-        .filter_map(|s| s.trim_start().strip_prefix("Running "));
+        .filter_map(|s| s.trim_start().strip_prefix("Running "))
+        // Empty unit harnesses can precede a filtered integration run.
+        // Both witnesses must independently establish the only active one.
+        .filter(|s| !s.starts_with("unittests "));
     let (label, exe) = rows
         .next()
         .and_then(|s| s.strip_suffix(')'))
