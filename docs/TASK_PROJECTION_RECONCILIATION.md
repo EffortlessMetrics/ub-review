@@ -1,8 +1,9 @@
 # Task projection reconciliation
 
-`reconcile-task-projections.py` compares the persisted TaskLedger with existing
-queue, portfolio, receipt, lease, Required-proof and accounting projections.
-It is a read-only shadow verifier, not a scheduler or a second gate authority.
+Run `scripts/reconcile-task-projections.py` to check whether the queue,
+portfolio, physical executions, receipts, Required consumers and delivery
+describe one admitted revision. The comparison is read-only by default.
+It has no scheduling, gate, posting or merge authority.
 
 ## Run
 
@@ -14,11 +15,20 @@ python scripts/verify-bun-review-artifacts.py target/ub-review
 python scripts/reconcile-task-projections.py target/ub-review --write-report
 ```
 
-The ordinary verifier remains required: the reconciliation command reuses its
-revision-binding and TaskLedger event/snapshot replay functions, but does not
-repeat every ordinary packet-schema check. Run against a completed, immutable
-local packet in an unprivileged environment. This is not an isolation boundary
-against a concurrently writing process.
+The ordinary verifier remains required. The comparison reuses its revision,
+TaskLedger replay, proof command, Cargo test, gate result and transaction
+checks. It also invokes the repository's publication comparison on the same
+source files. Use the scripts from the same revision together. Recompute in
+an unprivileged environment on a completed, immutable packet with no other
+writer. No network or provider is needed.
+
+On Unix, this test runs the CLI on a small Rust project, observes the same
+test pass on the head and fail on base+tests, recomputes the report twice,
+and checks that a false delivery claim is rejected.
+
+```sh
+cargo test --locked --test cli cli_reconciles_real_proof_and_rejects_changed_delivery -- --exact
+```
 
 For standalone worker output, select the different receipt layout explicitly:
 
@@ -65,18 +75,22 @@ successful report looking current. The default invocation writes nothing.
 | `1` | A contradiction was found, or current ledger/revision verification is unavailable. |
 | `2` | Input, output, decoding, shape or resource limits prevented completion. |
 
-**Coherent does not mean PASS.** Correctly recorded deterministic failure or
-missing Required evidence can be coherent. Unsatisfied consumers are explicit
-observations; a claimed pass without the required receipt is a contradiction.
-The existing Rust `gate_outcome` policy is neither replaced nor rewritten.
-A report must be recomputed from the packet, not trusted because a JSON file
-already exists. Source hashes identify the bytes read; they do not authenticate
-their producer.
+**Read the result in two steps.** First check the comparison's `status`,
+`input_unavailable` and issue list. A coherent packet can describe a failed
+check or missing proof. Then inspect `reported_outcome` and the original
+gate artifact. For example, disabled review lanes can yield
+`gate_result=not_proven` in a coherent packet. An unresolved comparison
+requires investigation regardless of any reported verdict.
 
-The contained self-gate enforces the regression suite and runs reconciliation
-before artifact upload. The live comparison step is non-blocking because current
-production projections still disagree; it retains those disagreements rather
-than changing the existing decision or silently repairing historical evidence.
+The report keeps the legacy enforcement conclusion separate from the
+typed evidence result. It records their disagreement as an observation
+on current packets. A typed pass missing Required proof or a planner gap
+without a matching explanation is a contradiction. The existing Rust gate
+still owns enforcement. Independent required checks stay in place.
+The contained CI comparison remains non-blocking. Rerun it on the retained
+bytes instead of trusting a saved report. Hashes identify the bytes read
+and confer no producer or current-queue authority.
+
 A missing report or a timed-out checker is unavailable evidence, not coherence.
 Malformed or unreadable input sets `input_unavailable` and returns exit 2, even
 when the report retains useful diagnostics from other readable projections.
@@ -94,11 +108,32 @@ Command durations and their sum use the Rust 128-bit unsigned domain. Every
 duration is validated even when metrics are absent; malformed values and sum
 overflow remain unavailable instead of being silently omitted from accounting.
 
-The portfolio's top-level head must name the admitted reviewed commit. A
-different object ID is contradictory. The current v1 producer can retain a
-symbolic `DiffContext` label such as `HEAD`; that label is unavailable immutable
-identity, so it cannot establish a coherent current packet. Legacy packets
-without admitted identity retain their explicitly unbound verification tier.
+## Current review inputs
+
+The reader requires a clean admission and a valid, replayed TaskLedger.
+It compares the following sources using their original bytes and exact
+task, request, receipt and revision identities.
+
+| Source | What the comparison establishes |
+| --- | --- |
+| `plan.json`, `work_queue_plan.json`, `work_events_plan.ndjson` and `proof_tasks.ndjson` | Selected sensors, immutable queue rows, request links and reservation inputs |
+| `work_queue_terminal.json` and `work_events_terminal.ndjson` | Each planned row has the terminal disposition derived from its receipts. A later impact receipt can add a row. |
+| `review/proof_portfolio_plan.json` and `review/proof_portfolio_terminal.json` | Every broker round contributes candidates, decisions and explicit shared evidence. The producing round owns the command's requirement. |
+| `review/execution_accounting.json` | A row for every ledger task, with exact status, reason, timing, process start, authority, observation and receipt or explicit nonexecution |
+| Proof, request, route and lease JSON and NDJSON | Every command side and sensor belongs to one ledger task. Proof and lease copies in `review/review.json` must agree. Cargo claims need actual case evidence in the retained streams. |
+| `review/gate_outcome.json`, terminal state, metrics and publication receipts | Gate coverage, model applicability, Required evidence and recorded delivery match the source records. Read `coverage.publication_boundary` for the recomputed delivery state. |
+
+A configured request and a required planner comparison have different
+denominators. A head-only success can meet a configured request. The
+planner comparison needs a discriminating pair bound to the same request
+and revision. A completed head with an unbuildable test patch cannot
+receive credit for the pair.
+
+The compatibility queue, last portfolio and optional investment ledger
+remain available for observations. Their symbolic labels, planner states
+and narrower inventories cannot supply the terminal facts. Use
+`--legacy` to recover the old contradiction diagnostics on historical
+incidents. Those inputs cannot qualify a current run.
 
 Current review packets require the receipt-route artifact. Every proof receipt
 must have exactly one route, and its lease IDs must name every owned lease once,
@@ -109,7 +144,7 @@ legacy packets may omit this artifact; any published route inventory is checked.
 
 The checker validates receipt ownership, proof side identity, terminal state,
 resource release, lease quantities, queue/portfolio inventory, source-request
-presence, Required-proof counts and links, sensor fill entries, receipt routes,
+presence, Required-proof counts and links, physical execution accounting, receipt routes,
 and duplicated scheduler/metric values. It distinguishes setup failure from a
 spawned process cancellation, and worker preflight from the requested proof.
 
@@ -136,13 +171,11 @@ still owns that work.
 
 ## What remains before #957 closes
 
-This slice supplies executable cross-projection checks, generated coherent
-model-off/model-on/worker fixtures and retained historical negative cases. It
-adds the check to this repository's contained CI packet, not every CLI or worker
-publication boundary. The remaining #957 work must establish production-generated
-coherent packets, complete missing projection/source relationships and reuse
-this evidence before #958-#962 change authority. Until that work is proven,
-existing CI checks stay in place and this report cannot certify rollout readiness.
+Retain the exact source, configuration, report, verified packet, independent
+inspection and mutation controls together. A coherent local CLI packet
+qualifies only its exercised scope. Hosted integration, independently
+verified delivery, the #958–#962 authority migration and any live scheduler
+or queue cutover have separate acceptance requirements.
 
 The Python implementation is an explicitly temporary extension of the existing
 artifact-verifier boundary. Issue #1292 owns moving the projection reader,

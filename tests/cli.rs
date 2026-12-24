@@ -10147,3 +10147,59 @@ fn narrowing_tools_preserves_prior_evidence_and_refuses_unclaimed_statuses() -> 
     assert_eq!(fs::read(out.join(path))?, b"manual edit");
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_reconciles_real_proof_and_rejects_changed_delivery() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    run_required_impact_fixture(
+        temp.path(),
+        "gh-runner-full",
+        "cargo test --locked --package impact-fixture --test smoke",
+        "focused-test",
+    )?;
+    let packet = temp.path().join("packet");
+    let review = packet.join("review");
+    let receipts = read_json(&review.join("proof_receipts.json"))?;
+    assert_eq!(receipts[0]["result"], "discriminating");
+    assert_eq!(
+        fs::read_to_string(temp.path().join("test-processes"))?,
+        "42\n41\n"
+    );
+    let admission = read_json(&packet.join("input/revision-admission.json"))?;
+    let recompute = || -> Result<(Option<i32>, serde_json::Value)> {
+        let output = Command::new("python3")
+            .arg(
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/reconcile-task-projections.py"),
+            )
+            .arg(&packet)
+            .output()?;
+        let report = serde_json::from_slice(&output.stdout)
+            .with_context(|| String::from_utf8_lossy(&output.stderr).into_owned())?;
+        Ok((output.status.code(), report))
+    };
+    let (result, report) = recompute()?;
+    assert_eq!(result, Some(0), "{}", report["issues"]);
+    assert_eq!(report["status"], "coherent");
+    assert_eq!(report["authority"], "shadow-only");
+    assert_eq!(report["revision"]["digest"], admission["identity_digest"]);
+    assert_eq!(report["counts"]["executed_proof_command_tasks"], 2);
+    assert_eq!(report["reported_outcome"]["model_disposition"], "disabled");
+    assert_eq!(report["reported_outcome"]["gate_result"], "not_proven");
+    assert_eq!(recompute()?.1, report);
+    assert!(!review.join("task_projection_reconciliation.json").exists());
+
+    let path = review.join("gate_outcome.json");
+    let mut gate = read_json(&path)?;
+    gate["publication_result"] = serde_json::json!("posted");
+    fs::write(&path, serde_json::to_vec_pretty(&gate)?)?;
+    let (result, report) = recompute()?;
+    assert_eq!(result, Some(1));
+    assert!(
+        json_array_field(&report, "issues")?
+            .iter()
+            .any(|issue| issue["code"] == "posted_without_confirmed_delivery")
+    );
+    Ok(())
+}

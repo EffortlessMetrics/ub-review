@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import re
@@ -47,13 +49,21 @@ def unique_object(pairs: list[tuple[str, Any]]) -> dict:
 def strict_json(data: bytes) -> Any:
     def reject_constant(value: str) -> None:
         raise ValueError("non-finite JSON number")
-    return json.loads(data, object_pairs_hook=unique_object,
+    def finite_float(value: str) -> float:
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError("non-finite JSON number")
+        return parsed
+
+    return json.loads(data, object_pairs_hook=unique_object, parse_float=finite_float,
                       parse_constant=reject_constant)
 
 
-def verifier_module() -> Any:
-    path = Path(__file__).with_name("verify-bun-review-artifacts.py")
-    spec = importlib.util.spec_from_file_location("ub_review_packet_verifier", path)
+@functools.lru_cache(maxsize=2)
+def verifier_module(*, publication: bool = False) -> Any:
+    name = "reconcile-publication-boundaries.py" if publication else "verify-bun-review-artifacts.py"
+    path = Path(__file__).with_name(name)
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     if spec is None or spec.loader is None:
         raise RuntimeError("canonical packet verifier unavailable")
     module = importlib.util.module_from_spec(spec)
@@ -100,6 +110,17 @@ def proof_result_consistent(proof: dict, kind: str) -> bool:
         return result == expected
     if proof.get("kind") not in {"focused-head", "focused-build", "focused-red-green"}:
         return False
+    if result in {"terminated_without_exit_code", "test_execution_unproven"}:
+        if (list(sides) not in (["head"], ["head", "base-plus-tests"])
+                or (len(sides) == 2 and (head != "passed" or proof.get("kind") != "focused-red-green"
+                                         or proof.get("test_patch_mode") != "base-plus-tests"))):
+            return False
+        if result == "terminated_without_exit_code":
+            return commands[-1]["status"] == "failed" and commands[-1].get("exit_code") is None
+        return (proof["kind"] != "focused-build" and all(
+            isinstance(c.get("command"), str) and c["command"].split()[:2] == ["cargo", "test"]
+            and c["command"] == commands[0]["command"] and c["status"] in {"passed", "failed"}
+            and type(c.get("exit_code")) is int and c.get("timed_out") is False for c in commands))
     if head != "passed":
         expected = {"failed": {"head_failed"}, "timed_out": {"timed_out"},
                     "skipped": {"skipped_profile", "skipped_budget"}}.get(head, set())
@@ -301,7 +322,8 @@ def observe_capacity_deferrals(packet: Packet, gate: dict, path: str, request_id
                                f"{path}#/planner_required_proofs/unproven_tasks/{index}", identity)
 
 
-def capture_validation(packet: Packet, path: str, operation: Any) -> Any:
+def capture_validation(packet: Packet, path: str, operation: Any,
+                       fallback: str = "ledger_integrity") -> Any:
     # Existing fail() uses SystemExit. Keep its untrusted diagnostic prose out
     # of the public receipt; retain only a bounded, stable diagnostic code.
     output = io.StringIO()
@@ -310,7 +332,7 @@ def capture_validation(packet: Packet, path: str, operation: Any) -> Any:
             return operation()
     except (SystemExit, ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError):
         found = re.search(r"\[([a-z_]+)\]", output.getvalue())
-        packet.issue(found.group(1) if found else "ledger_integrity", path)
+        packet.issue(found.group(1) if found else fallback, path)
         return None
 
 
@@ -356,6 +378,714 @@ def worker_revision_binding(packet: Packet, verifier: Any,
         "semantics": proof_revision["semantics"],
         "reviewed_commit": proof_revision["reviewed_commit"],
     }
+
+
+# Current #957 packets retain the planner copies for migration diagnostics.
+# They do not own the terminal disposition of a task.
+QUEUE_PLAN = "work_queue_plan.json"
+QUEUE = "work_queue_terminal.json"
+QUEUE_EVENTS = "work_events_terminal.ndjson"
+PORTFOLIO_PLAN = "review/proof_portfolio_plan.json"
+PORTFOLIO = "review/proof_portfolio_terminal.json"
+ACCOUNTING = "review/execution_accounting.json"
+PROOFS = "review/proof_receipts.json"
+
+
+def same(left: Any, right: Any) -> bool:
+    """JSON equality must distinguish false, 0, and 0.0."""
+    return canonical(left) == canonical(right)
+
+
+def lines(packet: Packet, path: str, required: bool = True) -> list[dict]:
+    try:
+        data = packet.read(path, required)
+        if data is None:
+            return []
+        rows = []
+        for line in io.BytesIO(data):
+            if not line.strip():
+                continue
+            if len(rows) >= MAX_ROWS:
+                raise PacketError("line budget exceeded")
+            row = strict_json(line)
+            if not isinstance(row, dict):
+                raise PacketError("non-object row")
+            rows.append(row)
+        return rows
+    except (OSError, ValueError, RecursionError):
+        packet.input_unavailable = True
+        packet.issue("invalid_projection", path)
+        return []
+
+
+def stamp(packet: Packet, document: dict, path: str, key: str, source: str) -> None:
+    if (document.get(key) != source or source not in packet.sources
+            or document.get(key + "_sha256") != packet.sources[source]["sha256"]):
+        packet.issue("projection_source_mismatch", path, source)
+
+
+def terminal_queue(packet: Packet, plan: dict, document: dict, queue: dict,
+                   proofs: dict, sensors: dict) -> dict[str, list[str]]:
+    """Rebuild task/request joins. Never resolve a path supplied by a receipt."""
+    stamp(packet, document, QUEUE, "source_plan", QUEUE_PLAN)
+    planned = packet.index(packet.rows(plan, QUEUE_PLAN, "tasks"), QUEUE_PLAN)
+    plan_events = [{"schema": "ub-review.work_event.v1", "kind": "task_planned", "task_id": identity,
+                    "task_kind": task.get("kind"), **{k: task.get(k) for k in
+                     ("source", "packet_policy", "deadline_sec", "consumers", "gate_policy", "status",
+                      "initial_packet_status", "receipt_path")}} for identity, task in planned.items()]
+    compare_rows(packet, "work_events_plan.ndjson", plan_events)
+    proof_tasks = {k for k, v in planned.items() if v.get("kind") != "sensor"}
+    catalog = "proof_tasks.ndjson"
+    catalog_rows = packet.index(lines(packet, catalog, bool(proof_tasks)), catalog)
+    requests = {}
+    for identity, row in catalog_rows.items():
+        ids = packet.strings(row, catalog, "request_ids")
+        if row.get("schema") != "ub-review.proof_task.v1" or any(not r.strip() for r in ids):
+            packet.issue("invalid_planner_task", catalog, identity)
+        requests[identity] = sorted(set(ids))
+    if set(requests) != proof_tasks:
+        packet.issue("planner_task_inventory", catalog)
+
+    source_paths = {PROOFS} if proofs else set()
+    links: dict[str, set[str]] = {}
+    for pid, proof in proofs.items():
+        for request in proof.get("request_ids", []):
+            if not request.strip():
+                packet.issue("invalid_proof_attribution", PROOFS, pid)
+            links.setdefault(request, set()).add(pid)
+    expected = {}
+    owners = set()
+    sensor_paths = set()
+    for identity, task in planned.items():
+        kind, status = task.get("kind"), task.get("status")
+        sensor = kind == "sensor"
+        if (task.get("schema") != "ub-review.work_queue_task.v1"
+                or kind not in ("sensor", "focused-test", "focused-build")
+                or task.get("source") != ("tool-registry" if sensor else "proof-planner")
+                or status not in (("planned", "skipped") if sensor else ("planned", "deferred_by_budget"))):
+            packet.issue("invalid_plan_task", QUEUE_PLAN, identity)
+        row = {k: task[k] for k in ("id", "kind", "source", "receipt_path", "task_path")
+               if isinstance(task.get(k), str)}
+        row.update(plan_status=status, plan_task=task, request_ids=[], receipt_ids=[])
+        if sensor:
+            name = identity.removeprefix("sensor-")
+            path = f"sensors/{name}/ub-review-sensor-status.json"
+            sensor_paths.add(path)
+            receipt = sensors.get(path)
+            if (not name or not identity.startswith("sensor-") or row.get("receipt_path") != path
+                    or not receipt or receipt.get("sensor") != name):
+                packet.issue("sensor_plan_receipt_mismatch", QUEUE_PLAN, identity)
+            if status == "skipped":
+                row.update(status="skipped", reason="sensor was not selected by the immutable plan")
+                if receipt and receipt.get("status") != "skipped":
+                    packet.issue("unplanned_sensor_execution", path, identity)
+            elif receipt:
+                source_paths.add(path)
+                row.update(status=receipt.get("status"), reason=receipt.get("reason"))
+            else:
+                row.update(status="missing_receipt", reason="planned sensor produced no terminal status receipt")
+        else:
+            task_requests = requests.get(identity, [])
+            row["request_ids"] = task_requests
+            matches = {}
+            if identity in proofs:
+                matches[identity] = "task_identity"
+            for request in task_requests:
+                for pid in links.get(request, ()):
+                    matches[pid] = "request_and_task_identity" if pid == identity else "request_identity"
+            ids = sorted(matches)
+            if owners.intersection(ids):
+                packet.issue("ambiguous_queue_receipt", QUEUE, identity)
+            owners.update(ids)
+            if not matches:
+                if status == "planned":
+                    row.update(status="not_executed",
+                               reason="planned proof task has no terminal receipt joined by request or task identity")
+                else:
+                    row.update(status=status, reason="proof task retained its terminal planner disposition")
+            else:
+                outcomes = [proofs[k].get("result") for k in ids]
+                disposition = (outcomes[0] if all(v == outcomes[0] for v in outcomes)
+                               else "multiple_terminal_receipts")
+                reason = "; ".join(f"{k}={proofs[k].get('result')} join={matches[k]}" for k in ids)
+                row.update(receipt_ids=ids, status=disposition, reason=reason)
+        expected[identity] = row
+
+    for path in sorted(set(sensors) - sensor_paths):
+        packet.issue("orphan_sensor_receipt", path)
+    for pid in sorted(set(proofs) - owners):
+        proof = proofs[pid]
+        if pid in expected:
+            packet.issue("ambiguous_queue_receipt", QUEUE, pid)
+        expected[pid] = {"id": pid, "kind": proof.get("kind"), "source": "proof-receipt",
+                         "status": proof.get("result"), "reason": proof.get("reason"),
+                         "request_ids": sorted(set(proof.get("request_ids", []))), "receipt_ids": [pid],
+                         "receipt_path": f"{PROOFS}#{pid}"}
+
+    if list(queue) != sorted(expected) or document.get("source_receipts") != sorted(source_paths):
+        packet.issue("terminal_queue_inventory", QUEUE)
+    for identity, row in expected.items():
+        if not same(queue.get(identity), row):
+            packet.issue("terminal_queue_task_mismatch", QUEUE, identity)
+    events = lines(packet, QUEUE_EVENTS)
+    packet.index(events, QUEUE_EVENTS, "task_id")
+    projected = [{"schema": "ub-review.work_event_terminal.v1", "kind": "task_terminal_projected",
+                  "task_id": identity, "task_kind": row.get("kind"),
+                  **{key: row.get(key) for key in ("source", "status", "reason", "request_ids", "receipt_ids")}}
+                 for identity, row in sorted(expected.items())]
+    if not same(events, projected):
+        packet.issue("terminal_queue_event_mismatch", QUEUE_EVENTS)
+    return requests
+
+
+def terminal_portfolio(packet: Packet, binding: dict | None, document: dict,
+                       receipts: list[dict], planner: dict) -> tuple[dict, dict]:
+    """Fold every broker round. Only a producing round owns execution authority."""
+    plan = packet.load(PORTFOLIO_PLAN, dict, "ub-review.proof_portfolio_plan.v1", True) or {}
+    stamp(packet, document, PORTFOLIO, "source_plan", PORTFOLIO_PLAN)
+    stamp(packet, document, PORTFOLIO, "source_receipts", PROOFS)
+    for path, doc in [(PORTFOLIO, document), (PORTFOLIO_PLAN, plan)]:
+        if binding is None or doc.get("revision") != binding:
+            packet.issue("portfolio_revision_mismatch", path)
+    if not same(plan.get("planner_request_ids"), planner):
+        packet.issue("portfolio_planner_requests_mismatch", PORTFOLIO_PLAN)
+    folded: dict[str, dict] = {}
+    producers: dict[str, int] = {}
+    candidate_versions: dict[tuple[str, int], dict] = {}
+    decisions: dict[str, dict] = {}
+    claimed: set[str] = set()
+    for index, history in enumerate(packet.rows(plan, PORTFOLIO_PLAN, "rounds")):
+        if history.get("phase") not in ("seeded-required", "initial-impact", "seeded-request",
+                                        "model-request", "follow-up"):
+            packet.issue("invalid_broker_phase", PORTFOLIO_PLAN, str(index))
+        current = packet.index(packet.rows(history, PORTFOLIO_PLAN, "candidates"), PORTFOLIO_PLAN)
+        choices = packet.index(packet.rows(history, PORTFOLIO_PLAN, "decisions"), PORTFOLIO_PLAN, "task_id")
+        if set(current) != set(choices):
+            packet.issue("portfolio_decision_inventory", PORTFOLIO_PLAN, str(index))
+        for identity, task in current.items():
+            candidate_versions[identity, index] = task
+            kind = task.get("kind")
+            row = folded.setdefault(identity, {"id": identity, "kind": kind, "rounds": [],
+                                              "request_ids": set(), "shared_evidence_ids": set(),
+                                              "receipt_state": "no_receipt"})
+            ids = packet.strings(task, PORTFOLIO_PLAN, "request_ids")
+            if (kind not in ("focused-build", "focused-head", "focused-red-green")
+                    or kind != row["kind"] or type(task.get("required")) is not bool
+                    or any(not v.strip() for v in ids)):
+                packet.issue("invalid_portfolio_candidate", PORTFOLIO_PLAN, identity)
+            row["rounds"].append(index)
+            row["request_ids"].update(ids)
+            choice = choices.get(identity, {})
+            decisions[identity] = choice
+            if any(not same(choice.get(key), task.get(key))
+                   for key in ("kind", "required", "request_ids", "estimated_cost_sec")):
+                packet.issue("portfolio_decision_mismatch", PORTFOLIO_PLAN, identity)
+            links = packet.strings(choice, PORTFOLIO_PLAN, "receipt_ids")
+            status = choice.get("status")
+            if status == "answered_by_existing_receipt":
+                if links != [identity]:
+                    packet.issue("ambiguous_portfolio_receipt", PORTFOLIO_PLAN, identity)
+                claimed.add(identity)
+            elif status == "satisfied_by_existing_evidence":
+                if (not links or identity in links or any(not link.strip() for link in links)
+                        or len(links) != len(set(links))):
+                    packet.issue("invalid_shared_evidence", PORTFOLIO_PLAN, identity)
+                row["shared_evidence_ids"].update(links)
+                claimed.update(links)
+            elif (links or status not in ("selected", "declined_for_box_capacity",
+                                          "deferred_by_safe_wind_down", "declined_for_higher_value_proof")):
+                packet.issue("invalid_portfolio_disposition", PORTFOLIO_PLAN, identity)
+        for identity in packet.strings(history, PORTFOLIO_PLAN, "produced_receipt_ids"):
+            if not identity.strip() or identity in producers:
+                packet.issue("duplicate_portfolio_producer", PORTFOLIO_PLAN, identity)
+            producers[identity] = index
+            claimed.add(identity)
+
+    linked = []
+    for source_index, receipt in enumerate(receipts):
+        identity = receipt["id"]
+        producer = producers.get(identity)
+        aggregate = folded.get(identity)
+        link = {key: receipt.get(key) for key in ("id", "kind", "result", "request_ids")}
+        link["source_index"] = source_index
+        if producer is not None:
+            link["round"] = producer
+        if aggregate is not None:
+            if (aggregate["kind"] != receipt.get("kind")
+                    or (producer is not None and producer not in aggregate["rounds"])):
+                packet.issue("receipt_producer_mismatch", PORTFOLIO, identity)
+            link["candidate_id"] = identity
+            aggregate["receipt_state"] = "receipt_recorded"
+        if (producer is None or aggregate is None) and any(
+                cmd.get("status") in ("passed", "failed", "timed_out")
+                for cmd in packet.rows(receipt, PROOFS, "commands")):
+            packet.issue("executed_proof_missing_from_portfolio", PORTFOLIO, identity)
+        linked.append(link)
+        claimed.discard(identity)
+    candidates = {}
+    for identity, aggregate in sorted(folded.items()):
+        aggregate["request_ids"] = sorted(aggregate["request_ids"].union(planner.get(identity, ())))
+        aggregate["shared_evidence_ids"] = sorted(aggregate["shared_evidence_ids"])
+        if identity in claimed:
+            aggregate["receipt_state"] = "missing_receipt"
+        producer = producers.get(identity, aggregate["rounds"][-1])
+        candidates[identity] = candidate_versions.get((identity, producer), {})
+    rows = packet.rows(document, PORTFOLIO, "candidates")
+    packet.index(rows, PORTFOLIO)
+    if not same(rows, [folded[k] for k in sorted(folded)]):
+        packet.issue("terminal_candidate_projection_mismatch", PORTFOLIO)
+    if not same(document.get("receipts"), linked):
+        packet.issue("terminal_receipt_projection_mismatch", PORTFOLIO)
+    if claimed or document.get("missing_receipt_ids") != sorted(claimed):
+        packet.issue("terminal_portfolio_missing_receipts", PORTFOLIO)
+    return candidates, decisions
+
+
+def authority(packet: Packet, task: dict) -> str | None:
+    roles = {("Required", "GateCritical"): "Required", ("Optional", "ClaimDirected"): "Detective",
+             ("Optional", "Advisory"): "Advisory", ("Optional", "Telemetry"): "Diagnostic"}
+    consumers = packet.rows(task, "review/task_ledger_snapshot.json", "consumers")
+    pairs = [(c.get("requirement"), c.get("value")) for c in consumers]
+    if pairs and all(isinstance(v, str) for v in pairs[0]) and all(pair == pairs[0] for pair in pairs):
+        if pairs[0] in roles:
+            return roles[pairs[0]]
+    packet.issue("inconsistent_task_authority", ACCOUNTING, task.get("id", ""))
+    return None
+
+
+def proof_evidence(packet: Packet, verifier: Any, binding: dict | None,
+                   admission: dict | None, proof: dict) -> bool:
+    """Use the ordinary verifier's case oracle on bounded, canonical inputs."""
+    identity = proof["id"]
+    ok = True
+    # Symbolic display labels never replace the immutable revision reference.
+    head = proof.get("head")
+    if (isinstance(head, str) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", head)
+            and head != (binding or {}).get("reviewed_commit")):
+        packet.issue("proof_head_mismatch", PROOFS, identity)
+        ok = False
+    base = proof.get("base")
+    canonical_identity = (admission or {}).get("identity_canonical")
+    if (isinstance(base, str) and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base)
+            and (not isinstance(canonical_identity, str) or f"\nbase={base} " not in canonical_identity)):
+        packet.issue("proof_base_mismatch", PROOFS, identity)
+        ok = False
+    commands = packet.rows(proof, PROOFS, "commands")
+    if not commands or any(token in identity for token in ("/", "\\", "\0", ":")) or identity in (".", ".."):
+        packet.issue("invalid_proof_execution_evidence", PROOFS, identity)
+        return False
+    ready = True
+    for command in commands:
+        side = command.get("side")
+        if side not in ("head", "base-plus-tests"):
+            ready = False
+            continue
+        for stream in ("stdout", "stderr"):
+            relative = f"proof/{identity}/{side}/{stream}.txt"
+            supplied = command.get(stream)
+            if not isinstance(supplied, str) or supplied.replace("\\", "/") != relative:
+                ready = False
+                continue
+            try:
+                if packet.read(relative, True) is None:
+                    ready = False
+            except (OSError, ValueError):
+                packet.input_unavailable = True
+                ready = False
+    if not ready:
+        packet.issue("invalid_proof_execution_evidence", PROOFS, identity)
+        return False
+    valid = capture_validation(packet, PROOFS,
+                               lambda: (verifier.require_proof_receipt_schema(packet.root, proof), True)[1],
+                               "invalid_proof_execution_evidence")
+    return ok and valid is True
+
+
+def accounting(packet: Packet, binding: dict | None, verifier: Any, ledger: dict,
+               commands: dict, sensors: dict, planned: dict) -> None:
+    """Recompute entries from the replayed ledger and actual source rows."""
+    marker = packet.load(ACCOUNTING, dict, "ub-review.execution_accounting.v1", True) or {}
+    if (binding is None or marker.get("revision") != binding or marker.get("authority") != "shadow-only"
+            or marker.get("scope") != "sensor_attempts_and_proof_commands_v1"):
+        packet.issue("accounting_contract_mismatch", ACCOUNTING)
+    raw_tasks = packet.rows(marker, ACCOUNTING, "tasks")
+    entries = packet.index(raw_tasks, ACCOUNTING, "task_id")
+    if list(entries) != list(ledger):
+        packet.issue("accounting_task_inventory", ACCOUNTING)
+    sources = {PORTFOLIO_PLAN, PORTFOLIO, PROOFS, "task_ledger_events.ndjson",
+               "review/task_ledger_snapshot.json", *sensors}
+    digests = {name: packet.sources[name]["sha256"] for name in sources if name in packet.sources}
+    if set(digests) != sources or marker.get("source_sha256") != digests:
+        packet.issue("accounting_source_mismatch", ACCOUNTING)
+
+    source_plan = packet.load("plan.json", dict, required=True)
+    names = packet.index(packet.rows(source_plan, "plan.json", "sensors"), "plan.json")
+    if {"sensor-" + name for name in names} != {k for k, row in planned.items() if row.get("kind") == "sensor"}:
+        packet.issue("sensor_plan_inventory", "plan.json")
+    rows = {}
+
+    def observation(identity: str, path: str, raw: dict) -> dict:
+        if identity in rows:
+            packet.issue("duplicate_execution_identity", path, identity)
+        observed = {"path": path, **{k: raw.get(k) for k in
+                    ("status", "reason", "duration_ms", "timed_out", "exit_code")}}
+        if (not integer(observed["duration_ms"], 128) or type(observed["timed_out"]) is not bool
+                or not isinstance(observed["reason"], str) or not observed["reason"].strip()
+                or (observed["exit_code"] is not None and type(observed["exit_code"]) is not int)):
+            packet.issue("invalid_observation", path, identity)
+        rows[identity] = observed
+        return observed
+
+    for path, sensor in sensors.items():
+        name = sensor.get("sensor")
+        if not isinstance(name, str) or path != f"sensors/{name}/ub-review-sensor-status.json":
+            packet.issue("receipt_task_identity_mismatch", path)
+            continue
+        identity = "sensor-" + name
+        owner = names.get(name, {})
+        row = planned.get(identity, {})
+        if (type(owner.get("run")) is not bool or owner["run"] != (row.get("status") == "planned")
+                or type(sensor.get("required")) is not bool or owner.get("required") is not sensor.get("required")):
+            packet.issue("sensor_plan_mismatch", path, identity)
+        observation(identity, path, sensor)
+    for path, (proof, command) in commands.items():
+        identity = ("proof-command-" + verifier.sanitize_artifact_name(proof["id"])
+                    + "-" + verifier.sanitize_artifact_name(command["side"]))
+        row = observation(identity, path, command)
+        row["proof"] = {"receipt_id": proof["id"], "kind": proof.get("kind"),
+                        "result": proof.get("result"), "side": command["side"]}
+
+    starts = 0
+    for identity, task in ledger.items():
+        timing = packet.mapping(task, ACCOUNTING, "timing", identity)
+        started = timing.get("process_started_at") is not None
+        starts += int(started)
+        receipt = packet.mapping(task, ACCOUNTING, "receipt", identity)
+        reference = packet.mapping(receipt, ACCOUNTING, "Created", identity).get("reference")
+        state = packet.mapping(task, ACCOUNTING, "state", identity)
+        row = rows.pop(identity, None)
+        role = authority(packet, task)
+        sensor = task.get("source") == "Sensor"
+        if sensor and (names.get(identity.removeprefix("sensor-"), {}).get("required") is not (role == "Required")):
+            packet.issue("sensor_authority_mismatch", ACCOUNTING, identity)
+        if row and sensor == ("proof" in row):
+            packet.issue("observation_kind_mismatch", ACCOUNTING, identity)
+        if "ResourcesReleased" in state:
+            disposition = state["ResourcesReleased"]
+            allowed = {"Succeeded": ("ok" if sensor else "passed",), "DeterministicFailure": ("failed",),
+                       "SetupFailed": ("missing", "failed") if sensor else ("skipped",),
+                       "TimedOut": ("timed_out",), "Cancelled": () if sensor else ("skipped",)}
+            if (not task.get("resources_released") or task.get("execution_disposition") != disposition
+                    or (disposition in ("Succeeded", "DeterministicFailure") and not started)
+                    or (disposition == "SetupFailed" and started)):
+                packet.issue("inconsistent_execution_release", ACCOUNTING, identity)
+            if (not row or row["path"] != reference or row["status"] not in allowed.get(disposition, ())
+                    or row["timed_out"] is not (disposition == "TimedOut")):
+                packet.issue("accounting_receipt_mismatch", ACCOUNTING, identity)
+        elif "TerminallyDeclined" in state:
+            if (started or receipt or not task.get("terminal_reason")
+                    or bool(row) != (sensor or identity.startswith("proof-command-"))):
+                packet.issue("declined_task_has_execution", ACCOUNTING, identity)
+            if row:
+                reason = row.get("reason")
+                if not sensor and isinstance(reason, str):
+                    reason = reason.strip()
+                    if not reason or re.search(r"[\x00-\x1f\x7f-\x9f]", reason):
+                        reason = "proof work was not executed"
+                if (row["status"] != "skipped" or row["exit_code"] is not None or row["timed_out"]
+                        or row["duration_ms"] != 0 or reason != task.get("terminal_reason")):
+                    packet.issue("invalid_declined_observation", ACCOUNTING, identity)
+        else:
+            packet.issue("nonterminal_accounting_task", ACCOUNTING, identity)
+        expected = {"task_id": identity, "authority": role, "state": state, "process_started": started,
+                    "process_ms": timing.get("process_ms"), "receipt_reference": reference, "observation": row,
+                    **{k: task.get(k) for k in ("revision_digest", "source", "terminal_reason", "existing_receipt")}}
+        if not same(entries.get(identity), expected):
+            packet.issue("accounting_task_mismatch", ACCOUNTING, identity)
+    for identity in sorted(rows):
+        packet.issue("orphan_execution_observation", ACCOUNTING, identity)
+    if not same(marker.get("physical_executions"), starts):
+        packet.issue("physical_execution_count_mismatch", ACCOUNTING)
+
+
+def sensor_coverage(packet: Packet, gate: dict, review: dict, metrics: dict,
+                    planned: dict, sensors: dict) -> None:
+    """Join the reported coverage buckets to the status inventory."""
+    path = "review/review.json"
+    issues = packet.index(packet.rows(review, path, "missing_or_failed_sensor_evidence"), path, "sensor")
+    counters = {"required_total": 0, "required_completed": 0, "optional_total": 0,
+                "optional_completed": 0, "failed": 0, "timed_out": 0, "skipped": 0}
+    status_counts: dict[str, int] = {}
+    runs = 0
+    for receipt, record in sensors.items():
+        name = record.get("sensor")
+        status = record.get("status")
+        if not isinstance(name, str) or not isinstance(status, str):
+            packet.issue("invalid_sensor_status", receipt)
+            continue
+        selected = planned.get("sensor-" + name, {}).get("status") == "planned"
+        runs += int(selected)
+        status_counts[status] = status_counts.get(status, 0) + 1
+        issue = issues.pop(name, None)
+        if issue is None and not selected:
+            continue
+        prefix = "required" if record.get("required") else "optional"
+        counters[prefix + "_total"] += 1
+        if issue is None:
+            if status != "ok":
+                packet.issue("sensor_loss_without_explanation", receipt, name)
+            counters[prefix + "_completed"] += 1
+        else:
+            missing = issue.get("status")
+            if status != "ok" and (status != missing or record.get("timed_out") is not issue.get("timed_out")):
+                packet.issue("sensor_issue_mismatch", receipt, name)
+            counters[missing if missing in ("failed", "timed_out") else "skipped"] += 1
+    if issues or not same(gate.get("sensor_coverage"), counters):
+        packet.issue("sensor_coverage_mismatch", "review/gate_outcome.json")
+    expected = {"total": len(sensors), "planned": runs, "skipped_by_plan": len(sensors) - runs,
+                "status_counts": status_counts}
+    if (not same(metrics.get("sensors"), expected)
+            or not same(metrics.get("missing_or_failed_sensor_evidence"),
+                        counters["skipped"] + counters["failed"] + counters["timed_out"])):
+        packet.issue("sensor_metric_mismatch", "review/metrics.json")
+
+
+def planner_requirements(packet: Packet, gate: dict, decisions: dict,
+                         successful_pairs: set[str], configured: int) -> None:
+    """An answered head alone is insufficient for a required planner comparison."""
+    path = "review/gate_outcome.json"
+    projected = packet.mapping(gate, path, "planner_required_proofs")
+    required = {k: row for k, row in decisions.items() if row.get("required") is True}
+    if not isinstance(projected.get("denominator"), str) or not projected["denominator"].strip():
+        packet.issue("planner_denominator_unavailable", path)
+    expected = {}
+    for task_id, decision in required.items():
+        ids = packet.strings(decision, PORTFOLIO_PLAN, "request_ids")
+        if successful_pairs.isdisjoint(ids):
+            expected[task_id] = {k: decision.get(k) for k in
+                                 ("task_id", "kind", "status", "reason", "request_ids", "receipt_ids")}
+            expected[task_id]["receipts_present"] = False
+    actual = packet.index(packet.rows(projected, path, "unproven_tasks"), path, "task_id")
+    counts = {"gate_required_requests": configured, "total": len(required),
+              "proven": len(required) - len(expected), "unproven": len(expected)}
+    if not same(expected, actual) or not same({k: projected.get(k) for k in counts}, counts):
+        packet.issue("planner_required_evidence_mismatch", path)
+    for identity in expected:
+        packet.observe("planner_required_unsatisfied", path, identity)
+    reasons = packet.strings(gate, path, "not_proven_reasons")
+    if expected and (gate.get("gate_result") == "pass" or not any(
+            v.startswith("required-planner-proof:") for v in reasons)):
+        packet.issue("planner_gap_without_explanation", path)
+
+
+def compare_rows(packet: Packet, path: str, rows: list) -> None:
+    if not same(lines(packet, path), rows):
+        packet.issue("row_stream_mismatch", path)
+
+
+def review_mirrors(packet: Packet, verifier: Any, admission: dict | None, binding: dict | None,
+                   review: dict, terminal: dict, gate: dict, metrics: dict) -> None:
+    """The packet shown to a reviewer must describe the same work as the ledger."""
+    review_path = "review/review.json"
+    for field in ("proof_receipts", "proof_requests", "resource_leases"):
+        rows = packet.load(f"review/{field}.json", list)
+        if not isinstance(review.get(field), list) or not same(review[field], rows):
+            packet.issue("embedded_review_mismatch", review_path, field)
+    if not admission or admission.get("worktree_dirty") is not False:
+        packet.issue("unverified_worktree", "input/revision-admission.json")
+    plan = packet.load("plan.json", dict) or {}
+    canonical_id = (admission or {}).get("identity_canonical")
+    for key in ("head", "base"):
+        label_value = plan.get(key)
+        if (not isinstance(label_value, str) or not label_value.strip() or metrics.get(key) != label_value
+                or (re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", label_value)
+                    and (not isinstance(canonical_id, str)
+                         or (key == "head" and label_value != (binding or {}).get("reviewed_commit"))
+                         or (key == "base" and f"\nbase={label_value} " not in canonical_id)))):
+            packet.issue("revision_label_mismatch", "plan.json", key)
+    if metrics.get("review_payload_status") != terminal.get("review_payload_status"):
+        packet.issue("terminal_state_mismatch", "review/metrics.json")
+    if terminal.get("model_mode") == "off":
+        models = packet.mapping(metrics, "review/metrics.json", "models")
+        followups = packet.mapping(metrics, "review/metrics.json", "follow_up_results")
+        if (not same(models.get("provider_preflight_calls_attempted"), 0)
+                or not same(models.get("model_lane_calls_attempted"), 0)
+                or not same(followups.get("calls_attempted"), 0)
+                or any(not same(lane.get("attempt_count"), 0) or lane.get("status") != "skipped"
+                       or lane.get("thread_id") != "" for lane in packet.rows(review, review_path, "model_lanes"))):
+            packet.issue("disabled_model_execution", review_path)
+
+    # Check the same reason, coverage and terminal contract as the canonical
+    # verifier. Preflight all its filenames, including reason pointers, before
+    # its path-based reader runs on this immutable directory.
+    gate_path = "review/gate_outcome.json"
+    tool_path = "tool-gate-outcomes.json"
+    tools = packet.load(tool_path, dict, "ub-review.tool_gate_outcomes.v1", True)
+    copy = packet.load("review/" + tool_path, dict, "ub-review.tool_gate_outcomes.v1", True)
+    entries = packet.rows(tools, tool_path, "outcomes")
+    packet.index(entries, tool_path, "tool")
+    counts = {"evaluated": sum(e.get("evaluated") is True for e in entries),
+              "failed": sum(e.get("outcome") == "failed" for e in entries),
+              "passed": sum(e.get("outcome") == "passed" for e in entries)}
+    if not same(copy, tools) or not same(gate.get("tool_gates"), counts):
+        packet.issue("tool_gate_projection_mismatch", gate_path)
+    ready = bool(binding) and all(packet.coverage.get(path) in ("read", "unavailable") for path in
+                                  (tool_path, gate_path, "review/terminal_state.json",
+                                   "review/github-review-skip.json", "input/revision-admission.json"))
+    for reason in packet.rows(gate, gate_path, "reasons"):
+        ref = reason.get("receipt")
+        try:
+            if not isinstance(ref, str) or packet.read(ref.partition("#")[0], True) is None:
+                ready = False
+        except (ValueError, OSError):
+            packet.input_unavailable = True
+            ready = False
+    if ready:
+        capture_validation(packet, gate_path, lambda: verifier.require_gate_outcome(packet.root),
+                           "gate_result_contradiction")
+    else:
+        packet.issue("gate_inputs_unavailable", gate_path)
+
+
+def delivery(packet: Packet, verifier: Any, binding: dict | None, admission: dict | None,
+             gate: dict, metrics: dict, proof_count: int, planned: dict, sensors: dict) -> dict:
+    """Compare declared delivery with independently retained publication evidence."""
+    state_path, review_path = "review/terminal_state.json", "review/review.json"
+    terminal = packet.load(state_path, dict, "ub-review.terminal_state.v1", True) or {}
+    review = packet.load(review_path, dict, required=True) or {}
+    if (not same(review.get("terminal_state"), terminal) or gate.get("terminal_status") != terminal.get("status")
+            or metrics.get("terminal_state") != terminal.get("status")):
+        packet.issue("terminal_state_mismatch", state_path)
+    if (not same(terminal.get("proof_receipts"), proof_count)
+            or not same(metrics.get("proof_receipts"), proof_count)):
+        packet.issue("terminal_proof_count_mismatch", state_path)
+    if (review.get("posting") not in ("artifact-only", "review")
+            or review.get("posting") != metrics.get("posting")
+            or metrics.get("post_status") != "not_attempted_by_run"
+            or not review.get("run_pass") or review.get("run_pass") != metrics.get("run_pass")):
+        packet.issue("run_publication_mismatch", review_path)
+    sensor_coverage(packet, gate, review, metrics, planned, sensors)
+    model = packet.mapping(gate, "review/gate_outcome.json", "model_coverage")
+    if (gate.get("conclusion") not in ("pass", "fail", "inconclusive")
+            or not isinstance(model.get("disposition"), str)):
+        packet.issue("missing_gate_disposition", "review/gate_outcome.json")
+    capture_validation(packet, "review/metrics.json",
+                       lambda: verifier.require_model_coverage_sources(model, review, metrics),
+                       "model_coverage_contradiction")
+    skip_path, payload_path = "review/github-review-skip.json", "review/github-review.json"
+    prepared = terminal.get("review_payload_status") == "prepared"
+    skip = packet.load(skip_path, dict, required=not prepared)
+    packet.load(payload_path, dict, required=prepared)
+    post = packet.load("review/post-result.json", dict)
+    failure = packet.load("review/post-error.json", dict)
+    review_mirrors(packet, verifier, admission, binding, review, terminal, gate, metrics)
+    if skip is not None and (not same(skip.get("schema_version"), 1)
+            or any(not same(skip.get(k), metrics.get(k)) for k in
+                   ("missing_or_failed_sensor_evidence", "missing_or_failed_model_evidence"))
+            or skip.get("run_pass") != review.get("run_pass")
+            or any(not same(skip.get(k), terminal.get(k)) for k in
+                   ("model_mode", "inline_comments", "summary_only_findings"))):
+        packet.issue("skip_receipt_mismatch", skip_path)
+    publication = gate.get("publication_result")
+    paths = {"delivery-transaction": dict, "delivery-reconciliation": dict, "delivery-receipts": list,
+             "delivery-reply-receipts": list, "delivery-retry-decisions": list, "delivery-attempt": dict,
+             "delivery-revision-binding": dict, "github-review-post-payload": dict}
+    records = {k: packet.load(f"review/{k}.json", shape) for k, shape in paths.items()}
+    # Recompute the production publication comparison. Never read a saved
+    # verdict as evidence. Join the exact bytes read by both bounded readers.
+    check = verifier_module(publication=True)
+    boundary = capture_validation(packet, review_path, lambda: check.reconcile(packet.root),
+                                  "publication_input_invalid")
+    reported_delivery = "unverifiable"
+    if boundary:
+        for source in boundary["source_artifacts"]:
+            if source != packet.sources.get(source["path"]):
+                packet.issue("publication_source_mismatch", source["path"])
+        if boundary["input_unavailable"]:
+            packet.input_unavailable = True
+        if boundary["status"] != "coherent":
+            packet.issue("publication_boundary_unresolved", review_path)
+        else:
+            reported_delivery = boundary["delivery_state"]
+        for diagnostic in boundary["issues"]:
+            packet.issue(diagnostic["code"], diagnostic["artifact"])
+        for diagnostic in boundary["observations"]:
+            packet.observe(diagnostic["code"], diagnostic["artifact"])
+    else:
+        packet.input_unavailable = True
+    packet.coverage["publication_boundary"] = reported_delivery
+    has_delivery = any(v is not None for v in records.values())
+    if has_delivery:
+        # Include exact-set, inline and reply reconciliation as a second
+        # independent check on any purported terminal transaction.
+        packet.load("review/claim_graph.json", dict, required=True)
+        if all(packet.coverage.get(f"review/{k}.json") in ("read", "unavailable")
+               for k in (*paths, "claim_graph")):
+            capture_validation(packet, "review/delivery-transaction.json",
+                               lambda: verifier.require_delivery_transaction_artifacts(packet.root),
+                               "delivery_integrity")
+    if publication == "posted":
+        response = (post or {}).get("response")
+        if (reported_delivery != "confirmed" or review.get("posting") == "artifact-only"
+                or not isinstance(response, dict) or not response.get("id")
+                or str(response["id"]) != (records["delivery-reconciliation"] or {}).get("review_id")):
+            packet.issue("posted_without_confirmed_delivery", "review/post-result.json")
+        if (binding or {}).get("semantics") == "merge_result":
+            link = records["delivery-revision-binding"] or {}
+            if (link.get("schema") != "ub-review.delivery_revision_binding.v1"
+                    or link.get("publication_head") != (admission or {}).get("pr_head_commit")
+                    or not same(link.get("admission"), admission)):
+                packet.issue("delivery_revision_mismatch", "review/delivery-revision-binding.json")
+    elif ((has_delivery and reported_delivery == "not_needed")
+          or (failure is not None and publication != "failed")
+          or (post is not None and skip is None and publication == "not_needed")):
+        packet.issue("unexpected_delivery_evidence", review_path)
+    if publication == "not_needed" and terminal.get("status") == "failed-to-review":
+        packet.issue("review_failure_hidden_by_publication", state_path)
+    allowed = {"analysis_result": ("clean", "findings", "limited", "not_proven"),
+               "gate_result": ("pass", "finding", "not_proven"),
+               "publication_result": ("not_needed", "not_proven", "posted", "failed"),
+               "model_disposition": ("available", "partial", "unscheduled", "unavailable", "disabled")}
+    return {k: v if v in allowed[k] else None for k, v in (
+        ("analysis_result", gate.get("analysis_result")), ("gate_result", gate.get("gate_result")),
+        ("publication_result", publication), ("model_disposition", model.get("disposition")))}
+
+
+def compatibility(packet: Packet, queue: dict, candidates: dict, ledger: dict) -> None:
+    """Preserve the older reader's important comparisons without conferring authority."""
+    for path, key, identity in [("work_queue.json", "tasks", "id"),
+                                ("review/proof_portfolio.json", "candidate_tasks", "id"),
+                                ("review/fill-ledger.json", "entries", "check_id")]:
+        try:
+            data = packet.read(path)
+            if data is None:
+                packet.observe("compatibility_unavailable", path)
+                continue
+            doc = strict_json(data)
+            if not isinstance(doc, dict) or not isinstance(doc.get(key), list) or len(doc[key]) > MAX_ROWS:
+                raise PacketError("invalid compatibility rows")
+            rows = {row[identity]: row for row in doc[key] if isinstance(row, dict)
+                    and isinstance(row.get(identity), str)}
+            if len(rows) != len(doc[key]):
+                packet.observe("compatibility_identity_mismatch", path)
+            if key == "tasks":
+                for name, task in queue.items():
+                    if name not in rows:
+                        packet.observe("compatibility_task_absent", path, name)
+                    elif rows[name].get("status") != task.get("status"):
+                        packet.observe("compatibility_planner_disposition", path, name)
+            elif key == "candidate_tasks":
+                if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(doc.get("head", ""))):
+                    packet.observe("portfolio_revision_unavailable", path)
+                for name in sorted(set(candidates) - set(rows)):
+                    packet.observe("compatibility_candidate_absent", path, name)
+            else:
+                for name, task in ledger.items():
+                    if (task.get("source") == "Sensor" and task["timing"].get("process_started_at") is not None
+                            and name.removeprefix("sensor-") not in rows):
+                        packet.observe("executed_sensor_missing_from_fill", path, name)
+        except (OSError, ValueError, RecursionError):
+            packet.observe("compatibility_unavailable", path)
 
 
 def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict:
@@ -413,39 +1143,45 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
             return False
         return True
 
-    queue_path = "work_queue.json"
-    queue_doc = packet.load(queue_path, dict, "ub-review.work_queue.v1",
-                            required=kind == "review" and not legacy)
+    current = kind == "review" and not legacy
+    queue_path = QUEUE if current else "work_queue.json"
+    queue_doc = packet.load(queue_path, dict,
+                            "ub-review.work_queue_terminal.v1" if current else "ub-review.work_queue.v1",
+                            required=current)
     queue = packet.index(packet.rows(queue_doc, queue_path, "tasks"), queue_path)
+    plan = packet.load(QUEUE_PLAN, dict, "ub-review.work_queue.v1", True) if current else queue_doc
+    plan_path = QUEUE_PLAN if current else queue_path
+    planned = packet.index(packet.rows(plan, plan_path, "tasks"), plan_path)
     queue_quantities = {}
-    for identity, row in queue.items():
+    for identity, row in planned.items():
         if row.get("kind") == "sensor" or "lease" in row:
-            lease = packet.mapping(row, queue_path, "lease", identity)
-            queue_quantities[identity] = packet.lease_quantities(lease, queue_path, identity)
-    portfolio_path = "review/proof_portfolio.json"
-    portfolio = packet.load(portfolio_path, dict, "ub-review.proof_portfolio.v1",
-                            required=kind == "review" and not legacy)
-    if portfolio is not None and binding is not None:
-        portfolio_head = portfolio.get("head")
-        if not isinstance(portfolio_head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", portfolio_head):
-            # The v1 producer can retain symbolic DiffContext labels such as
-            # HEAD. Those labels cannot establish immutable packet identity.
-            packet.input_unavailable = True
-            packet.issue("portfolio_revision_unavailable", portfolio_path)
-        elif portfolio_head != binding["reviewed_commit"]:
-            packet.issue("portfolio_revision_mismatch", portfolio_path)
-    candidates = packet.index(packet.rows(portfolio, portfolio_path, "candidate_tasks"), portfolio_path)
-    decisions = packet.index(packet.rows(portfolio, portfolio_path, "decisions"), portfolio_path, "task_id")
-    if portfolio is not None:
-        if portfolio.get("candidate_count") != len(candidates) or type(portfolio.get("candidate_count")) is not int:
-            packet.issue("portfolio_count_mismatch", portfolio_path)
-        selected = portfolio.get("selected_task_ids")
-        if not isinstance(selected, list) or any(not isinstance(x, str) for x in selected):
-            packet.issue("invalid_selection", portfolio_path)
-        elif len(set(selected)) != len(selected) or any(x not in candidates for x in selected):
-            packet.issue("unexplained_selection", portfolio_path)
-        if set(decisions) != set(candidates):
-            packet.issue("portfolio_decision_inventory", portfolio_path)
+            lease = packet.mapping(row, plan_path, "lease", identity)
+            queue_quantities[identity] = packet.lease_quantities(lease, plan_path, identity)
+    portfolio_path = PORTFOLIO if current else "review/proof_portfolio.json"
+    portfolio = packet.load(portfolio_path, dict, "ub-review.proof_portfolio_terminal.v1" if current
+                            else "ub-review.proof_portfolio.v1", required=current)
+    if not current:
+        if portfolio is not None and binding is not None:
+            portfolio_head = portfolio.get("head")
+            if not isinstance(portfolio_head, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", portfolio_head):
+                # The v1 producer can retain symbolic DiffContext labels such as
+                # HEAD. Those labels cannot establish immutable packet identity.
+                packet.input_unavailable = True
+                packet.issue("portfolio_revision_unavailable", portfolio_path)
+            elif portfolio_head != binding["reviewed_commit"]:
+                packet.issue("portfolio_revision_mismatch", portfolio_path)
+        candidates = packet.index(packet.rows(portfolio, portfolio_path, "candidate_tasks"), portfolio_path)
+        decisions = packet.index(packet.rows(portfolio, portfolio_path, "decisions"), portfolio_path, "task_id")
+        if portfolio is not None:
+            if portfolio.get("candidate_count") != len(candidates) or type(portfolio.get("candidate_count")) is not int:
+                packet.issue("portfolio_count_mismatch", portfolio_path)
+            selected = portfolio.get("selected_task_ids")
+            if not isinstance(selected, list) or any(not isinstance(x, str) for x in selected):
+                packet.issue("invalid_selection", portfolio_path)
+            elif len(set(selected)) != len(selected) or any(x not in candidates for x in selected):
+                packet.issue("unexplained_selection", portfolio_path)
+            if set(decisions) != set(candidates):
+                packet.issue("portfolio_decision_inventory", portfolio_path)
 
     receipt_path = "proof_receipt.json" if kind == "worker" else "review/proof_receipts.json"
     proof_doc = (worker_proof if kind == "worker" and not legacy else
@@ -453,12 +1189,17 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                              required=not legacy))
     raw_proofs = packet.rows([proof_doc] if kind == "worker" and proof_doc is not None else proof_doc, receipt_path)
     proofs = []
+    verified_proofs = set()
     commands: dict[str, tuple[dict, dict]] = {}
     for i, proof in enumerate(raw_proofs):
         identity = proof.get("id")
         if not isinstance(identity, str) or not identity.strip():
             packet.input_unavailable = True
             packet.issue("invalid_identity", receipt_path)
+            continue
+        if not isinstance(proof.get("result"), str):
+            packet.input_unavailable = True
+            packet.issue("invalid_proof_result", receipt_path, identity)
             continue
         if any(not isinstance(proof.get(key, []), list)
                or any(not isinstance(value, str) for value in proof.get(key, []))
@@ -472,6 +1213,8 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
         joined(proof, receipt_path)
         if not proof_result_consistent(proof, kind):
             packet.issue("proof_result_command_mismatch", receipt_path, proof.get("id", ""))
+        elif current and proof_evidence(packet, verifier, binding, admission, proof):
+            verified_proofs.add(identity)
         sides = set()
         if not proof.get("commands"):
             packet.issue("empty_proof_receipt", receipt_path, proof.get("id", ""))
@@ -504,8 +1247,8 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
             receipt_ms = None
 
     sensor_rows = {}
-    sensor_dir = packet.path("sensors")
     try:
+        sensor_dir = packet.path("sensors")
         if sensor_dir.exists():
             with os.scandir(sensor_dir) as scan:
                 names = []
@@ -517,11 +1260,25 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                 path = f"sensors/{name}/ub-review-sensor-status.json"
                 row = packet.load(path, dict)
                 if row is not None:
+                    if not isinstance(row.get("status"), str):
+                        packet.input_unavailable = True
+                        packet.issue("invalid_sensor_status", path)
+                        continue
                     sensor_rows[path] = row
     except (OSError, ValueError):
         packet.input_unavailable = True
         packet.issue("invalid_sensor_inventory", "sensors")
 
+    proof_owners = {}
+    if current:
+        planner = terminal_queue(packet, plan, queue_doc or {}, queue, receipt_index, sensor_rows)
+        candidates, decisions = terminal_portfolio(packet, binding, portfolio or {}, proofs, planner)
+        accounting(packet, binding, verifier, ledger, commands, sensor_rows, planned)
+        for task_id, task in queue.items():
+            for pid in packet.strings(task, QUEUE, "receipt_ids"):
+                if pid in proof_owners:
+                    packet.issue("ambiguous_queue_receipt", QUEUE, pid)
+                proof_owners[pid] = task_id
     credited = {}
     executed_proofs = 0
     executed_sensors = 0
@@ -591,11 +1348,12 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
             packet.issue("receipt_without_task", ref, proof.get("id", ""))
         if kind == "review":
             identity = proof.get("id")
-            if identity not in queue:
+            owners = proof_owners if current else queue
+            if identity not in owners:
                 packet.issue("executed_proof_missing_from_queue", queue_path, identity)
             if identity not in candidates:
                 packet.issue("executed_proof_missing_from_portfolio", portfolio_path, identity)
-            if identity not in queue and identity not in candidates and "impact-planner" in proof.get("requested_by", []):
+            if identity not in owners and identity not in candidates and "impact-planner" in proof.get("requested_by", []):
                 packet.issue("executed_impact_receipt_missing_from_queue_and_portfolio", receipt_path, identity)
 
     for task_id, task in ledger.items():
@@ -617,7 +1375,10 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                     packet.issue("terminal_portfolio_task_left_planned", queue_path, identity)
         for identity, candidate in candidates.items():
             if identity not in queue:
-                packet.issue("candidate_missing_from_queue", portfolio_path, identity)
+                if not current:
+                    packet.issue("candidate_missing_from_queue", portfolio_path, identity)
+                elif identity not in proof_owners and identity not in receipt_index:
+                    packet.observe("candidate_without_execution", portfolio_path, identity)
             command_tasks = [task for ref, task in credited.items() if ref in commands and commands[ref][0].get("id") == identity]
             for task in command_tasks:
                 required = any(c.get("requirement") == "Required"
@@ -718,9 +1479,9 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
         elif counts[0] > counts[1]:
             packet.observe("required_proof_unproven", gate_path)
             if gate.get("conclusion") == "pass":
-                packet.issue("legacy_pass_with_required_proof_unproven", gate_path)
+                (packet.observe if current else packet.issue)("legacy_pass_with_required_proof_unproven", gate_path)
         if gate.get("conclusion") == "pass" and gate.get("gate_result") == "not_proven":
-            packet.issue("legacy_pass_with_truthful_not_proven", gate_path)
+            (packet.observe if current else packet.issue)("legacy_pass_with_truthful_not_proven", gate_path)
 
     request_path = "review/proof_requests.json"
     requests = packet.rows(packet.load(request_path, list, required=kind == "review" and not legacy), request_path)
@@ -739,7 +1500,7 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
             if task_id not in ledger:
                 packet.issue("source_request_missing_from_ledger", request_path, identity)
 
-    if portfolio is not None:
+    if portfolio is not None and not current:
         if portfolio.get("budget_seconds") == 0 and any(c.get("required") is True for c in candidates.values()) and not portfolio.get("selected_task_ids"):
             packet.issue("required_proof_starved_at_zero_remaining_budget", portfolio_path)
         runtime = packet.mapping(portfolio, portfolio_path, "runtime")
@@ -820,10 +1581,15 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
             classified[bucket] += 1
             successful = [p for p in matching if p.get("revision") == binding
                           and p.get("result") in {"head_passed", "discriminating"}
-                          and proof_result_consistent(p, kind)
+                          and p.get("id") in verified_proofs
                           and p.get("commands")
                           and all(ref in credited for ref, (owner, _) in commands.items() if owner is p)]
-            if gate.get("conclusion") == "pass" and not successful:
+            typed = gate.get("gate_result")
+            missing = bucket == "skipped"
+            reasons = gate.get("not_proven_reasons")
+            explains_gap = isinstance(reasons, list) and any(
+                isinstance(reason, str) and reason.startswith("required-proof:") for reason in reasons)
+            if not successful and (typed == "pass" or bucket == "passed" or (missing and not explains_gap)):
                 packet.issue("pass_without_required_receipt", gate_path, request.get("id", ""))
 
         if (binding is not None and gate.get("revision") == binding
@@ -831,14 +1597,19 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                 and all(p.get("schema") == "ub-review.proof_receipt.v1"
                         and isinstance(p.get("request_ids"), list) for p in proofs)):
             observe_capacity_deferrals(packet, gate, gate_path, unreceipted)
-        if required_projection != classified:
+        pairs = {request for proof in proofs if proof.get("result") == "discriminating"
+                 and proof.get("revision") == binding and proof.get("id") in verified_proofs
+                 and all(ref in credited for ref, (owner, _) in commands.items() if owner is proof)
+                 for request in proof.get("request_ids", [])}
+        planner_requirements(packet, gate, decisions, pairs, len(required_requests))
+        if not same(required_projection, classified):
             packet.issue("required_receipt_count_mismatch", gate_path)
 
     if kind == "worker":
         packet.coverage["worker_preflight_lease"] = "not_separately_published"
 
     fill_path = "review/fill-ledger.json"
-    fill = packet.load(fill_path, dict, "ub-review.fill_ledger.v1")
+    fill = None if current else packet.load(fill_path, dict, "ub-review.fill_ledger.v1")
     if fill is not None:
         entries = packet.rows(fill, fill_path, "entries")
         indexed = {}
@@ -869,6 +1640,8 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                              required=kind == "review" and not legacy)
     if routes_doc is not None:
         joined(routes_doc, routes_path)
+        if current and routes_doc.get("source_artifacts") != [PROOFS, "review/resource_leases.json"]:
+            packet.issue("route_source_mismatch", routes_path)
         routes = packet.rows(routes_doc, routes_path, "routes")
         packet.index(routes, routes_path)
         routed_receipts = set()
@@ -909,7 +1682,15 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
             packet.issue("calibration_proof_count_mismatch", calibration_path)
 
     metrics_path = "review/metrics.json"
-    metrics = packet.load(metrics_path, dict)
+    metrics = packet.load(metrics_path, dict, required=current)
+    if current:
+        reported = delivery(packet, verifier, binding, admission, gate or {}, metrics or {}, len(proofs),
+                            planned, sensor_rows)
+        compare_rows(packet, "proof_requests.ndjson", requests)
+        compare_rows(packet, "proof_receipts.ndjson", raw_proofs)
+        compare_rows(packet, "resource_leases.ndjson", leases)
+        compare_rows(packet, "receipt_routes.ndjson", routes if routes_doc is not None else [])
+        compatibility(packet, queue, candidates, ledger)
     metrics_run = packet.mapping(metrics, metrics_path, "run") if metrics is not None else {}
     if metrics is not None and ledger:
         measured = metrics_run.get("proof_command_duration_ms_sum")
@@ -960,6 +1741,8 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
               "similar_groups_truncated": len(similar) > MAX_ISSUES,
               "coverage": dict(sorted(packet.coverage.items())),
               "source_artifacts": [packet.sources[k] for k in sorted(packet.sources)]}
+    if current:
+        report["reported_outcome"] = reported
     if len(canonical(report)) > MAX_REPORT_BYTES:
         raise PacketError("reconciliation report exceeds hard byte limit")
     return report

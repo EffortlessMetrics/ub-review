@@ -126,12 +126,16 @@ def coherent(root: Path, *, model_on: bool = False, worker: bool = False,
                    "conclusion": "pass", "gate_result": "pass",
                    "required_proof": {"matched": int(not model_on), "passed": int(not model_on), "failed": 0, "skipped": 0}})
         write_json(root, "review/receipt_routes.json", {"schema": "ub-review.receipt_routes.v1", "revision": binding,
+                   "source_artifacts": ["review/proof_receipts.json", "review/resource_leases.json"],
                    "routes": [{"id": "route-a", "receipt_id": "proof-a", "result": "head_passed", "lease_ids": ["lease-proof-a"]}]})
         write_json(root, "review/calibration.json", {"schema": "ub-review.calibration.v0", "counts": {"proof_requests_executed": 1}})
         write_json(root, "review/fill-ledger.json", {"schema": "ub-review.fill_ledger.v1", "entries": [{"check_id": "check", "kind": "sensor", "selected": True}]})
         write_json(root, "review/metrics.json", {"schema_version": 1, "run": {"proof_command_duration_ms_sum": 10, "elapsed_wall_ms": 47}})
         write_json(root, "review/scheduler.json", {"schema": "ub-review.scheduler.v1", "elapsed_wall_ms": 47})
     seal(root, binding, events)
+    if not worker:
+        terminal_packet(root)
+        delivery_packet(root, model_on)
     return binding, events
 
 
@@ -140,6 +144,181 @@ def seal(root: Path, binding: dict, events: list) -> None:
     (root / "task_ledger_events.ndjson").write_bytes(event_bytes)
     (root / "review").mkdir(exist_ok=True)
     (root / "review/task_ledger_snapshot.json").write_bytes(snapshot_bytes)
+
+
+def terminal_packet(root: Path) -> None:
+    """Independent, small #1306/#1309/#1310 fixture for one receipt and one sensor."""
+    def sha(path: str) -> str:
+        return hashlib.sha256((root / path).read_bytes()).hexdigest()
+
+    sensor_path = "sensors/check/ub-review-sensor-status.json"
+    receipt_path = "review/proof_receipts.json"
+    proof = read_json(root, receipt_path)[0]
+    revision = proof["revision"]
+    snapshot = read_json(root, "review/task_ledger_snapshot.json")
+    sensor = read_json(root, sensor_path)
+    sensor.update(reason="completed", timed_out=False)
+    write_json(root, "plan.json", {"base": "HEAD~1", "head": "HEAD",
+                                  "sensors": [{"id": "check", "run": True, "required": True}]})
+    write_json(root, sensor_path, sensor)
+    request = read_json(root, "review/proof_requests.json")[0]
+    required = request["required"]
+    status = proof["result"]
+    command = proof["commands"][0]
+    out, err = (root / command[key] for key in ("stdout", "stderr"))
+    out.parent.mkdir(parents=True, exist_ok=True)
+    passed = command["status"] == "passed"
+    result = "ok" if passed else "FAILED"
+    out.write_text(f"running 1 test\ntest selected ... {result}\n"
+                   f"test result: {result}. {int(passed)} passed; {int(not passed)} failed; "
+                   "0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
+    err.write_text("Running tests/selected.rs (target/debug/deps/selected-1)\n")
+    tasks = [
+        {"id": "sensor-check", "kind": "sensor", "source": "tool-registry",
+         "schema": "ub-review.work_queue_task.v1", "status": "planned",
+         "receipt_path": sensor_path, "task_path": "resolved-tools.json",
+         "lease": {"cpu": 1, "memory_mb": 0, "disk_mb": 8, "timeout_sec": 60}},
+        {"id": "proof-a", "kind": "focused-test", "source": "proof-planner",
+         "schema": "ub-review.work_queue_task.v1", "status": "planned",
+         "receipt_path": receipt_path, "task_path": "proof_tasks.ndjson"}]
+    for task in tasks:
+        task.update(packet_policy="include-if-ready", deadline_sec=60, consumers=["compiler"],
+                    gate_policy="review-context", initial_packet_status="ready_for_initial_packet")
+    write_json(root, "work_queue_plan.json", {"schema": "ub-review.work_queue.v1", "tasks": tasks})
+    (root / "work_events_plan.ndjson").write_bytes(b"".join(
+        subject.canonical({"schema": "ub-review.work_event.v1", "kind": "task_planned",
+                           "task_id": task["id"], "task_kind": task["kind"],
+                           **{k: task[k] for k in ("source", "packet_policy", "deadline_sec", "consumers",
+                                                   "gate_policy", "status", "initial_packet_status", "receipt_path")}})
+        for task in tasks))
+    if (root / "review/review.json").exists():
+        review = read_json(root, "review/review.json")
+        for field in ("proof_requests", "proof_receipts", "resource_leases"):
+            review[field] = read_json(root, f"review/{field}.json")
+        write_json(root, "review/review.json", review)
+    for name in ["proof_requests", "proof_receipts", "resource_leases", "receipt_routes"]:
+        data = read_json(root, f"review/{name}.json")
+        rows = data["routes"] if name == "receipt_routes" else data
+        (root / f"{name}.ndjson").write_bytes(b"".join(subject.canonical(row) for row in rows))
+    catalog = {"schema": "ub-review.proof_task.v1", "id": "proof-a",
+               "request_ids": ["request-a"], "status": "planned", "kind": "focused-test"}
+    write_json(root, "proof_tasks.ndjson", catalog)
+    projected = [
+        {**{k: row[k] for k in ["id", "kind", "source", "receipt_path", "task_path"]},
+         "plan_status": "planned", "plan_task": row, "status": status if i else "ok",
+         "reason": f"proof-a={status} join=request_and_task_identity" if i else "completed",
+         "request_ids": ["request-a"] if i else [], "receipt_ids": ["proof-a"] if i else []}
+        for i, row in reversed(list(enumerate(tasks)))]
+    write_json(root, "work_queue_terminal.json", {
+        "schema": "ub-review.work_queue_terminal.v1", "source_plan": "work_queue_plan.json",
+        "source_plan_sha256": sha("work_queue_plan.json"),
+        "source_receipts": [receipt_path, sensor_path], "tasks": projected})
+    (root / "work_events_terminal.ndjson").write_bytes(b"".join(
+        subject.canonical({"schema": "ub-review.work_event_terminal.v1",
+                           "kind": "task_terminal_projected", "task_id": row["id"], "task_kind": row["kind"],
+                           **{k: row[k] for k in ["source", "status", "reason", "request_ids", "receipt_ids"]}})
+        for row in projected))
+    plan = "review/proof_portfolio_plan.json"
+    portfolio = "review/proof_portfolio_terminal.json"
+    candidate = {"id": "proof-a", "kind": proof["kind"], "required": required,
+                 "request_ids": ["request-a"], "estimated_cost_sec": 60}
+    decision = {"task_id": "proof-a", "kind": proof["kind"], "status": "answered_by_existing_receipt",
+                "reason": "task already has terminal receipt(s): proof-a",
+                "required": required, "request_ids": ["request-a"], "estimated_cost_sec": 60,
+                "receipt_ids": ["proof-a"]}
+    gate = read_json(root, "review/gate_outcome.json")
+    unmet = {k: decision[k] for k in ("task_id", "kind", "status", "reason", "request_ids", "receipt_ids")}
+    unmet["receipts_present"] = False
+    gate["planner_required_proofs"] = {
+        "denominator": "required planner proof portfolio tasks",
+        "gate_required_requests": gate["required_proof"]["matched"], "total": int(required),
+        "proven": 0, "unproven": int(required), "unproven_tasks": [unmet] if required else []}
+    if required:
+        reasons = gate.setdefault("not_proven_reasons", [])
+        if not any(reason.startswith("required-planner-proof:") for reason in reasons):
+            reasons.append("required-planner-proof: 1 of 1 comparisons unproven")
+        if gate.get("gate_result") == "pass":
+            gate.update(analysis_result="not_proven", gate_result="not_proven")
+    write_json(root, "review/gate_outcome.json", gate)
+    write_json(root, plan, {"schema": "ub-review.proof_portfolio_plan.v1", "revision": revision,
+                            "rounds": [{"phase": "seeded-required", "candidates": [candidate],
+                                        "decisions": [decision], "produced_receipt_ids": ["proof-a"]}],
+                            "planner_request_ids": {"proof-a": ["request-a"]}})
+    write_json(root, portfolio, {
+        "schema": "ub-review.proof_portfolio_terminal.v1", "revision": revision,
+        "source_plan": plan, "source_plan_sha256": sha(plan),
+        "source_receipts": receipt_path, "source_receipts_sha256": sha(receipt_path),
+        "candidates": [{"id": "proof-a", "kind": proof["kind"], "rounds": [0],
+                        "request_ids": ["request-a"], "shared_evidence_ids": [],
+                        "receipt_state": "receipt_recorded"}],
+        "receipts": [{"id": "proof-a", "kind": proof["kind"], "source_index": 0,
+                      "request_ids": ["request-a"], "round": 0, "candidate_id": "proof-a", "result": status}],
+        "missing_receipt_ids": []})
+    entries = []
+    for task in snapshot["tasks"]:
+        reference = (task["receipt"] or {}).get("Created", {}).get("reference")
+        observed = None
+        if reference:
+            source = sensor if reference == sensor_path else proof["commands"][0]
+            observed = {"path": reference, **{k: source[k] for k in
+                        ["status", "reason", "duration_ms", "timed_out", "exit_code"]}}
+            if reference != sensor_path:
+                observed["proof"] = {"receipt_id": "proof-a", "kind": proof["kind"],
+                                     "side": "head", "result": status}
+        entries.append({"task_id": task["id"], "revision_digest": revision["digest"], "source": task["source"],
+                        "authority": "Required" if task["consumers"][0]["requirement"] == "Required" else "Advisory",
+                        "state": task["state"], "process_started": task["timing"]["process_started_at"] is not None,
+                        "process_ms": task["timing"]["process_ms"], "terminal_reason": task["terminal_reason"],
+                        "existing_receipt": task["existing_receipt"], "receipt_reference": reference,
+                        "observation": observed})
+    paths = [sensor_path, receipt_path, plan, portfolio, "review/task_ledger_snapshot.json", "task_ledger_events.ndjson"]
+    write_json(root, "review/execution_accounting.json", {
+        "schema": "ub-review.execution_accounting.v1", "revision": revision,
+        "scope": "sensor_attempts_and_proof_commands_v1", "authority": "shadow-only",
+        "source_sha256": {k: sha(k) for k in paths},
+        "physical_executions": sum(row["process_started"] for row in entries), "tasks": entries})
+
+
+def delivery_packet(root: Path, model_on: bool) -> None:
+    terminal = {"schema": "ub-review.terminal_state.v1", "status": "artifact-only", "reviewer_value_present": False,
+                "review_payload_status": "skipped_empty_smoke", "model_mode": "auto" if model_on else "off",
+                "model_lanes": 0, "usable_model_lanes": 0, "proof_receipts": 1, "inline_comments": 0,
+                "summary_only_findings": 0, "substantive_summary_only_findings": 0}
+    write_json(root, "review/terminal_state.json", terminal)
+    run = {"posting": "artifact-only", "model_mode": terminal["model_mode"], "run_pass": "opened"}
+    embedded = {k: read_json(root, f"review/{k}.json")
+                for k in ("proof_receipts", "proof_requests", "resource_leases")}
+    write_json(root, "review/review.json", {**run, **embedded, "terminal_state": terminal,
+                                          "model_lanes": [], "missing_or_failed_sensor_evidence": []})
+    for tools in ["tool-gate-outcomes.json", "review/tool-gate-outcomes.json"]:
+        write_json(root, tools, {"schema": "ub-review.tool_gate_outcomes.v1", "outcomes": []})
+    metrics = read_json(root, "review/metrics.json")
+    metrics.update(**run, terminal_state=terminal["status"], post_status="not_attempted_by_run", proof_receipts=1,
+                   base="HEAD~1", head="HEAD", review_payload_status=terminal["review_payload_status"],
+                   models={"model_lanes": 0, "model_lane_status_counts": {},
+                           "provider_preflight_calls_attempted": 0, "model_lane_calls_attempted": 0},
+                   follow_up_results={"calls_attempted": 0}, missing_or_failed_model_evidence=0,
+                   sensors={"total": 1, "planned": 1, "skipped_by_plan": 0, "status_counts": {"ok": 1}},
+                   missing_or_failed_sensor_evidence=0)
+    write_json(root, "review/metrics.json", metrics)
+    write_json(root, "review/github-review-skip.json",
+               {"schema_version": 1, "status": "skipped", "terminal_state": terminal["status"],
+                "reason": "No public review requested", "missing_or_failed_sensor_evidence": 0,
+                "missing_or_failed_model_evidence": 0,
+                "run_pass": "opened", "model_mode": terminal["model_mode"], "inline_comments": 0,
+                "summary_only_findings": 0, "review_payload_status": terminal["review_payload_status"],
+                "github_review_json": None})
+    gate = read_json(root, "review/gate_outcome.json")
+    gate.setdefault("analysis_result", "clean")
+    gate.setdefault("not_proven_reasons", [])
+    gate.update(reasons=[], tool_gates={"evaluated": 0, "passed": 0, "failed": 0},
+                evidence_gaps_blocking=0, evidence_gaps_advisory=0,
+                terminal_status=terminal["status"], publication_result="not_needed", model_coverage={
+                    "disposition": "unscheduled" if model_on else "disabled", "lanes_total": 0, "lanes_usable": 0,
+                    "budget_exhausted_lanes": 0, "budget_exhausted": False},
+                sensor_coverage={"required_total": 1, "required_completed": 1, "optional_total": 0,
+                                 "optional_completed": 0, "failed": 0, "timed_out": 0, "skipped": 0})
+    write_json(root, "review/gate_outcome.json", gate)
 
 
 class Projections(unittest.TestCase):
@@ -171,6 +350,106 @@ class Projections(unittest.TestCase):
                                  2 if worker else 1)
                 self.assertEqual(report["authority"], "shadow-only")
 
+    def test_current_terminal_surfaces_are_mandatory(self):
+        for path in ["work_queue_plan.json", "work_queue_terminal.json", "work_events_terminal.ndjson",
+                     "review/proof_portfolio_plan.json", "review/proof_portfolio_terminal.json",
+                     "review/execution_accounting.json", "review/terminal_state.json",
+                     "review/review.json", "review/github-review-skip.json"]:
+            with self.subTest(path=path):
+                target = self.root / path
+                original = target.read_bytes()
+                target.unlink()
+                try:
+                    self.assertNotEqual(self.report()["status"], "coherent")
+                finally:
+                    target.write_bytes(original)
+
+    def test_cargo_execution_requires_retained_case_streams(self):
+        stream = self.root / "proof/proof-a/head/stdout.txt"
+        for data in [b"", b"running 0 tests\n", b"error[E0061]: compilation failed\n"]:
+            with self.subTest(data=data):
+                stream.write_bytes(data)
+                self.assertIn("invalid_proof_execution_evidence", self.codes())
+                self.assertIn("pass_without_required_receipt", self.codes())
+        stream.unlink()
+        self.assertIn("missing_projection", self.codes())
+        stream.symlink_to(self.root / "plan.json")
+        result = self.report()
+        self.assertTrue(result["input_unavailable"])
+        self.assertIn("invalid_proof_execution_evidence", {row["code"] for row in result["issues"]})
+
+    def test_current_proof_cannot_be_relabelled_as_missing_or_different_head(self):
+        self.change("review/proof_receipts.json", lambda rows: rows[0].update(head="7" * 40))
+        terminal_packet(self.root)
+        self.assertIn("proof_head_mismatch", self.codes())
+        self.change("review/proof_receipts.json", lambda rows: rows[0].update(
+            head=self.binding["reviewed_commit"], result="test_execution_unproven"))
+        terminal_packet(self.root)
+        self.assertIn("invalid_proof_execution_evidence", self.codes())
+
+
+    def test_invalid_scalar_types_retain_independent_queue_diagnostics(self):
+        self.change("work_queue_terminal.json", lambda row: row["tasks"][1].update(status="planned"))
+        for path, field in [("review/github-review-skip.json", "review_payload_status"),
+                            ("review/proof_receipts.json", "result"),
+                            ("sensors/check/ub-review-sensor-status.json", "status")]:
+            with self.subTest(path=path):
+                before = (self.root / path).read_bytes()
+                try:
+                    self.change(path, lambda row: (row[0] if isinstance(row, list) else row).update({field: []}))
+                    report = self.report()
+                    self.assertEqual(report["status"], "contradictory")
+                    self.assertIn("successful_sensor_left_planned", {i["code"] for i in report["issues"]})
+                finally:
+                    (self.root / path).write_bytes(before)
+
+    def test_current_gate_needs_clean_matching_inputs(self):
+        for path, code, mutate in [
+            ("input/revision-admission.json", "unverified_worktree", lambda d: d.update(worktree_dirty=True)),
+            ("review/metrics.json", "revision_label_mismatch", lambda d: d.update(head="bad")),
+            ("review/metrics.json", "disabled_model_execution", lambda d: d["models"].update(model_lane_calls_attempted=1)),
+            ("review/review.json", "embedded_review_mismatch", lambda d: d["proof_receipts"][0].update(result="head_failed")),
+            ("review/gate_outcome.json", "planner_required_evidence_mismatch",
+             lambda d: d["planner_required_proofs"].update(proven=1)),
+            ("review/gate_outcome.json", "tool_gate_projection_mismatch", lambda d: d["tool_gates"].update(evaluated=1)),
+            ("review/gate_outcome.json", "gate_inputs_unavailable", lambda d: d.update(reasons=[{}])),
+            ("review/metrics.json", "sensor_metric_mismatch", lambda d: d["sensors"].update(planned=False))]:
+            with self.subTest(path=path, code=code):
+                before = (self.root / path).read_bytes()
+                try:
+                    self.change(path, mutate)
+                    self.assertIn(code, self.codes())
+                finally:
+                    (self.root / path).write_bytes(before)
+
+
+    def test_terminal_one_field_mutations_are_rejected(self):
+        for path, mutate in [
+                ("work_queue_terminal.json", lambda doc: doc["tasks"][0].update(status="planned")),
+                ("work_queue_plan.json", lambda doc: doc["tasks"][0].update(id="other")),
+                ("review/proof_portfolio_plan.json", lambda doc: doc["rounds"][0]["candidates"][0].update(required=False)),
+                ("review/proof_portfolio_terminal.json", lambda doc: doc["receipts"][0].update(source_index=1)),
+                ("review/proof_portfolio_terminal.json", lambda doc: doc["receipts"][0].update(round=False)),
+                ("review/execution_accounting.json", lambda doc: doc.update(physical_executions=1)),
+                ("review/execution_accounting.json", lambda doc: doc["tasks"][0].update(authority="Diagnostic")),
+                ("review/execution_accounting.json", lambda doc: doc["tasks"][0]["observation"].update(duration_ms=11)),
+                ("review/execution_accounting.json", lambda doc: doc["tasks"].append(doc["tasks"][0])),
+                ("review/execution_accounting.json", lambda doc: doc["revision"].update(digest="1"*64)),
+                ("review/metrics.json", lambda doc: doc.update(post_status="posted")),
+                ("review/review.json", lambda doc: doc.update(posting="post")),
+                ("review/gate_outcome.json", lambda doc: doc.update(publication_result="posted")),
+                ("review/github-review-skip.json", lambda doc: doc.update(status="posted")),
+                ("review/terminal_state.json", lambda doc: doc.update(proof_receipts=0))]:
+            with self.subTest(path=path):
+                target = self.root / path
+                before = target.read_bytes()
+                self.change(path, mutate)
+                try:
+                    self.assertNotEqual(self.report()["status"], "coherent")
+                finally:
+                    target.write_bytes(before)
+
+
     def test_deterministic_and_read_only(self):
         before = {str(p.relative_to(self.root)): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         self.assertEqual(subject.canonical(self.report()), subject.canonical(self.report()))
@@ -182,28 +461,33 @@ class Projections(unittest.TestCase):
             self.assertEqual(source["sha256"], hashlib.sha256(data).hexdigest())
 
     def test_portfolio_head_must_bind_to_admitted_commit(self):
-        path = "review/proof_portfolio.json"
-        self.change(path, lambda row: row.update(head="a" * 40))
-        result = subprocess.run([sys.executable, str(HERE / "reconcile-task-projections.py"),
-                                 str(self.root)], capture_output=True, timeout=10)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        report = json.loads(result.stdout)
-        self.assertEqual(report["status"], "contradictory")
-        self.assertFalse(report["input_unavailable"])
-        self.assertIn("portfolio_revision_mismatch", {row["code"] for row in report["issues"]})
-        for head in [None, "HEAD", "d" * 39, 7]:
+        path = "review/proof_portfolio_terminal.json"
+        for head in ["a" * 40, None, "HEAD", "d" * 39, 7]:
             with self.subTest(head=head):
-                self.change(path, lambda row: row.update(head=head))
-                report = self.report()
-                self.assertTrue(report["input_unavailable"])
-                self.assertIn("portfolio_revision_unavailable", {row["code"] for row in report["issues"]})
-        self.change(path, lambda row: row.update(head=self.binding["reviewed_commit"]))
+                self.change(path, lambda row: row["revision"].update(reviewed_commit=head))
+                result = subprocess.run([sys.executable, str(HERE / "reconcile-task-projections.py"),
+                                         str(self.root)], capture_output=True, timeout=10)
+                self.assertIn(result.returncode, [1, 2], result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["status"], "contradictory")
+                self.assertIn("portfolio_revision_mismatch", {row["code"] for row in report["issues"]})
+        self.change(path, lambda row: row.update(revision=self.binding))
         self.assertEqual(self.report()["status"], "coherent")
+
+    def test_symbolic_compatibility_plane_does_not_mask_other_issues(self):
+        self.change("review/proof_portfolio.json", lambda row: row.update(head="HEAD"))
+        self.change("work_queue.json", lambda row: row["tasks"][0].update(status="planned"))
+        (self.root / "review/fill-ledger.json").unlink()
+        report = self.report()
+        self.assertEqual(report["status"], "coherent", report["issues"])
+        self.assertIn("portfolio_revision_unavailable", {row["code"] for row in report["observations"]})
+        self.change("work_queue_terminal.json", lambda row: row["tasks"][1].update(status="planned"))
+        self.assertIn("successful_sensor_left_planned", self.codes())
 
     def test_sha256_portfolio_preserves_admitted_identity(self):
         coherent(self.root, oid_width=64)
         self.assertEqual(self.report()["status"], "coherent")
-        self.change("review/proof_portfolio.json", lambda row: row.update(head="a" * 64))
+        self.change("review/proof_portfolio_terminal.json", lambda row: row["revision"].update(reviewed_commit="a" * 64))
         report = self.report()
         self.assertEqual(report["status"], "contradictory")
         self.assertFalse(report["input_unavailable"])
@@ -211,7 +495,7 @@ class Projections(unittest.TestCase):
 
     def test_current_missing_planes_never_pass(self):
         for name in ["input/revision-admission.json", "task_ledger_events.ndjson", "review/task_ledger_snapshot.json",
-                     "work_queue.json", "review/proof_portfolio.json", "review/proof_receipts.json",
+                     "work_queue_terminal.json", "review/proof_portfolio_terminal.json", "review/proof_receipts.json",
                      "review/resource_leases.json", "review/gate_outcome.json", "review/proof_requests.json",
                      "review/receipt_routes.json"]:
             with self.subTest(name=name):
@@ -222,10 +506,10 @@ class Projections(unittest.TestCase):
                 path.write_bytes(old)
 
     def test_planned_sensor_and_missing_impact(self):
-        self.change("work_queue.json", lambda x: x["tasks"][0].update(status="planned"))
+        self.change("work_queue_terminal.json", lambda x: x["tasks"][1].update(status="planned"))
         self.assertIn("successful_sensor_left_planned", self.codes())
-        self.change("work_queue.json", lambda x: x["tasks"].pop())
-        self.change("review/proof_portfolio.json", lambda x: x.update(candidate_tasks=[], decisions=[], selected_task_ids=[], candidate_count=0))
+        self.change("work_queue_terminal.json", lambda x: x["tasks"].pop(0))
+        self.change("review/proof_portfolio_plan.json", lambda x: x.update(rounds=[]))
         self.assertIn("executed_impact_receipt_missing_from_queue_and_portfolio", self.codes())
 
     def test_receipt_without_task(self):
@@ -311,6 +595,7 @@ class Projections(unittest.TestCase):
         self.assertIn("route_lease_inventory_mismatch", self.codes())
         self.change("review/receipt_routes.json", lambda row: row["routes"][0].update(
             lease_ids=["lease-refused", "lease-proof-a"]))
+        terminal_packet(self.root)
         report = self.report()
         self.assertEqual(report["status"], "coherent", report["issues"])
 
@@ -350,11 +635,11 @@ class Projections(unittest.TestCase):
                     write_json(root, "proof_receipt.json", proof)
                     independent = "worker_revision_head_mismatch"
                 else:
-                    queue = read_json(root, "work_queue.json")
-                    queue["tasks"][0]["status"] = "planned"
-                    write_json(root, "work_queue.json", queue)
+                    queue = read_json(root, "work_queue_terminal.json")
+                    queue["tasks"][1]["status"] = "planned"
+                    write_json(root, "work_queue_terminal.json", queue)
                     independent = "successful_sensor_left_planned"
-                    path = "work_queue.json" if surface == "sensor" else "review/resource_leases.json"
+                    path = "work_queue_plan.json" if surface == "sensor" else "review/resource_leases.json"
                     document = read_json(root, path)
                     lease = document["tasks"][0]["lease"] if surface == "sensor" else document[0]
                     lease["disk_mb"] = "invalid"
@@ -393,7 +678,7 @@ class Projections(unittest.TestCase):
         for index, consumer in enumerate(([], {}, None, True, 1, "", "  ")):
             invalid.append(dict(leases[0], id=f"bad-{index}", consumer=consumer))
         write_json(self.root, path, leases + invalid)
-        self.change("work_queue.json", lambda row: row["tasks"][0].update(status="planned"))
+        self.change("work_queue_terminal.json", lambda row: row["tasks"][1].update(status="planned"))
         command = [sys.executable, str(HERE / "reconcile-task-projections.py"), str(self.root)]
         for publish in (False, True):
             with self.subTest(publish=publish):
@@ -486,12 +771,12 @@ class Projections(unittest.TestCase):
                 "reason": "task already has terminal receipt(s): proof-a",
                 "request_ids": ["request-a"], "receipt_ids": ["proof-a"], "receipts_present": False}
         self.change("review/gate_outcome.json", lambda gate: gate.update(
-            gate_result="not_proven",
-            planner_required_proofs={"total": 1, "proven": 0, "unproven": 1, "unproven_tasks": [task]}))
+            gate_result="not_proven", planner_required_proofs={"total": 1, "proven": 0, "unproven": 1, "unproven_tasks": [task]}))
         report = self.report()
         self.assertFalse(report["input_unavailable"])
         self.assertEqual(report["counts"]["executed_proof_command_tasks"], 1)
-        self.assertEqual({row["code"] for row in report["issues"]}, {"legacy_pass_with_truthful_not_proven"})
+        self.assertIn("planner_required_evidence_mismatch", {row["code"] for row in report["issues"]})
+        self.assertIn("legacy_pass_with_truthful_not_proven", {row["code"] for row in report["observations"]})
         self.assertNotIn("required_request_reported_capacity_deferral",
                          {row["code"] for row in report["observations"]})
 
@@ -506,7 +791,15 @@ class Projections(unittest.TestCase):
         seal(self.root, self.binding, changed)
         self.change("review/proof_receipts.json", lambda x: (x[0].update(result="head_failed"), x[0]["commands"][0].update(status="failed", exit_code=1)))
         self.change("review/receipt_routes.json", lambda x: x["routes"][0].update(result="head_failed"))
-        self.change("review/gate_outcome.json", lambda x: x.update(conclusion="fail", gate_result="finding", required_proof={"matched": 1, "passed": 0, "failed": 1, "skipped": 0}))
+        self.change("review/gate_outcome.json", lambda x: x.update(conclusion="fail", gate_result="finding", analysis_result="findings", required_proof={"matched": 1, "passed": 0, "failed": 1, "skipped": 0}))
+        self.change("review/gate_outcome.json", lambda gate: gate.update(
+            reasons=[{"kind": "required-proof", "id": "request-a", "detail": "failed",
+                      "receipt": "review/proof_receipts.json#proof-a"}]))
+        for name in ("review/terminal_state.json", "review/github-review-skip.json", "review/metrics.json"):
+            self.change(name, lambda row: row.update(review_payload_status="skipped_gate_failure_artifact_only"))
+        self.change("review/review.json", lambda row: row["terminal_state"].update(
+            review_payload_status="skipped_gate_failure_artifact_only"))
+        terminal_packet(self.root)
         report = self.report()
         self.assertEqual(report["status"], "coherent", report["issues"])
         self.assertIn("required_proof_unproven", {x["code"] for x in report["observations"]})
@@ -546,6 +839,7 @@ class Projections(unittest.TestCase):
     def test_model_requiredness_never_becomes_gate_policy(self):
         self.change("review/proof_requests.json", lambda x: x[0].update(lane="model", required=True))
         self.change("review/gate_outcome.json", lambda x: x.update(required_proof={"matched": 0, "passed": 0, "failed": 0, "skipped": 0}))
+        terminal_packet(self.root)
         self.assertEqual(self.report()["status"], "coherent", self.report()["issues"])
 
     def test_required_counts_are_cross_checked_even_under_fail(self):
@@ -563,6 +857,7 @@ class Projections(unittest.TestCase):
     def test_receipt_and_ledger_duration_are_not_conflated(self):
         self.change("review/proof_receipts.json", lambda x: x[0]["commands"][0].update(duration_ms=12))
         self.change("review/metrics.json", lambda x: x["run"].update(proof_command_duration_ms_sum=12))
+        terminal_packet(self.root)
         self.assertEqual(self.report()["status"], "coherent", self.report()["issues"])
         self.assertIn("receipt_ledger_duration_domains_differ", {x["code"] for x in self.report()["observations"]})
 
@@ -594,6 +889,7 @@ class Projections(unittest.TestCase):
             with self.subTest(duration=duration):
                 self.change("review/proof_receipts.json", lambda rows: rows[0]["commands"][0].update(duration_ms=duration))
                 self.change("review/metrics.json", lambda row: row["run"].update(proof_command_duration_ms_sum=duration))
+                terminal_packet(self.root)
                 report = self.report()
                 self.assertFalse(report["input_unavailable"])
                 self.assertEqual(report["status"], "coherent", report["issues"])
@@ -628,7 +924,10 @@ class Projections(unittest.TestCase):
         (self.root / "sensors").symlink_to(self.root / "sensor-backup", target_is_directory=True)
         result = subprocess.run([sys.executable, str(HERE / "reconcile-task-projections.py"), str(self.root), "--write-report"], capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 2)
-        self.assertFalse((self.root / subject.REPORT_PATH).exists())
+        report = read_json(self.root, subject.REPORT_PATH)
+        self.assertTrue(report["input_unavailable"])
+        self.assertEqual(report["status"], "contradictory")
+        self.assertIn("invalid_sensor_inventory", {row["code"] for row in report["issues"]})
 
     def test_classification_matches_current_rust_authority(self):
         source = (HERE.parent / "src/gate.rs").read_text()
@@ -639,10 +938,10 @@ class Projections(unittest.TestCase):
         self.assertIn("let proof_requests_executed = proof_receipts.len();", calibration)
 
     def test_candidate_requiredness_and_deferred_queue(self):
-        self.change("review/proof_portfolio.json", lambda x: x["candidate_tasks"][0].update(required=False))
+        self.change("review/proof_portfolio_plan.json", lambda x: x["rounds"][0]["candidates"][0].update(required=False))
         self.assertIn("candidate_requiredness_mismatch", self.codes())
-        self.change("review/proof_portfolio.json", lambda x: x["decisions"][0].update(status="deferred_by_budget"))
-        self.change("work_queue.json", lambda x: x["tasks"][1].update(status="planned"))
+        self.change("review/proof_portfolio_plan.json", lambda x: x["rounds"][0]["decisions"][0].update(status="deferred_by_safe_wind_down"))
+        self.change("work_queue_terminal.json", lambda x: x["tasks"][0].update(status="planned"))
         self.assertIn("terminal_portfolio_task_left_planned", self.codes())
 
     def test_empty_receipt_cannot_satisfy_required_work(self):
@@ -654,9 +953,11 @@ class Projections(unittest.TestCase):
         events = copy.deepcopy(self.events)
         events.extend([
             ("reused", {"Proposed": {"revision": self.binding, "source": "Impact", "limits": {"timeout_ceiling_ms": 60000}}}),
+            ("reused", {"ConsumerAttached": {"consumer": {"id": "reader", "requirement": "Optional", "value": "Advisory"}}}),
             ("reused", {"TerminallyDeclined": {"at": 99, "disposition": "SatisfiedByExistingReceipt", "reason": "exact retained receipt", "existing_receipt": "review/proof_receipts.json#/0/commands/0"}}),
         ])
         seal(self.root, self.binding, events)
+        terminal_packet(self.root)
         self.assertEqual(self.report()["status"], "coherent", self.report()["issues"])
         events[-1][1]["TerminallyDeclined"]["existing_receipt"] = "review/proof_receipts.json#/9/commands/0"
         seal(self.root, self.binding, events)
@@ -674,9 +975,13 @@ class Projections(unittest.TestCase):
         seal(self.root, self.binding, events)
         self.change("review/proof_receipts.json", lambda rows: rows[0].update(result="skipped_profile"))
         self.change("review/proof_receipts.json", lambda rows: rows[0]["commands"][0].update(status="skipped", exit_code=None, duration_ms=0))
-        self.change("review/gate_outcome.json", lambda row: row.update(conclusion="inconclusive", gate_result="not_proven", required_proof={"matched": 1, "passed": 0, "failed": 0, "skipped": 1}))
+        self.change("review/gate_outcome.json", lambda row: row.update(
+            conclusion="pass", gate_result="not_proven", analysis_result="not_proven",
+            not_proven_reasons=["required-proof: 1 of 1 required proof requests produced no passing receipt"],
+            required_proof={"matched": 1, "passed": 0, "failed": 0, "skipped": 1}))
         self.change("review/receipt_routes.json", lambda row: row["routes"][0].update(result="skipped_profile"))
         self.change("review/metrics.json", lambda row: row["run"].update(proof_command_duration_ms_sum=0))
+        terminal_packet(self.root)
         report = self.report()
         self.assertEqual(report["status"], "coherent", report["issues"])
         self.assertEqual(report["counts"]["executed_proof_command_tasks"], 0)
@@ -817,6 +1122,10 @@ class Projections(unittest.TestCase):
                           {row["code"] for row in report["issues"]})
 
     def test_legacy_mode_never_grants_current_coherence(self):
+        original = subject.reconcile(self.root, legacy=True)
+        self.assertEqual(original["status"], "contradictory")
+        self.assertIn("legacy_pass_with_truthful_not_proven", {r["code"] for r in original["issues"]})
+        coherent(self.root, model_on=True)
         self.assertEqual(subject.reconcile(self.root, legacy=True)["status"], "unverifiable")
 
     def test_discriminating_claim_requires_the_base_witness(self):
@@ -840,8 +1149,8 @@ class Projections(unittest.TestCase):
 
     def test_missing_projection_count_is_unknown_not_zero(self):
         (self.root / "review/proof_receipts.json").unlink()
-        (self.root / "work_queue.json").unlink()
-        (self.root / "review/proof_portfolio.json").unlink()
+        (self.root / "work_queue_terminal.json").unlink()
+        (self.root / "review/proof_portfolio_terminal.json").unlink()
         counts = self.report()["counts"]
         for key in ["proof_receipts", "queue_tasks", "portfolio_candidates"]:
             self.assertIsNone(counts[key])
@@ -881,7 +1190,7 @@ class Projections(unittest.TestCase):
                 self.assertEqual(run.returncode, 2)
                 self.assertTrue(json.loads(run.stdout)["input_unavailable"])
         path.write_bytes(original)
-        self.change("work_queue.json", lambda row: row["tasks"][0].update(status="planned"))
+        self.change("work_queue_terminal.json", lambda row: row["tasks"][1].update(status="planned"))
         run = subprocess.run([sys.executable, str(HERE / "reconcile-task-projections.py"), str(self.root)], capture_output=True, timeout=10)
         self.assertEqual(run.returncode, 1)
         self.assertFalse(json.loads(run.stdout)["input_unavailable"])
@@ -889,7 +1198,7 @@ class Projections(unittest.TestCase):
     def test_malformed_proof_fields_do_not_suppress_other_findings(self):
         name = "review/proof_receipts.json"
         original = read_json(self.root, name)
-        self.change("work_queue.json", lambda row: row["tasks"][0].update(status="planned"))
+        self.change("work_queue_terminal.json", lambda row: row["tasks"][1].update(status="planned"))
         cases = [("id", None), ("id", []), ("id", {}), ("id", 1),
                  ("commands", None), ("commands", "bad"), ("commands", [None]),
                  ("commands", [{"side": None, "status": "passed"}]),
@@ -913,8 +1222,8 @@ class Projections(unittest.TestCase):
         write_json(self.root, name, original)
 
     def test_malformed_nested_collections_emit_bounded_json_and_replace_stale_report(self):
-        self.change("work_queue.json",
-                    lambda row: row["tasks"][0].update(status="planned"))
+        self.change("work_queue_terminal.json",
+                    lambda row: row["tasks"][1].update(status="planned"))
         self.change("review/receipt_routes.json",
                     lambda row: row["routes"][0].update(lease_ids=None))
 
