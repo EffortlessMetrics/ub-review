@@ -101,6 +101,11 @@ class BaselineReceipt(unittest.TestCase):
             completed = subprocess.run(['bash', '-c', code], env=dict(os.environ, EVIDENCE_RESULT=result, CANDIDATE_SHA=G), capture_output=True)
             self.assertEqual(completed.returncode == 0, result == 'success', result)
 
+    def test_preparation_cancels_superseded_pr_runs_only(self):
+        for name in ["independent-baseline", "ub-review-gate"]:
+            workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
+            self.assertIn("cancel-in-progress: ${{ github.event_name != 'merge_group' }}", workflow, name)
+
     def test_candidate_and_finalizer_authority_stay_separate(self):
         evidence, finalize = BASELINE.split('\n  evidence:', 1)[1].split('\n  finalize:', 1)
         self.assertNotIn('github.token', evidence)

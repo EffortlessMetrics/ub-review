@@ -531,7 +531,16 @@ pub(crate) fn admit_merge_group_revision(
     git_text(root, &["merge-base", "--is-ancestor", base_sha, group_sha])
         .context("integration base B must be an ancestor of G")?;
     if resolve_pair(root, "checkout", "HEAD")? != group
-        || !git_lines(root, &["status", "--porcelain"])?.is_empty()
+        || !git_lines(
+            root,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=none",
+            ],
+        )?
+        .is_empty()
     {
         bail!("merge-group admission requires a clean checkout at exact G");
     }
@@ -819,6 +828,14 @@ mod tests {
         assert!(admit(&base, &group, &[], &diff.patch).is_err());
         assert!(admit(&base, &group, &diff.changed_files, "").is_err());
         fs::write(repo.root().join("untracked-input"), "not committed")?;
+        assert!(admit(&base, &group, &diff.changed_files, &diff.patch).is_err());
+        // Hide untracked files in this disposable repository only. Admission
+        // must inspect the checkout independently of Git's display defaults.
+        git(
+            &repo,
+            &["config", "--local", "status.showUntrackedFiles", "no"],
+        )?;
+        assert!(git(&repo, &["status", "--porcelain"])?.is_empty());
         assert!(admit(&base, &group, &diff.changed_files, &diff.patch).is_err());
         fs::remove_file(repo.root().join("untracked-input"))?;
         let mut admission = admit(&base, &group, &diff.changed_files, &diff.patch)?;

@@ -28,7 +28,7 @@ permissions:
 
 concurrency:
   group: ub-review-independent-baseline-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 jobs:
   evidence:

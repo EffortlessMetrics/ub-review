@@ -27,7 +27,7 @@ permissions: {}
 
 concurrency:
   group: ub-review-gate-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name != 'merge_group' }}
 
 jobs:
   gate:

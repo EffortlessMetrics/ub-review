@@ -498,6 +498,32 @@ fn load_claim_graph(args: &PostArgs, required: bool) -> Result<Option<serde_json
         .map(Some)
 }
 
+// A saved admission survives a missing or stale graph. Inspect it before
+// treating a summary-only post as an unbound manual review.
+fn saved_delivery_admission(
+    args: &PostArgs,
+) -> Result<Option<crate::revision_admission::RevisionAdmission>> {
+    let Some(packet) = args.review_json.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    let path = packet.join("input/revision-admission.json");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        metadata => {
+            metadata.with_context(|| format!("inspect {}", path.display()))?;
+        }
+    }
+    let admission: crate::revision_admission::RevisionAdmission = serde_json::from_slice(
+        &fs::read(&path).with_context(|| format!("read {}", path.display()))?,
+    )?;
+    admission.validate()?;
+    ensure!(
+        admission.semantics != "merge_group",
+        "merge-group evidence cannot be published as one PR's review"
+    );
+    Ok(Some(admission))
+}
+
 // Bind a saved merge packet without relabeling its analysis identity. This
 // projection is private to delivery; the source admission and graph stay intact.
 fn bind_merge_delivery(
@@ -507,6 +533,7 @@ fn bind_merge_delivery(
     current_head: &str,
     transport: &mut impl DeliveryTransport,
 ) -> Result<Option<String>> {
+    let saved = saved_delivery_admission(args)?;
     let Some(graph) = graph else { return Ok(None) };
     ensure!(
         graph
@@ -524,15 +551,7 @@ fn bind_merge_delivery(
     }
     let revision: RevisionRef = serde_json::from_value(graph["revision"].clone())?;
     revision.validate()?;
-    let packet = args
-        .review_json
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| anyhow::anyhow!("merge delivery requires a saved review packet"))?;
-    let admission: crate::revision_admission::RevisionAdmission = serde_json::from_slice(
-        &fs::read(packet.join("input/revision-admission.json"))
-            .context("read merge delivery admission")?,
-    )?;
+    let admission = saved.context("merge delivery requires a saved review admission")?;
     let identity = admission.validate()?;
     let (base, head, reviewed) = identity.merge_delivery_sides()?;
     ensure!(
@@ -2112,6 +2131,85 @@ mod tests {
                         == Some(std::io::ErrorKind::NotADirectory)
                 );
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn saved_merge_group_cannot_be_relabelled_by_missing_or_candidate_graph() -> Result<()> {
+        use crate::revision_identity::{CommitTree, ReviewSemantics, RevisionIdentity};
+        let group = CommitTree::new("group", &"b".repeat(40), &"e".repeat(40))?;
+        let identity = RevisionIdentity::new(
+            CommitTree::new("base", &"a".repeat(40), &"c".repeat(40))?,
+            group.clone(),
+            group.clone(),
+            Some(group.clone()),
+            ReviewSemantics::MergeGroup,
+            &RevisionIdentity::changed_paths_digest(["src/lib.rs"]),
+            &RevisionIdentity::diff_digest(b"fixture patch"),
+        )?;
+        let admission = crate::revision_admission::RevisionAdmission {
+            schema: crate::revision_admission::REVISION_ADMISSION_SCHEMA.to_owned(),
+            identity_canonical: identity.canonical_form(),
+            identity_digest: identity.identity_digest(),
+            semantics: "merge_group".to_owned(),
+            reviewed_commit_oid: group.commit_oid().to_owned(),
+            pr_head_commit: None,
+            worktree_dirty: false,
+        };
+        admission.validate()?;
+        let temp = tempfile::tempdir()?;
+        let review_dir = temp.path().join("review");
+        fs::create_dir(&review_dir)?;
+        fs::create_dir(temp.path().join("input"))?;
+        write_json(
+            &temp.path().join("input/revision-admission.json"),
+            &serde_json::to_value(&admission)?,
+        )?;
+        let args = delivery_args(&review_dir, "http://scripted");
+        let review = GitHubReview {
+            event: "COMMENT".to_owned(),
+            body: "The allocation can be reused before its last reader finishes.".to_owned(),
+            comments: Vec::new(),
+        };
+        let payload = github_review_post_payload(&review)?;
+        for graph in [
+            None,
+            Some(serde_json::json!({
+                "schema": "ub-review.claim_graph.v1", "head_sha": HEAD,
+                "revision": {"semantics": "candidate_head", "reviewed_commit": HEAD},
+                "topics": []
+            })),
+        ] {
+            if let Some(graph) = &graph {
+                write_json(&review_dir.join("claim_graph.json"), graph)?;
+            }
+            let mut transport = ScriptedTransport {
+                gets: VecDeque::from([
+                    serde_json::json!({"head": {"sha": HEAD}}),
+                    serde_json::json!([]),
+                    serde_json::json!({"head": {"sha": HEAD}}),
+                ]),
+                sends: VecDeque::from([
+                    scripted_output(r#"{"id":987}"#, true)?,
+                    scripted_output(r#"{"id":987,"state":"commented"}"#, true)?,
+                ]),
+            };
+            let result = execute_pending_review_delivery_with_transport(
+                &args,
+                &review,
+                &payload,
+                &mut transport,
+            );
+            ensure!(
+                transport.sends.len() == 2,
+                "saved group reached a PR write: {graph:?}"
+            );
+            ensure!(
+                result
+                    .err()
+                    .is_some_and(|e| e.to_string().contains("merge-group evidence"))
+            );
         }
         Ok(())
     }
