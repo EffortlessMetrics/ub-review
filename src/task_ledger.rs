@@ -57,8 +57,8 @@ pub(crate) enum TaskValueClass {
 #[serde(deny_unknown_fields)]
 pub(crate) struct TaskConsumer {
     id: String,
-    requirement: TaskRequirement,
-    value: TaskValueClass,
+    pub(crate) requirement: TaskRequirement,
+    pub(crate) value: TaskValueClass,
 }
 
 impl TaskConsumer {

@@ -416,11 +416,14 @@ impl ProofTaskLedger {
     /// own receipt rows before releasing resources.
     pub(crate) fn reconcile_published_receipts(&self, out: &std::path::Path) -> Result<()> {
         let path = out.join("review/proof_receipts.json");
-        let receipts: Vec<ProofReceipt> = serde_json::from_slice(
-            &fs::read(&path).with_context(|| format!("read {}", path.display()))?,
-        )
-        .with_context(|| format!("parse {}", path.display()))?;
+        let bytes = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+        let receipts: Vec<ProofReceipt> =
+            serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
         let references = self.validate_receipt_rows(&receipts, ReceiptArtifact::Aggregate)?;
+        self.recorder.observe_receipt(
+            "review/proof_receipts.json".to_owned(),
+            crate::sha256_hex(&bytes),
+        )?;
         self.reconcile_pending_references(&references)
     }
 
@@ -855,7 +858,7 @@ fn is_policy_requester(id: &str) -> bool {
     id == crate::REQUIRED_PROOF_POLICY_LANE || id.starts_with("proof-policy:")
 }
 
-fn canonical_reason(value: &str) -> String {
+pub(crate) fn canonical_reason(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         "proof work was not executed".to_owned()

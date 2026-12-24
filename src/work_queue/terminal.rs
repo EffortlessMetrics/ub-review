@@ -384,7 +384,11 @@ fn terminalize_sensor(
     Ok((status.to_owned(), reason, Vec::new(), Vec::new()))
 }
 
-fn sensor_receipt_path(out: &Path, sensor_id: &str, receipt_path: &str) -> Result<PathBuf> {
+pub(crate) fn sensor_receipt_path(
+    out: &Path,
+    sensor_id: &str,
+    receipt_path: &str,
+) -> Result<PathBuf> {
     anyhow::ensure!(
         !sensor_id.is_empty()
             && !matches!(sensor_id, "." | "..")

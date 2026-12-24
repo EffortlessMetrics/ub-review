@@ -65,6 +65,7 @@ pub(crate) use revision_identity::RevisionRef;
 mod revision_admission;
 pub(crate) use revision_admission::*;
 mod compiler_reconciliation;
+mod execution_accounting;
 mod sensor_task_ledger;
 mod task_ledger;
 mod task_ledger_artifact;
@@ -2063,6 +2064,7 @@ struct FillLedger {
     schema: &'static str,
     run_id: String,
     catalog_scope: &'static str,
+    investment_scope: &'static str,
     source_artifacts: Vec<String>,
     entries: Vec<FillLedgerEntry>,
 }
@@ -4723,7 +4725,12 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
             return Err(error);
         }
     };
+    // All late sensor joins, proof publications and receipt references
+    // precede this one-way boundary. No later ledger event can invalidate
+    // the terminal execution accounting silently.
+    let observed = sensor_task_ledger.recorder().seal()?;
     sensor_task_ledger.write_artifacts(&args.review.out)?;
+    execution_accounting::publish(&args.review.out, &revision_ref, &plan, observed)?;
     let summary = render_summary(&args.review.out, &plan, &diff)?;
     fs::write(args.review.out.join("running-summary.md"), &summary)?;
     if config.review.github_summary && !args.no_github_summary {
@@ -6752,6 +6759,7 @@ fn build_fill_ledger(input: FillLedgerInput<'_>) -> Result<FillLedger> {
         schema: FILL_LEDGER_SCHEMA,
         run_id: cost_run_id(input.metrics),
         catalog_scope: "executed_work_queue_v1",
+        investment_scope: "optional_investment_v1",
         source_artifacts: vec![
             "work_queue.json".to_owned(),
             "review/proof_requests.json".to_owned(),
@@ -19693,6 +19701,7 @@ index 1111111..2222222 100644
             serde_json::from_slice(&fs::read(out.join("review/fill-ledger.json"))?)?;
         assert_eq!(fill_ledger["schema"], "ub-review.fill_ledger.v1");
         assert_eq!(fill_ledger["catalog_scope"], "executed_work_queue_v1");
+        assert_eq!(fill_ledger["investment_scope"], "optional_investment_v1");
         let reason = skip["reason"].as_str().unwrap_or_default();
         assert!(
             reason.contains("pass `synchronize` is not in [gate].post_review_on"),
@@ -20359,6 +20368,7 @@ index 1111111..2222222 100644
             schema: super::FILL_LEDGER_SCHEMA,
             run_id: super::cost_run_id(&metrics),
             catalog_scope: "executed_work_queue_v1",
+            investment_scope: "optional_investment_v1",
             source_artifacts: Vec::new(),
             entries: vec![
                 super::FillLedgerEntry {

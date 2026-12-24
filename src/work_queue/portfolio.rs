@@ -253,6 +253,7 @@ fn project(
 }
 
 pub(crate) fn clear_terminal_portfolio(out: &Path) -> Result<()> {
+    crate::execution_accounting::clear(out)?;
     for name in [TERMINAL, PLAN, TERMINAL_TMP, PLAN_TMP] {
         remove_stale_file(&out.join(name))?;
     }

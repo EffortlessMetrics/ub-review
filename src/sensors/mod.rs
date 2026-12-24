@@ -410,6 +410,11 @@ fn run_sensor_attempt_with_task_ledger(
         ..
     } = attempt;
     let setup_observation = task_ledger.setup_started(sensor);
+    if setup_observation.is_err() {
+        // The observer never orders dispatch. A new attempt after the
+        // recorder was sealed must invalidate any prior completion marker.
+        crate::execution_accounting::clear(out)?;
+    }
     let mut process_started = false;
     let mut process_finished = false;
     let mut process_completion_unconfirmed = false;
@@ -458,7 +463,12 @@ fn run_sensor_attempt_with_task_ledger(
         Ok(())
     };
     let receipt_result = if attempt_prepared {
-        sensor_task_receipt_disposition(out, sensor, command_available)
+        sensor_task_receipt_disposition(out, sensor, command_available).and_then(|(_, digest)| {
+            task_ledger.recorder().observe_receipt(
+                crate::sensor_task_ledger::sensor_receipt_reference(sensor),
+                digest,
+            )
+        })
     } else {
         Err(anyhow::anyhow!(
             "sensor {} attempt was not prepared",
@@ -495,15 +505,15 @@ fn sensor_task_receipt_disposition(
     out: &Path,
     sensor: &SensorPlan,
     command_available: bool,
-) -> Result<TaskTerminalDisposition> {
+) -> Result<(TaskTerminalDisposition, String)> {
     let path = out
         .join("sensors")
         .join(&sensor.id)
         .join("ub-review-sensor-status.json");
-    let value: serde_json::Value = serde_json::from_slice(
-        &fs::read(&path).with_context(|| format!("read sensor status {}", path.display()))?,
-    )
-    .with_context(|| format!("parse sensor status {}", path.display()))?;
+    let bytes =
+        fs::read(&path).with_context(|| format!("read sensor status {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse sensor status {}", path.display()))?;
     ensure!(
         value.get("sensor").and_then(serde_json::Value::as_str) == Some(sensor.id.as_str()),
         "sensor status identity does not match {}",
@@ -513,14 +523,15 @@ fn sensor_task_receipt_disposition(
         .get("status")
         .and_then(serde_json::Value::as_str)
         .context("sensor status receipt has no string status")?;
-    match status {
-        "ok" => Ok(TaskTerminalDisposition::Succeeded),
-        "failed" => Ok(TaskTerminalDisposition::DeterministicFailure),
-        "timed_out" => Ok(TaskTerminalDisposition::TimedOut),
-        "missing" if !command_available => Ok(TaskTerminalDisposition::SetupFailed),
+    let disposition = match status {
+        "ok" => TaskTerminalDisposition::Succeeded,
+        "failed" => TaskTerminalDisposition::DeterministicFailure,
+        "timed_out" => TaskTerminalDisposition::TimedOut,
+        "missing" if !command_available => TaskTerminalDisposition::SetupFailed,
         "missing" => bail!("running sensor {} reported missing command", sensor.id),
         other => bail!("sensor {} reported unsupported status {other}", sensor.id),
-    }
+    };
+    Ok((disposition, sha256_hex(&bytes)))
 }
 
 fn run_sensor_with_command_availability(
@@ -2824,7 +2835,7 @@ esac
                     "status": status
                 }))?,
             )?;
-            ensure!(super::sensor_task_receipt_disposition(&out, &sensor, true)? == expected);
+            ensure!(super::sensor_task_receipt_disposition(&out, &sensor, true)?.0 == expected);
         }
         fs::write(
             &status_path,

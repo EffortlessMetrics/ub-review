@@ -224,6 +224,16 @@ pub(crate) fn verify_task_ledger_artifacts(
     snapshot_json: &[u8],
     admitted_revision: &RevisionRef,
 ) -> Result<()> {
+    verified_snapshots(events_ndjson, snapshot_json, admitted_revision).map(|_| ())
+}
+
+/// Only return tasks after verifying both the admitted event stream and
+/// its exact on-disk snapshot. Accounting must not trust the cache alone.
+pub(crate) fn verified_snapshots(
+    events_ndjson: &[u8],
+    snapshot_json: &[u8],
+    admitted_revision: &RevisionRef,
+) -> Result<Vec<TaskSnapshot>> {
     admitted_revision
         .validate()
         .context("[missing_strong_binding] admitted revision is invalid")?;
@@ -247,7 +257,7 @@ pub(crate) fn verify_task_ledger_artifacts(
         snapshot_json == canonical_json_line(&recomputed)?,
         "[forged_snapshot] snapshot bytes are not canonical replay output"
     );
-    Ok(())
+    Ok(recomputed.tasks)
 }
 
 /// Encode without replay so corruption tests can exercise the verifier.

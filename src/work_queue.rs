@@ -9,6 +9,7 @@ mod planner_publication;
 mod portfolio;
 mod terminal;
 pub(crate) use portfolio::*;
+pub(crate) use terminal::sensor_receipt_path;
 
 pub(crate) fn proof_task_artifact(
     plan: FocusedProofPlan,

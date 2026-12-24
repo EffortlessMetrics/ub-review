@@ -63,6 +63,47 @@ A follow-up with neither candidates nor receipts adds no round.
 A later model request cannot replace a prior impact round. `missing_receipt_ids` lists references without a final receipt.
 The compatibility portfolio, scheduler and gate keep their existing roles.
 
+## Count physical work once
+
+For a completed `run`, start with `review/execution_accounting.json` and
+check the admitted `revision`. The v1 scope is
+`sensor_attempts_and_proof_commands_v1`. This shadow report joins the
+replayed TaskLedger, all planned sensor statuses and every command in
+the terminal portfolio. Standalone worker packets have a separate
+lifecycle. This report cannot schedule work, satisfy a Required check
+or grant posting or merge authority.
+
+- Count `process_started` entries for physical execution. A sensor task
+  can supervise several subprocesses. A proof has one task per command
+  side. A red/green pair can account for two processes while the portfolio
+  contains one receipt with several consumers.
+- Read `state` and `terminal_reason` for the lifecycle decision. A tool
+  missing at setup has a status receipt and no process. Declined work
+  can have a skipped observation while `receipt_reference` remains null.
+  A consumer grouped into another request adds no execution.
+- The `observation` preserves the source status, reason, exit code, timeout
+  flag and `duration_ms`. The ledger's `process_ms` measures the observed
+  process interval separately. These clocks can differ. A proof joins by
+  its exact zero-based receipt and command indices, including its side
+  and aggregate result.
+- `authority` on each entry comes from the ledger's explicit requirement
+  and value metadata. Required and gate-critical map to Required. Optional
+  claim-directed, advisory and telemetry consumers map to Detective,
+  Advisory and Diagnostic respectively. A failed process alone says
+  nothing about the gate result.
+- Check `source_sha256` against the original artifact bytes. The producer
+  binds executed sensor receipts during their current attempts and proof
+  bytes at aggregate publication. An absent, contradictory or stale join
+  leaves the terminal record unavailable. Preserve ledger diagnostics.
+  A new plan, proof publication or ledger write invalidates the old marker.
+
+`review/fill-ledger.json` covers optional investment and planner skips.
+Its new `investment_scope` is `optional_investment_v1`. The prior
+`catalog_scope` remains a compatibility field. Older packets without
+terminal accounting cannot establish a complete count. Use the
+[reconciliation work](https://github.com/EffortlessMetrics/ub-review/issues/1311)
+to check independent cross-artifact agreement.
+
 ## Packet layout
 
 ```text
@@ -136,6 +177,7 @@ target/ub-review/
     proof_portfolio.json
     proof_portfolio_plan.json
     proof_portfolio_terminal.json
+    execution_accounting.json
     proof_receipts.json
     proof_plan.md
     receipt_routes.json

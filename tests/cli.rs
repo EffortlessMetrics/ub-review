@@ -9962,3 +9962,107 @@ required = true
     assert_ne!(gate["gate_result"], "pass");
     Ok(())
 }
+
+#[test]
+fn terminal_execution_accounts_for_both_proof_sides_once_across_reused_runs() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    run_required_impact_fixture(
+        root,
+        "gh-runner-full",
+        "cargo test --locked --package impact-fixture --test smoke",
+        "focused-test",
+    )?;
+    let packet = root.join("packet");
+    let review = packet.join("review");
+    let accounting_path = review.join("execution_accounting.json");
+    let accounting = read_json(&accounting_path)?;
+    let snapshot = read_json(&review.join("task_ledger_snapshot.json"))?;
+    let portfolio = read_json(&review.join("proof_portfolio_terminal.json"))?;
+    assert_eq!(accounting["schema"], "ub-review.execution_accounting.v1");
+    assert_eq!(accounting["authority"], "shadow-only");
+    assert_eq!(accounting["revision"], snapshot["revision"]);
+    assert_eq!(accounting["revision"], portfolio["revision"]);
+    let entries = json_array_field(&accounting, "tasks")?;
+    let events = json_array_field(&snapshot, "tasks")?;
+    assert_eq!(entries.len(), events.len());
+    assert_eq!(
+        accounting["physical_executions"],
+        events
+            .iter()
+            .filter(|row| !row["timing"]["process_started_at"].is_null())
+            .count()
+    );
+    for (entry, event) in entries.iter().zip(events) {
+        assert_eq!(entry["task_id"], event["id"]);
+        assert_eq!(entry["state"], event["state"]);
+        assert_eq!(entry["revision_digest"], event["revision_digest"]);
+        assert_eq!(entry["process_ms"], event["timing"]["process_ms"]);
+        assert_eq!(
+            entry["receipt_reference"],
+            event["receipt"]["Created"]["reference"]
+        );
+        if event["source"] == "Sensor" {
+            let status = read_json(&packet.join(json_str_field(&entry["observation"], "path")?))?;
+            for key in ["status", "reason", "duration_ms", "exit_code", "timed_out"] {
+                assert_eq!(entry["observation"][key], status[key]);
+            }
+        }
+    }
+    let proofs = read_json(&review.join("proof_receipts.json"))?;
+    let aggregate = &proofs[0];
+    assert_eq!(aggregate["result"], "discriminating");
+    assert_eq!(json_array_field(&portfolio, "receipts")?.len(), 1);
+    let physical: Vec<_> = entries
+        .iter()
+        .filter(|row| row["process_started"] == true && row["observation"]["proof"].is_object())
+        .collect();
+    assert_eq!(physical.len(), 2);
+    for (i, command) in json_array_field(aggregate, "commands")?.iter().enumerate() {
+        let row = physical
+            .iter()
+            .find(|v| {
+                v["receipt_reference"] == format!("review/proof_receipts.json#/0/commands/{i}")
+            })
+            .context("missing physical proof side")?;
+        assert_eq!(row["authority"], "Required");
+        let evidence = &row["observation"];
+        assert_eq!(evidence["proof"]["receipt_id"], aggregate["id"]);
+        assert_eq!(evidence["proof"]["side"], command["side"]);
+        assert_eq!(evidence["proof"]["result"], aggregate["result"]);
+        for key in ["status", "reason", "duration_ms", "exit_code", "timed_out"] {
+            assert_eq!(evidence[key], command[key]);
+        }
+    }
+    assert_eq!(fs::read_to_string(root.join("test-processes"))?, "42\n41\n");
+
+    let repo = root.join("repo");
+    write_file(
+        &repo.join("src/lib.rs"),
+        "pub fn answer() -> usize { 43 }\n",
+    )?;
+    run(&repo, "git", &["commit", "-am", "next exact head"])?;
+    let config = root.join("config.toml");
+    let original = fs::read_to_string(&config)?;
+    let (without_required, _) = original
+        .split_once("[[proof.required]]")
+        .context("proof policy")?;
+    write_file(&config, without_required)?;
+    run_impact_fixture_with_config(root, &config)?;
+    let next = read_json(&accounting_path)?;
+    assert_ne!(next["revision"], accounting["revision"]);
+    assert_eq!(
+        next["revision"],
+        read_json(&review.join("task_ledger_snapshot.json"))?["revision"]
+    );
+    assert!(
+        json_array_field(&next, "tasks")?
+            .iter()
+            .all(
+                |entry| entry["revision_digest"] == next["revision"]["digest"]
+                    && entry["observation"]["proof"]["receipt_id"] != aggregate["id"]
+            )
+    );
+    Ok(())
+}

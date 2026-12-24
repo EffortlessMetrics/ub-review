@@ -3600,6 +3600,24 @@ def require_fill_ledger(root: pathlib.Path) -> None:
     require_non_empty_string_value(ledger.get("run_id"), "fill-ledger.json run_id")
     if ledger.get("catalog_scope") != "executed_work_queue_v1":
         fail(f"fill-ledger.json catalog_scope invalid: {ledger.get('catalog_scope')!r}")
+    # Keep older v1 telemetry readable. New runs explicitly mark the
+    # narrower investment scope and pair it with a terminal generation.
+    accounting_path = root / "review/execution_accounting.json"
+    if "investment_scope" in ledger or accounting_path.exists() or accounting_path.is_symlink():
+        if ledger.get("investment_scope") != "optional_investment_v1":
+            fail("fill-ledger.json investment_scope invalid")
+        if accounting_path.is_symlink() or not accounting_path.is_file():
+            fail("missing terminal execution accounting")
+        accounting = load_json(accounting_path)
+        if (not isinstance(accounting, dict)
+                or accounting.get("schema") != "ub-review.execution_accounting.v1"
+                or accounting.get("scope") != "sensor_attempts_and_proof_commands_v1"
+                or accounting.get("authority") != "shadow-only"):
+            fail("invalid terminal execution accounting scope")
+        binding = load_revision_binding(root)
+        if binding is None:
+            fail("terminal execution accounting lacks revision admission")
+        require_joined_revision(accounting.get("revision"), "execution accounting", binding)
     source_artifacts = ledger.get("source_artifacts")
     if not isinstance(source_artifacts, list) or not source_artifacts:
         fail("fill-ledger.json source_artifacts is not a non-empty array")
@@ -13539,6 +13557,16 @@ def self_test_fill_ledger_contract() -> None:
         write_self_test_json(root / "review/fill-ledger.json", ledger)
         return root
 
+    expect_self_test_failure(
+        "fill ledger misstates execution scope",
+        "investment_scope invalid",
+        lambda: require_fill_ledger(write_valid_root({"investment_scope": "all"})),
+    )
+    expect_self_test_failure(
+        "fill ledger without terminal generation",
+        "missing terminal execution accounting",
+        lambda: require_fill_ledger(write_valid_root({"investment_scope": "optional_investment_v1"})),
+    )
     require_fill_ledger(write_valid_root())
     expect_self_test_failure(
         "fill ledger schema drift",

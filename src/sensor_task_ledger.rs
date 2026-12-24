@@ -4,7 +4,8 @@
 //! reorder, deduplicate, admit, or execute work. The caller-owned monotonic
 //! epoch and the existing status receipt remain the execution authorities.
 
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
@@ -37,7 +38,14 @@ pub(crate) struct TaskLedgerRecorder {
 struct TaskLedgerRecorderInner {
     revision: RevisionRef,
     run_started: Instant,
-    inputs: Mutex<Vec<TaskLedgerInput>>,
+    recording: Mutex<Recording>,
+}
+
+#[derive(Default)]
+struct Recording {
+    inputs: Vec<TaskLedgerInput>,
+    receipt_sha256: BTreeMap<String, String>,
+    sealed: bool,
 }
 
 impl TaskLedgerRecorder {
@@ -49,7 +57,7 @@ impl TaskLedgerRecorder {
             inner: Arc::new(TaskLedgerRecorderInner {
                 revision: revision.clone(),
                 run_started: *run_started,
-                inputs: Mutex::new(Vec::new()),
+                recording: Mutex::new(Recording::default()),
             }),
         })
     }
@@ -65,13 +73,38 @@ impl TaskLedgerRecorder {
         Ok(MonotonicInstant::from_millis(elapsed))
     }
 
-    pub(crate) fn append(&self, events: impl IntoIterator<Item = TaskLedgerInput>) -> Result<()> {
+    fn recording(&self) -> Result<MutexGuard<'_, Recording>> {
         self.inner
-            .inputs
+            .recording
             .lock()
-            .map_err(|_| anyhow::anyhow!("task-ledger recorder mutex poisoned"))?
-            .extend(events);
+            .map_err(|_| anyhow::anyhow!("task-ledger recorder mutex poisoned"))
+    }
+
+    pub(crate) fn append(&self, events: impl IntoIterator<Item = TaskLedgerInput>) -> Result<()> {
+        let mut state = self.recording()?;
+        ensure!(!state.sealed, "task event after terminal accounting");
+        state.inputs.extend(events);
         Ok(())
+    }
+
+    /// Bind receipt bytes when the runner validates the current attempt.
+    /// A later reread alone cannot identify which run produced a status.
+    pub(crate) fn observe_receipt(&self, path: String, digest: String) -> Result<()> {
+        let mut state = self.recording()?;
+        ensure!(!state.sealed, "receipt after terminal accounting");
+        ensure!(
+            !state.receipt_sha256.contains_key(&path),
+            "duplicate receipt {path}"
+        );
+        state.receipt_sha256.insert(path, digest);
+        Ok(())
+    }
+
+    pub(crate) fn seal(&self) -> Result<BTreeMap<String, String>> {
+        let mut state = self.recording()?;
+        ensure!(!state.sealed, "task recorder already sealed");
+        state.sealed = true;
+        Ok(std::mem::take(&mut state.receipt_sha256))
     }
 
     /// Append one event without making adapters rebuild the input envelope.
@@ -83,12 +116,8 @@ impl TaskLedgerRecorder {
     }
 
     pub(crate) fn write_artifacts(&self, out: &std::path::Path) -> Result<()> {
-        let inputs = self
-            .inner
-            .inputs
-            .lock()
-            .map_err(|_| anyhow::anyhow!("task-ledger recorder mutex poisoned"))?
-            .clone();
+        crate::execution_accounting::clear(out)?;
+        let inputs = self.recording()?.inputs.clone();
         if inputs.is_empty() {
             return remove_task_ledger_artifacts(out);
         }
@@ -97,12 +126,7 @@ impl TaskLedgerRecorder {
 
     #[cfg(test)]
     pub(crate) fn inputs(&self) -> Result<Vec<TaskLedgerInput>> {
-        Ok(self
-            .inner
-            .inputs
-            .lock()
-            .map_err(|_| anyhow::anyhow!("task-ledger recorder mutex poisoned"))?
-            .clone())
+        Ok(self.recording()?.inputs.clone())
     }
 }
 
@@ -334,7 +358,7 @@ fn receipt_event(
     Ok(input(&task_id, event))
 }
 
-fn sensor_receipt_reference(sensor: &SensorPlan) -> String {
+pub(crate) fn sensor_receipt_reference(sensor: &SensorPlan) -> String {
     format!("sensors/{}/ub-review-sensor-status.json", sensor.id)
 }
 
