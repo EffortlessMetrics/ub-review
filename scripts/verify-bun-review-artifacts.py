@@ -1997,7 +1997,7 @@ def _require_revision_ref(value, label: str) -> None:
         or any(c not in "0123456789abcdef" for c in digest)
     ):
         fail(f"{label} revision digest must be 64 lowercase hex chars")
-    if value.get("semantics") not in {"candidate_head", "merge_result"}:
+    if value.get("semantics") not in {"candidate_head", "merge_result", "merge_group"}:
         fail(f"{label} revision semantics is invalid: {value.get('semantics')!r}")
     commit = value.get("reviewed_commit")
     if not isinstance(commit, str) or len(commit) not in (40, 64):
@@ -2007,7 +2007,7 @@ def _require_revision_ref(value, label: str) -> None:
 REVISION_ADMISSION_SCHEMA = "ub-review.revision_admission.v1"
 _REVISION_CANONICAL_VERSION = "ub-review.revision-identity.v1"
 _REVISION_DIGEST_DOMAIN = b"ub-review.revision-identity.digest.v1"
-_REVISION_SEMANTICS = {"candidate_head", "merge_result"}
+_REVISION_SEMANTICS = {"candidate_head", "merge_result", "merge_group"}
 
 
 def _canonical_revision_sides(canonical: str) -> tuple[str, str, str]:
@@ -2051,6 +2051,11 @@ def _canonical_revision_sides(canonical: str) -> tuple[str, str, str]:
             fail("[semantics_mismatch] candidate identity must review its head")
     elif values["reviewed"] != values["merge"]:
         fail("[semantics_mismatch] merge identity must review its merge")
+    elif semantics == "merge_group" and (
+        values["reviewed"] != values["head"]
+        or values["base"].partition(" ")[0] == values["reviewed"].partition(" ")[0]
+    ):
+        fail("[semantics_mismatch] merge group must bind distinct B and exact G")
     return semantics, values["head"].partition(" ")[0], values["reviewed"].partition(" ")[0]
 
 
@@ -2090,6 +2095,10 @@ def load_revision_binding(root: pathlib.Path) -> "dict | None":
     # Older candidate packets can omit the redundant PR label. A merge
     # always needs a distinct field naming the head used for delivery.
     pr_head = admission.get("pr_head_commit")
+    if semantics == "merge_group" and (
+        pr_head is not None or admission.get("worktree_dirty") is not False
+    ):
+        fail("[semantics_mismatch] merge group cannot substitute a PR head or dirty revision")
     if pr_head != head and (pr_head is not None or semantics == "merge_result"):
         fail("[stale_revision] revision-admission pr_head_commit differs from canonical head")
     return {"digest": claimed, "semantics": semantics, "reviewed_commit": reviewed}
@@ -16435,6 +16444,33 @@ def self_test_revision_binding_enforcement() -> None:
             )
         ),
     )
+
+    group = base_root(claimed=digest_a)
+    admission_path = group / "input/revision-admission.json"
+    admission = load_json(admission_path)
+    group_canonical = canonical().replace("semantics=candidate_head", "semantics=merge_group").replace(
+        "merge=-", "merge=" + "3" * 40 + " " + "4" * 40
+    )
+    admission.update(identity_canonical=group_canonical,
+                     identity_digest=_recompute_identity_digest(group_canonical),
+                     semantics="merge_group", pr_head_commit=None, worktree_dirty=False)
+    write_self_test_json(admission_path, admission)
+    binding = load_revision_binding(group)
+    if binding["semantics"] != "merge_group" or binding["reviewed_commit"] != commit:
+        fail("merge-group binding lost the actual G semantics")
+    require_joined_revision(binding, "native group", binding)
+    for label, change in (
+        ("invented PR head", {"pr_head_commit": "5" * 40}),
+        ("G mislabeled as PR head", {"pr_head_commit": commit}),
+        ("dirty G", {"worktree_dirty": True}),
+        ("relabeled H", {"semantics": "candidate_head"}),
+    ):
+        write_self_test_json(admission_path, {**admission, **change})
+        expect_self_test_failure(label, "[semantics_mismatch]", lambda: load_revision_binding(group))
+    contradictory = group_canonical.replace("merge=" + "3" * 40, "merge=" + "5" * 40)
+    write_self_test_json(admission_path, {**admission, "identity_canonical": contradictory,
+                                        "identity_digest": _recompute_identity_digest(contradictory)})
+    expect_self_test_failure("contradictory G object", "[semantics_mismatch]", lambda: load_revision_binding(group))
 
 
 def _recompute_identity_digest(canonical: str) -> str:
