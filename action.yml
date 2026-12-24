@@ -782,6 +782,7 @@ runs:
           "${extra[@]}"
 
     - name: Post grouped PR review
+      id: post_review
       if: inputs.posting == 'review'
       shell: bash
       env:
@@ -839,6 +840,7 @@ runs:
       if: always()
       shell: bash
       env:
+        UB_REVIEW_POST_OUTCOME: ${{ steps.post_review.outcome }}
         UB_REVIEW_GATE_OUTCOME_PATH: ${{ inputs.out }}/review/gate_outcome.json
       run: |
         set -euo pipefail
@@ -866,6 +868,13 @@ runs:
         publication="$(read_field publication_result not_proven)"
         gate="$(read_field gate_result not_proven)"
         reasons="$(jq -c '.not_proven_reasons // []' "$UB_REVIEW_GATE_OUTCOME_PATH" 2>/dev/null || printf '[]')"
+        # A prior gate may survive if the new post step fails before reading
+        # the packet or if the current run skips posting entirely.
+        if [[ "$publication" == posted && ( "$UB_REVIEW_POST_OUTCOME" != success || "$(read_field delivery_result unknown)" != confirmed ) ]]; then
+          publication=not_proven
+          gate=not_proven
+          reasons="$(jq -c '.not_proven_reasons + ["publication: current post confirmation unavailable"]' "$UB_REVIEW_GATE_OUTCOME_PATH" 2>/dev/null || printf '["publication: current post confirmation unavailable"]')"
+        fi
         coverage="$(jq -c '.sensor_coverage // {}' "$UB_REVIEW_GATE_OUTCOME_PATH" 2>/dev/null || printf '{}')"
         {
           echo "gate-conclusion=$conclusion"

@@ -174,3 +174,229 @@ fn accepted_submit_without_http_response_keeps_remote_effect_unknown() -> Result
     assert!(!out.join("post-result.json").exists());
     Ok(())
 }
+
+#[test]
+fn publication_regression_grouped_requires_consistent_pending_and_submitted_evidence() -> Result<()>
+{
+    for case in [
+        "valid",
+        "wrong_pending_head",
+        "wrong_pending_state",
+        "wrong_body",
+        "pending_reply",
+        "wrong_parent_review",
+    ] {
+        let temp = tempfile::tempdir()?;
+        let args = delivery_args(temp.path(), "http://scripted");
+        write_json(
+            &temp.path().join("claim_graph.json"),
+            &graph_for("src/lib.rs", 12, "inline", HEAD),
+        )?;
+        let (mut review, _) = delivery_review();
+        let summary = !matches!(case, "pending_reply" | "wrong_parent_review");
+        if summary {
+            review.comments.clear();
+            review.body =
+                "## Test proof\n\n- This comparison requires the current head.".to_owned();
+        }
+        let payload = github_review_post_payload(&review)?;
+        let mut pending = serde_json::json!({"id":987,"state":"pending","commit_id":HEAD});
+        let mut submitted = serde_json::json!({"id":987,"state":"commented","body":review.body});
+        let mut listed = if summary {
+            serde_json::json!([])
+        } else {
+            returned("exact body")
+        };
+        match case {
+            "wrong_pending_head" => pending["commit_id"] = "a".repeat(40).into(),
+            "wrong_pending_state" => pending["state"] = "COMMENTED".into(),
+            "wrong_body" => submitted["body"] = "".into(),
+            "pending_reply" => listed[0]["in_reply_to_id"] = 321.into(),
+            "wrong_parent_review" => listed[0]["pull_request_review_id"] = 988.into(),
+            _ => {}
+        }
+        let head = serde_json::json!({"head":{"sha":HEAD}});
+        let mut transport = ScriptedTransport {
+            send_attempts: 0,
+            gets: VecDeque::from([head.clone(), listed, head]),
+            sends: VecDeque::from([
+                scripted_output(&pending.to_string(), true)?,
+                scripted_output(&submitted.to_string(), true)?,
+                scripted_output("{}", true)?,
+            ]),
+        };
+        let result = execute_pending_review_delivery_with_transport(
+            &args,
+            &review,
+            &payload,
+            &mut transport,
+        );
+        if case == "valid" {
+            let outcome = result?;
+            assert_eq!(outcome.response["state"], "commented");
+            assert_eq!(transport.sends.len(), 1);
+        } else {
+            let error = result
+                .err()
+                .with_context(|| format!("{case} was confirmed"))?;
+            let expected = match case {
+                "wrong_pending_head" => "stale_head",
+                "wrong_pending_state" => "remote_outcome_unknown",
+                "wrong_body" => "body_unconfirmed",
+                _ => "pending comment is a reply or belongs to another review",
+            };
+            assert_eq!(error.to_string(), expected, "{case}");
+            assert!(!args.out.join("delivery-retry-decisions.json").exists());
+            if case.starts_with("wrong_pending") {
+                assert_eq!(transport.sends.len(), 2);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn publication_regression_direct_replies_require_returned_location() -> Result<()> {
+    for case in [
+        "valid",
+        "wrong_line",
+        "wrong_path",
+        "wrong_side",
+        "invalid_review",
+    ] {
+        let (success, _, _) = direct_publication_case(case, false)?;
+        assert_eq!(success, case == "valid", "{case}");
+    }
+    Ok(())
+}
+
+#[test]
+fn publication_regression_reply_does_not_confirm_independent_summary() -> Result<()> {
+    for retry in [false, true] {
+        let (success, reason, _) = direct_publication_case("summary", retry)?;
+        assert!(!success);
+        assert_eq!(reason, "body_unconfirmed");
+    }
+    Ok(())
+}
+
+#[test]
+fn publication_regression_confirmed_reply_retains_physical_observation() -> Result<()> {
+    for (retry, source) in [(false, "new_reply"), (true, "current_comment")] {
+        let (success, _, rows) = direct_publication_case("valid", retry)?;
+        assert!(success);
+        assert_eq!(rows[0]["status"], "confirmed_current_head");
+        assert_eq!(
+            rows[0]["observation"],
+            serde_json::json!({"source":source,"comment_id":"456"})
+        );
+    }
+    Ok(())
+}
+
+fn direct_publication_case(case: &str, retry: bool) -> Result<(bool, String, serde_json::Value)> {
+    let temp = tempfile::tempdir()?;
+    let args = delivery_args(temp.path(), "http://scripted");
+    let mut graph = graph_for("src/lib.rs", 12, "reply", HEAD);
+    graph["topics"][0]["planned_thread_id"] = "123".into();
+    write_json(&temp.path().join("claim_graph.json"), &graph)?;
+    let (mut review, _) = delivery_review();
+    review.body = if case == "summary" {
+        "## Findings\n\n- exact body\n- Independently, protect the second boundary.".to_owned()
+    } else {
+        "- exact body".to_owned()
+    };
+    let payload = github_review_post_payload(&review)?;
+    let mut reply = serde_json::json!({"id":456,"commit_id":HEAD,"in_reply_to_id":123,
+        "path":"src/lib.rs","line":12,"side":"RIGHT","body":"exact body","pull_request_review_id":987});
+    match case {
+        "wrong_line" => reply["line"] = 13.into(),
+        "wrong_path" => reply["path"] = "src/other.rs".into(),
+        "wrong_side" => reply["side"] = "LEFT".into(),
+        "invalid_review" => reply["pull_request_review_id"] = 0.into(),
+        _ => {}
+    }
+    let mut listed = vec![serde_json::json!({"id":123,"commit_id":HEAD,
+        "path":"src/lib.rs","line":12,"side":"RIGHT","body":"prior finding"})];
+    if retry {
+        listed.push(reply.clone());
+    }
+    let head = serde_json::json!({"head":{"sha":HEAD}});
+    let mut transport = ScriptedTransport {
+        send_attempts: 0,
+        gets: VecDeque::from([head.clone(), listed.into(), head]),
+        sends: VecDeque::from([scripted_output(&reply.to_string(), true)?]),
+    };
+    let result =
+        execute_pending_review_delivery_with_transport(&args, &review, &payload, &mut transport);
+    assert_eq!(transport.sends.len(), usize::from(retry));
+    let path = args.out.join("delivery-retry-decisions.json");
+    let rows = if path.exists() {
+        serde_json::from_slice(&fs::read(path)?)?
+    } else {
+        serde_json::Value::Null
+    };
+    if case.starts_with("wrong_") {
+        assert_eq!(
+            result.as_ref().err().map(ToString::to_string).as_deref(),
+            Some("review comment reply 456 was returned for another location")
+        );
+        assert!(!args.out.join("delivery-reply-receipts.json").exists());
+    }
+    Ok((
+        result.is_ok(),
+        result.err().map(|e| e.to_string()).unwrap_or_default(),
+        rows,
+    ))
+}
+
+#[test]
+fn publication_regression_prior_reservation_cannot_assert_a_write_on_this_retry() -> Result<()> {
+    // Use a dedicated responder. A failed assertion must not poison other tests' mutex.
+    for after_write in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let (review, payload) = delivery_review();
+        let stale = FakeHttpResponse::new(
+            200,
+            serde_json::json!({"head":{"sha":"b".repeat(40)}}).to_string(),
+        );
+        let responses = if after_write {
+            let mut rows = successful_delivery_responses();
+            rows[3] = stale;
+            rows[4] = FakeHttpResponse::new(204, "");
+            rows
+        } else {
+            vec![stale]
+        };
+        let (api, server) = spawn_fake_delivery_api(responses)?;
+        let mut args = delivery_args(temp.path(), &api);
+        args.fail_on_post_error = false;
+        let out = args.out.clone();
+        native_publication_fixture(&args, &review)?;
+        let path = args.review_json.with_file_name("gate_outcome.json");
+        let gate: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let mut graph = graph_for("src/lib.rs", 12, "inline", HEAD);
+        graph["revision"] = gate["revision"].clone();
+        write_json(&temp.path().join("claim_graph.json"), &graph)?;
+        if !after_write {
+            reserve_delivery_attempt(&args, &api, "owner/repo", 42, HEAD, &payload)?;
+        }
+        crate::cmd_post(args)?;
+        let requests = server
+            .join()
+            .map_err(|_| anyhow::anyhow!("fake API panicked"))??;
+        assert_eq!(
+            requests.iter().filter(|r| r.0.starts_with("POST ")).count(),
+            usize::from(after_write)
+        );
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(out.join("post-error.json"))?)?;
+        assert_eq!(receipt["error_kind"], "stale_head");
+        let updated: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(
+            updated["delivery_attempt"],
+            if after_write { "attempted" } else { "blocked" }
+        );
+    }
+    Ok(())
+}

@@ -2,7 +2,9 @@
 
 [Issue #959](https://github.com/EffortlessMetrics/ub-review/issues/959) uses the
 existing #765 transaction and the [frozen #1317 repair](https://github.com/EffortlessMetrics/ub-review/pull/1317).
-The recovery controls come from #1370. This port keeps #1394 HTTP classification,
+The recovery controls come from #1370. The early reservation check and
+duplicate controls come from the unmerged [#1455](https://github.com/EffortlessMetrics/ub-review/pull/1455)
+for #1453 and #1471. This port keeps #1394 HTTP classification,
 #1433 write reservations, #1494 summary-only binding, #1602 merge delivery and
 #1708 canonical PR head validation. #960 owns the separate whole-run result.
 
@@ -20,6 +22,8 @@ the code, alters coverage, invokes a model or selects work during finalization.
 The compatibility projection `gate_result` is `not_proven` for failed or
 unproven publication. It otherwise reports the frozen code projection. The
 Action publishes these fields after post, including a tolerated failure.
+It requires a successful current post step and a confirmed delivery to
+report publication. A skipped or failed step cannot reuse a previous success.
 `gate-check` still enforces the legacy `conclusion`.
 
 | Observed evidence | publication_result | delivery_result | delivery_attempt |
@@ -58,14 +62,26 @@ using a fresh output directory is a safe automatic retry strategy.
    A missing response commit needs native head confirmation. An explicit
    response commit must match independently. Planned, confirmed, prepared and
    receipted comment counts must agree, including zero for summary-only reviews.
-   Replies require exact source threads. A single physical comment ID cannot
-   satisfy multiple planned comments.
+   Response bodies and pending state must match when supplied. Replies
+   require exact source threads and matching coordinates when supplied.
+   A single physical comment ID cannot satisfy multiple planned comments.
+   Two matches for the same delivery require reconciliation. A reply-only
+   request cannot confirm a separate summary. The result is
+   `body_unconfirmed` even if the reply itself succeeded.
 4. Reuse requires current remote reconciliation. A retained receipt must name
    the same physical comment. A reserved retry must match the API, repository,
-   PR, head and payload digest. A reserved inline submission also needs the
+   PR, head and payload digest before looking up comments. A missing receipt,
+   corrupt reservation or unresolved attempt cannot authorize another write.
+   Only a send during the current attempt counts as a write. A reserved
+   inline submission also needs the
    completed transaction. A reply observed without an earlier local attempt
    keeps the existing exact live-comment path.
-5. Persist the current `post-result.json` or `post-error.json`. Keep the
+5. Save the ordered plan identities and their distinct physical comment IDs
+   in `delivery-retry-decisions.json`. Each observation comes from either a
+   pending review, a new reply, or a current comment. Bind the raw bytes by
+   SHA-256 in the response. A summary-only submission binds the empty array.
+   The finalizer checks these retained bytes before confirming publication.
+6. Persist the current `post-result.json` or `post-error.json`. Keep the
    other file for diagnosis. `post-current.json` starts with a null receipt
    and then binds the current filename and raw SHA-256 to the revision, initial
    intent, PR head, repository and PR. Each file is staged and renamed
@@ -89,7 +105,7 @@ persistence, malformed IDs and a changed subject. These controls establish
 local application behavior. They cannot authenticate an external transport,
 authorize a write, or qualify an installed build or protected gate.
 
-The packet assumes one writer. The gate, review, skip and revision reads at
+The packet assumes one writer. Gate, review, skip, reservation, decisions and revision reads at
 the finalization boundary are capped at 1 MiB each. Concurrent replacement,
 including changes reverted between reads, and power-loss durability across a
 set of files are outside the contract. An older gate without the independent

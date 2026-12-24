@@ -66,6 +66,7 @@ fn accepted_submit_without_response_never_confirms_publication() -> Result<()> {
         let publication = native_publication_fixture(&args, &review)?;
         let mut transport = AcceptedSubmitTransport {
             scripted: ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head":{"sha":HEAD}}),
                     serde_json::json!([{
@@ -121,7 +122,7 @@ fn accepted_submit_without_response_never_confirms_publication() -> Result<()> {
             );
             assert!(!args.out.join("delivery-reconciliation.json").exists());
             assert!(!args.out.join("delivery-receipts.json").exists());
-            let receipt = build_post_error_receipt(&args, &error);
+            let receipt = build_post_error_receipt(&args, &error.context(WriteAttempted(true)));
             assert_eq!(receipt.failure_stage, "network_post");
             crate::post_command::write_post_receipt_and_finalize(
                 &args,

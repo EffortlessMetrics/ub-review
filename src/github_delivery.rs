@@ -73,7 +73,22 @@ trait DeliveryTransport {
     ) -> Result<HttpPostOutput>;
 }
 
-struct CurlDeliveryTransport;
+struct CurlDeliveryTransport {
+    attempted_write: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct WriteAttempted(pub(crate) bool);
+
+impl fmt::Display for WriteAttempted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0 {
+            "GitHub write attempted"
+        } else {
+            "no GitHub write attempted"
+        })
+    }
+}
 
 impl DeliveryTransport for CurlDeliveryTransport {
     fn fetch_json(&mut self, url: &str, token: &str) -> Result<serde_json::Value> {
@@ -88,6 +103,7 @@ impl DeliveryTransport for CurlDeliveryTransport {
         payload_path: &Path,
         headers: &[&str],
     ) -> Result<HttpPostOutput> {
+        self.attempted_write = true;
         run_curl_json_send(
             Path::new("."),
             method,
@@ -105,8 +121,11 @@ pub(crate) fn execute_pending_review_delivery(
     review: &GitHubReview,
     api_payload: &GitHubReviewPostPayload,
 ) -> Result<PendingReviewPostOutcome> {
-    let mut transport = CurlDeliveryTransport;
+    let mut transport = CurlDeliveryTransport {
+        attempted_write: false,
+    };
     execute_pending_review_delivery_with_transport(args, review, api_payload, &mut transport)
+        .with_context(|| WriteAttempted(transport.attempted_write))
 }
 
 fn execute_pending_review_delivery_with_transport(
@@ -150,6 +169,7 @@ fn execute_pending_review_delivery_with_transport(
         &expected_head,
         &current_head,
     )?;
+    validate_reserved_delivery_attempt(args, api, repo, pull_number, &expected_head, api_payload)?;
     let all_planned = build_planned_deliveries(review, &expected_head, claim_graph.as_ref())?;
     // Apply the existing transaction's identity admission before reply-only
     // and already-delivered branches can reconcile or count the plan.
@@ -176,27 +196,9 @@ fn execute_pending_review_delivery_with_transport(
         existing_comments.as_ref(),
         &expected_head,
     )?;
-    if !prior_confirmed.is_empty() && args.out.join("delivery-attempt.json").try_exists()? {
-        let frozen =
-            crate::post_command::publication_bytes(&args.out.join("delivery-attempt.json"));
-        let matched = frozen
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
-        if matched
-            != Some(delivery_attempt(
-                api,
-                repo,
-                pull_number,
-                &expected_head,
-                api_payload,
-            )?)
-        {
-            return Err(PublicationFailure("previous_attempt_unresolved", "preflight").into());
-        }
-    }
     let remaining = all_planned
         .iter()
-        .filter(|item| !prior_confirmed.iter().any(|confirmed| confirmed == *item))
+        .filter(|item| !prior_confirmed.contains_key(*item))
         .cloned()
         .collect::<Vec<_>>();
     let remaining_inline = remaining
@@ -209,7 +211,6 @@ fn execute_pending_review_delivery_with_transport(
         .filter(|item| item.action() == DeliveryAction::Reply)
         .cloned()
         .collect::<Vec<_>>();
-    let mut confirmed_for_body = prior_confirmed;
 
     // A reply has no pending-review container in the REST API. When a review
     // has no new inline comments, deliver the replies directly and retain the
@@ -239,18 +240,24 @@ fn execute_pending_review_delivery_with_transport(
             &expected_head,
             &rechecked_head,
         )?;
-        confirmed_for_body.extend(
-            replies
-                .iter()
-                .filter_map(|receipt| {
-                    all_planned.iter().find(|planned| {
-                        planned.claim_id() == receipt.claim_id
-                            && planned.source_thread_id() == Some(receipt.source_thread_id.as_str())
-                    })
-                })
-                .cloned(),
-        );
-        write_retry_decisions(args, &all_planned, &confirmed_for_body)?;
+        let confirmed = complete_observations(&all_planned, prior_confirmed, &[], &replies)?;
+        let decisions_sha256 = write_retry_decisions(args, &all_planned, &confirmed)?;
+        let residual =
+            body_after_confirmed_delivery(review, &api_payload.body, &all_planned, &all_planned)?;
+        if residual
+            .lines()
+            .map(str::trim)
+            .any(|line| !matches!(line, "" | "## Findings" | "## Confirmed findings"))
+        {
+            // The reply endpoint cannot submit an independent review body.
+            // Do not invent a second remote write or claim full delivery.
+            let stage = if replies.is_empty() {
+                "reconciliation"
+            } else {
+                "network_post"
+            };
+            return Err(PublicationFailure("body_unconfirmed", stage).into());
+        }
         let mut response = replies
             .last()
             .map(|receipt| serde_json::json!({"id": receipt.comment_id, "state": "commented"}))
@@ -264,7 +271,8 @@ fn execute_pending_review_delivery_with_transport(
                     "kind": "reconciled_comments",
                     "exact_head_sha": expected_head,
                     "planned_count": all_planned.len(),
-                    "confirmed_count": confirmed_for_body.len(),
+                    "confirmed_count": confirmed.len(),
+                    "decisions_sha256": decisions_sha256,
                 }),
             );
         return Ok(PendingReviewPostOutcome {
@@ -311,6 +319,18 @@ fn execute_pending_review_delivery_with_transport(
         )?;
         let pending_json = parse_success_json(&pending, "pending review creation")?;
         let created_review_id = json_identifier(&pending_json, "id", "pending review")?;
+        if pending_json
+            .get("commit_id")
+            .is_some_and(|commit| commit.as_str() != Some(&expected_head))
+        {
+            return Err(PublicationFailure("stale_head", "network_post").into());
+        }
+        if pending_json
+            .get("state")
+            .is_some_and(|state| !matches!(state.as_str(), Some("PENDING" | "pending")))
+        {
+            return Err(PublicationFailure("remote_outcome_unknown", "network_post").into());
+        }
         review_id = Some(created_review_id.clone());
         transaction.transition(DeliveryTransactionState::PendingReviewCreated)?;
         write_transaction(&args.out, &transaction)?;
@@ -323,6 +343,16 @@ fn execute_pending_review_delivery_with_transport(
             &args.out.join("delivery-pending-review-comments.json"),
             &listed,
         )?;
+        for row in listed.as_array().into_iter().flatten() {
+            ensure!(
+                row.get("in_reply_to_id")
+                    .is_none_or(serde_json::Value::is_null)
+                    && (row.get("pull_request_review_id").is_none()
+                        || json_identifier(row, "pull_request_review_id", "pending comment")?
+                            == created_review_id),
+                "pending comment is a reply or belongs to another review"
+            );
+        }
         let observed = observed_deliveries(&listed, &remaining_inline, &expected_head)?;
         let reconciliation = reconcile_deliveries(
             &expected_head,
@@ -382,21 +412,15 @@ fn execute_pending_review_delivery_with_transport(
                 .all(|reply| !pending_comment_ids.contains(&reply.comment_id)),
             "inline and reply deliveries reused one comment identity"
         );
-        confirmed_for_body.extend(
-            remaining_inline.iter().cloned().chain(
-                replies
-                    .iter()
-                    .filter_map(|receipt| {
-                        all_planned.iter().find(|planned| {
-                            planned.claim_id() == receipt.claim_id
-                                && planned.source_thread_id()
-                                    == Some(receipt.source_thread_id.as_str())
-                        })
-                    })
-                    .cloned(),
-            ),
-        );
-        write_retry_decisions(args, &all_planned, &confirmed_for_body)?;
+        let confirmed = complete_observations(
+            &all_planned,
+            prior_confirmed,
+            reconciliation_value["receipts"]
+                .as_array()
+                .context("inline receipt set missing")?,
+            &replies,
+        )?;
+        let confirmed_for_body = confirmed.keys().cloned().collect::<Vec<_>>();
 
         let rechecked_head = fetch_pull_head(transport, api, repo, pull_number, token)?;
         ensure_heads_match(
@@ -449,9 +473,16 @@ fn execute_pending_review_delivery_with_transport(
         {
             return Err(PublicationFailure("stale_head", "network_post").into());
         }
+        if response
+            .get("body")
+            .is_some_and(|body| body.as_str() != Some(submitted_body.as_str()))
+        {
+            return Err(PublicationFailure("body_unconfirmed", "network_post").into());
+        }
         if !matches!(response["state"].as_str(), Some("COMMENTED" | "commented")) {
             return Err(PublicationFailure("remote_outcome_unknown", "network_post").into());
         }
+        let decisions_sha256 = write_retry_decisions(args, &all_planned, &confirmed)?;
         response
             .as_object_mut()
             .ok_or_else(|| anyhow::anyhow!("delivery response must be an object"))?
@@ -461,7 +492,8 @@ fn execute_pending_review_delivery_with_transport(
                     "kind": "submitted_review",
                     "exact_head_sha": expected_head,
                     "planned_count": all_planned.len(),
-                    "confirmed_count": confirmed_for_body.len(),
+                    "confirmed_count": confirmed.len(),
+                    "decisions_sha256": decisions_sha256,
                 }),
             );
         transaction.transition(DeliveryTransactionState::ReceiptsPersisted)?;
@@ -537,6 +569,49 @@ fn delivery_attempt(
         "exact_head_sha": exact_head_sha,
         "payload_digest": sha256_hex(&serde_json::to_vec(payload)?),
     }))
+}
+
+// A prior write may have landed. Check the same target and entire payload
+// before looking for a reusable receipt, including a reply or changed summary.
+fn validate_reserved_delivery_attempt(
+    args: &PostArgs,
+    api: &str,
+    repo: &str,
+    pull_number: u64,
+    exact_head_sha: &str,
+    payload: &GitHubReviewPostPayload,
+) -> Result<()> {
+    let path = args.out.join("delivery-attempt.json");
+    let unreadable = || {
+        format!(
+            "read {}; reconcile the previous delivery attempt",
+            path.display()
+        )
+    };
+    let unresolved = || PublicationFailure("previous_attempt_unresolved", "preflight");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => return Err(anyhow::Error::new(unresolved()).context(unreadable())),
+        Err(error) => return Err(error).context(unresolved()).with_context(unreadable),
+    }
+    let bytes = crate::post_command::publication_bytes(&path)
+        .context(unresolved())
+        .with_context(unreadable)?;
+    let attempt: serde_json::Value = serde_json::from_slice(&bytes)
+        .context(unresolved())
+        .with_context(|| {
+            format!(
+                "parse {}; reconcile the previous delivery attempt",
+                path.display()
+            )
+        })?;
+    if attempt != delivery_attempt(api, repo, pull_number, exact_head_sha, payload)? {
+        return Err(anyhow::Error::new(unresolved()).context(
+            "reserved delivery payload or target differs; reconcile the previous delivery attempt",
+        ));
+    }
+    Ok(())
 }
 
 // Reserve before the first remote write, retaining even a partial reservation
@@ -878,8 +953,8 @@ fn build_planned_deliveries(
                 "reply" => {
                     let thread_id = topic
                         .get("planned_thread_id")
+                        .filter(|value| positive_delivery_id(value).is_some())
                         .and_then(serde_json::Value::as_str)
-                        .filter(|value| value.parse::<u64>().is_ok_and(|id| id > 0))
                         .ok_or_else(|| {
                             anyhow::anyhow!("reply delivery plan has no current source thread")
                         })?;
@@ -947,14 +1022,66 @@ fn fetch_pull_review_comments(
     Ok(serde_json::Value::Array(comments))
 }
 
+#[derive(Clone, Debug, Serialize)]
+struct DeliveryObservation {
+    source: &'static str,
+    comment_id: String,
+}
+
+type Confirmations = BTreeMap<PlannedDelivery, DeliveryObservation>;
+
+/// Join by the complete planned identity. Claim + thread alone can alias two
+/// deliveries. Count a physical GitHub comment only once across all sources.
+fn complete_observations(
+    planned: &[PlannedDelivery],
+    mut confirmed: Confirmations,
+    inline: &[serde_json::Value],
+    replies: &[ReplyDeliveryReceipt],
+) -> Result<Confirmations> {
+    let reply_rows = replies
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    for (rows, source) in [
+        (inline, "pending_review"),
+        (reply_rows.as_slice(), "new_reply"),
+    ] {
+        for row in rows {
+            let item: PlannedDelivery = serde_json::from_value(row.clone())?;
+            ensure!(
+                row["exact_head_sha"] == row["confirmed_head_sha"],
+                "receipt confirmation head mismatch"
+            );
+            let observation = DeliveryObservation {
+                source,
+                comment_id: json_identifier(row, "comment_id", "delivery receipt")?,
+            };
+            ensure!(
+                confirmed.insert(item, observation).is_none(),
+                "duplicate confirmed delivery identity"
+            );
+        }
+    }
+    ensure!(
+        confirmed.len() == planned.len() && planned.iter().all(|item| confirmed.contains_key(item)),
+        "incomplete physical delivery identity set"
+    );
+    let ids: BTreeSet<_> = confirmed.values().map(|item| &item.comment_id).collect();
+    ensure!(
+        ids.len() == confirmed.len(),
+        "physical comment identity reused across deliveries"
+    );
+    Ok(confirmed)
+}
+
 fn prior_confirmed_deliveries(
     args: &PostArgs,
     planned: &[PlannedDelivery],
     current_comments: Option<&serde_json::Value>,
     exact_head_sha: &str,
-) -> Result<Vec<PlannedDelivery>> {
+) -> Result<Confirmations> {
     let Some(current_comments) = current_comments else {
-        return Ok(Vec::new());
+        return Ok(Confirmations::new());
     };
     let items = current_comments
         .as_array()
@@ -990,7 +1117,7 @@ fn prior_confirmed_deliveries(
     } else {
         true
     };
-    let mut confirmed = Vec::new();
+    let mut confirmed = Confirmations::new();
     let mut confirmed_comment_ids = BTreeSet::new();
     for item in planned {
         let identity = serde_json::to_value(item)?;
@@ -1000,10 +1127,10 @@ fn prior_confirmed_deliveries(
         let Some(current) = matches.next() else {
             continue;
         };
-        ensure!(
-            matches.next().is_none(),
-            "multiple current comments match one planned delivery"
-        );
+        if matches.next().is_some() {
+            return Err(anyhow::Error::new(PublicationFailure("previous_attempt_unresolved", "reconciliation"))
+                .context(format!("multiple current GitHub comments match planned delivery {}; reconcile the previous delivery attempt", item.claim_id())));
+        }
         let comment_id = json_identifier(current, "id", "confirmed current review comment")?;
         let receipt_match = receipts.iter().any(|receipt| {
             receipt.get("exact_head_sha") == identity.get("exact_head_sha")
@@ -1020,6 +1147,13 @@ fn prior_confirmed_deliveries(
                     .get("comment_id")
                     .and_then(serde_json::Value::as_str)
                     == Some(comment_id.as_str())
+                && current.get("pull_request_review_id").is_none_or(|value| {
+                    positive_delivery_id(value).is_some_and(|id| {
+                        receipt
+                            .get("review_id")
+                            .is_none_or(|review| positive_delivery_id(review) == Some(id))
+                    })
+                })
                 && match item.action() {
                     DeliveryAction::Reply => receipt["schema"] == REPLY_DELIVERY_RECEIPT_SCHEMA,
                     DeliveryAction::Inline => {
@@ -1033,10 +1167,16 @@ fn prior_confirmed_deliveries(
             || (item.action() == DeliveryAction::Reply && !reserved_attempt)
         {
             ensure!(
-                confirmed_comment_ids.insert(comment_id),
+                confirmed_comment_ids.insert(comment_id.clone()),
                 "one current comment identity cannot confirm multiple planned deliveries"
             );
-            confirmed.push(item.clone());
+            confirmed.insert(
+                item.clone(),
+                DeliveryObservation {
+                    source: "current_comment",
+                    comment_id,
+                },
+            );
         }
     }
     Ok(confirmed)
@@ -1193,6 +1333,22 @@ fn execute_reply_deliveries(
             "review comment reply {} was returned for another head",
             comment_id
         );
+        let (path, line, side) = planned.location();
+        ensure!(
+            response
+                .get("path")
+                .is_none_or(|v| v.as_str() == Some(path))
+                && response
+                    .get("line")
+                    .is_none_or(|v| v.as_u64() == Some(u64::from(line)))
+                && response
+                    .get("side")
+                    .is_none_or(|v| v.as_str() == Some(side)),
+            "review comment reply {comment_id} was returned for another location"
+        );
+        if response.get("pull_request_review_id").is_some() {
+            json_identifier(&response, "pull_request_review_id", "review comment reply")?;
+        }
         let response_source_thread = response.get("in_reply_to_id").and_then(|value| {
             value
                 .as_u64()
@@ -1241,21 +1397,22 @@ fn execute_reply_deliveries(
 fn write_retry_decisions(
     args: &PostArgs,
     planned: &[PlannedDelivery],
-    confirmed: &[PlannedDelivery],
-) -> Result<()> {
+    confirmed: &Confirmations,
+) -> Result<String> {
     let decisions = planned
         .iter()
         .map(|item| {
             serde_json::json!({
                 "identity": item,
-                "status": if confirmed.iter().any(|candidate| candidate == item) { "confirmed_current_head" } else { "unconfirmed" },
+                "observation": confirmed.get(item),
+                "status": if confirmed.contains_key(item) { "confirmed_current_head" } else { "unconfirmed" },
             })
         })
         .collect::<Vec<_>>();
-    write_json(
-        &args.out.join("delivery-retry-decisions.json"),
-        &serde_json::Value::Array(decisions),
-    )
+    let bytes = serde_json::to_vec_pretty(&decisions)?;
+    fs::create_dir_all(&args.out)?;
+    fs::write(args.out.join("delivery-retry-decisions.json"), &bytes)?;
+    Ok(sha256_hex(&bytes))
 }
 
 fn remove_one_confirmed_body_surface(body: &str, comment: &str) -> String {
@@ -1552,6 +1709,9 @@ mod tests {
     #[path = "github_delivery_recovery_tests.rs"]
     mod recovery_tests;
 
+    #[path = "reservation_tests.rs"]
+    mod reservation_tests;
+
     fn planned() -> Result<PlannedDelivery> {
         let body = "exact body";
         PlannedDelivery::new(
@@ -1752,7 +1912,7 @@ mod tests {
         };
         let review = GitHubReview {
             event: "COMMENT".to_owned(),
-            body: "review body".to_owned(),
+            body: "- exact body".to_owned(),
             comments: vec![comment.clone()],
         };
         let payload = GitHubReviewPostPayload {
@@ -1798,6 +1958,7 @@ mod tests {
     struct ScriptedTransport {
         gets: VecDeque<serde_json::Value>,
         sends: VecDeque<HttpPostOutput>,
+        send_attempts: usize,
     }
 
     impl DeliveryTransport for ScriptedTransport {
@@ -1815,10 +1976,30 @@ mod tests {
             _payload_path: &Path,
             _headers: &[&str],
         ) -> Result<HttpPostOutput> {
+            self.send_attempts += 1;
             self.sends
                 .pop_front()
                 .ok_or_else(|| anyhow::anyhow!("scripted send exhausted"))
         }
+    }
+
+    #[test]
+    fn scripted_transport_counts_exhausted_send_attempts() -> Result<()> {
+        let mut transport = ScriptedTransport {
+            gets: VecDeque::new(),
+            sends: VecDeque::new(),
+            send_attempts: 0,
+        };
+        for expected in [1, 2] {
+            let error = transport
+                .send_json("POST", "http://scripted", "token", Path::new("unused"), &[])
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("exhausted send unexpectedly succeeded"))?;
+            ensure!(error.to_string() == "scripted send exhausted");
+            ensure!(transport.sends.is_empty());
+            ensure!(transport.send_attempts == expected);
+        }
+        Ok(())
     }
 
     fn command_status(success: bool) -> Result<std::process::ExitStatus> {
@@ -1990,6 +2171,7 @@ mod tests {
                 )?;
             }
             let mut scripted = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head": {"sha": if matches!(case, "stale" | "summary_stale") { &merge } else { HEAD }}}),
                     serde_json::json!({"sha": merge, "tree": {"sha": if case == "wrong_tree" { &base_tree } else { &merge_tree }},
@@ -2360,6 +2542,7 @@ mod tests {
             }
             let payload = github_review_post_payload(&review)?;
             let mut transport = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head": {"sha": HEAD}}),
                     serde_json::json!([]),
@@ -2436,6 +2619,7 @@ mod tests {
         });
         write_json(&temp.path().join("claim_graph.json"), &graph)?;
         let mut transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([serde_json::json!({"head": {"sha": HEAD}})]),
             sends: VecDeque::from([scripted_output(r#"{"id":987}"#, true)?]),
         };
@@ -2482,6 +2666,7 @@ mod tests {
             let (review, payload) = delivery_review();
             let make_transport = || -> Result<ScriptedTransport> {
                 Ok(ScriptedTransport {
+                    send_attempts: 0,
                     gets: VecDeque::from([
                         serde_json::json!({"head": {"sha": HEAD}}),
                         returned("exact body"),
@@ -2557,6 +2742,7 @@ mod tests {
             review.comments.clear();
             payload.comments.clear();
             let mut first = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head": {"sha": HEAD}}),
                     serde_json::json!([]),
@@ -2576,6 +2762,7 @@ mod tests {
                 fs::create_dir_all(args.out.join("delivery-attempt.json"))?;
             }
             let mut retry = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head": {"sha": HEAD}}),
                     serde_json::json!([]),
@@ -2613,6 +2800,7 @@ mod tests {
             "commit_id": HEAD, "body": "prior finding"
         });
         let mut first = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([source.clone()]),
@@ -2625,6 +2813,7 @@ mod tests {
         );
         ensure!(!args.out.join("delivery-reply-receipts.json").exists());
         let mut retry = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([source, {
@@ -2654,6 +2843,7 @@ mod tests {
         )?;
         let (review, payload) = delivery_review();
         let mut transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([{
@@ -2779,7 +2969,8 @@ mod tests {
             outcome.response["delivery_confirmation"],
             serde_json::json!({
                 "kind":"submitted_review", "exact_head_sha":HEAD,
-                "planned_count":1, "confirmed_count":1
+                "planned_count":1, "confirmed_count":1,
+                "decisions_sha256":sha256_hex(&fs::read(args.out.join("delivery-retry-decisions.json"))?)
             })
         );
         ensure!(outcome.response["state"] == "commented");
@@ -3040,7 +3231,14 @@ mod tests {
         }
         let mut reply = graph_for("src/lib.rs", 12, "reply", HEAD);
         reply["topics"][0]["delivery"] = serde_json::json!("inline-candidate");
-        for thread in [None, Some(""), Some("   ")] {
+        for thread in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("+123"),
+            Some("0123"),
+        ] {
             if let Some(thread) = thread {
                 reply["topics"][0]["planned_thread_id"] = serde_json::json!(thread);
             } else {
@@ -3108,6 +3306,7 @@ mod tests {
         )?;
         let (review, payload) = delivery_review();
         let mut transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([{
@@ -3140,7 +3339,8 @@ mod tests {
             outcome.response["delivery_confirmation"],
             serde_json::json!({
                 "kind":"reconciled_comments", "exact_head_sha":HEAD,
-                "planned_count":1, "confirmed_count":1
+                "planned_count":1, "confirmed_count":1,
+                "decisions_sha256":sha256_hex(&fs::read(args.out.join("delivery-retry-decisions.json"))?)
             })
         );
         ensure!(outcome.response["id"] == "456");
@@ -3168,6 +3368,7 @@ mod tests {
             )?;
             let (review, payload) = delivery_review();
             let mut transport = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head":{"sha":HEAD}}),
                     serde_json::json!([{"id":123,"path":"src/lib.rs","line":12,"side":"RIGHT","commit_id":HEAD,"body":"exact body"}]),
@@ -3248,6 +3449,7 @@ mod tests {
             second_payload.body = "[tests] second body".to_owned();
             payload.comments.push(second_payload);
             let mut transport = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head":{"sha":HEAD}}),
                     serde_json::json!([
@@ -3302,6 +3504,7 @@ mod tests {
             )?;
             let (review, payload) = delivery_review();
             let mut transport = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head":{"sha":HEAD}}),
                     serde_json::json!([
@@ -3367,6 +3570,7 @@ mod tests {
                 .parse::<u64>()
                 .map_or_else(|_| serde_json::json!(thread_id), |id| serde_json::json!(id));
             let mut transport = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head":{"sha":HEAD}}),
                     serde_json::json!([{"id":456,"path":"src/lib.rs","line":12,"side":"RIGHT","commit_id":HEAD,"body":"exact body","in_reply_to_id":parent_id}]),
@@ -3418,6 +3622,7 @@ mod tests {
                 payload.comments.push(payload.comments[0].clone());
             }
             let mut transport = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head":{"sha":HEAD}}),
                     serde_json::json!([{"id":456,"path":"src/lib.rs","line":12,"side":"RIGHT","commit_id":HEAD,"body":"exact body","in_reply_to_id":123}]),
@@ -3476,6 +3681,7 @@ mod tests {
             second_payload.body = "[tests] second body".to_owned();
             payload.comments.push(second_payload);
             let mut transport = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head":{"sha":HEAD}}),
                     serde_json::json!([
@@ -3549,6 +3755,7 @@ mod tests {
             second_payload.body = "[tests] second body".to_owned();
             payload.comments.push(second_payload);
             let mut transport = ScriptedTransport {
+                send_attempts: 0,
                 gets: VecDeque::from([
                     serde_json::json!({"head":{"sha":HEAD}}),
                     serde_json::json!([{"id":123,"path":"src/lib.rs","line":13,"side":"RIGHT","commit_id":HEAD,"body":"prior finding"}]),
@@ -3579,9 +3786,10 @@ mod tests {
                 assert_eq!(
                     outcome.response["delivery_confirmation"],
                     serde_json::json!({
-                        "kind":"submitted_review", "exact_head_sha":HEAD,
-                        "planned_count":2, "confirmed_count":2
-                    })
+                            "kind":"submitted_review", "exact_head_sha":HEAD,
+                            "planned_count":2, "confirmed_count":2,
+                    "decisions_sha256":sha256_hex(&fs::read(args.out.join("delivery-retry-decisions.json"))?)
+                        })
                 );
                 confirm_native_publication(&args, &publication, &review, &outcome)?;
                 assert!(transport.gets.is_empty() && transport.sends.is_empty());
@@ -3613,6 +3821,7 @@ mod tests {
             r#"{{"id":456,"path":"src/lib.rs","line":12,"side":"RIGHT","commit_id":"{HEAD}","body":"exact body","in_reply_to_id":123}}"#
         );
         let mut first_transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([{
@@ -3636,6 +3845,7 @@ mod tests {
         ensure!(first_transport.gets.is_empty() && first_transport.sends.is_empty());
 
         let mut retry_transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([
@@ -3681,6 +3891,7 @@ mod tests {
             };
             write_json(&reservation_path, &changed)?;
             let mut rejected = ScriptedTransport {
+                send_attempts: 0,
                 gets: retry_transport.gets.clone(),
                 sends: VecDeque::from([scripted_output("{}", true)?]),
             };
@@ -3692,7 +3903,15 @@ mod tests {
             )
             .err()
             .context("different reservation was reused")?;
-            assert_eq!(error.to_string(), "previous_attempt_unresolved", "{field}");
+            assert_eq!(
+                error
+                    .downcast_ref::<PublicationFailure>()
+                    .map(|error| error.0),
+                Some("previous_attempt_unresolved"),
+                "{field}"
+            );
+            assert_eq!(rejected.gets.len(), 2);
+            assert_eq!(rejected.send_attempts, 0);
             assert_eq!(rejected.sends.len(), 1);
         }
         write_json(&reservation_path, &original)?;
@@ -3707,7 +3926,8 @@ mod tests {
             outcome.response["delivery_confirmation"],
             serde_json::json!({
                 "kind":"reconciled_comments", "exact_head_sha":HEAD,
-                "planned_count":1, "confirmed_count":1
+                "planned_count":1, "confirmed_count":1,
+                "decisions_sha256":sha256_hex(&fs::read(args.out.join("delivery-retry-decisions.json"))?)
             })
         );
         ensure!(outcome.response["state"] == "already_delivered");
@@ -3716,6 +3936,10 @@ mod tests {
             temp.path().join("review/delivery-retry-decisions.json"),
         )?)?;
         ensure!(decisions[0]["status"] == "confirmed_current_head");
+        assert_eq!(
+            decisions[0]["observation"],
+            serde_json::json!({"source":"current_comment","comment_id":"456"})
+        );
         Ok(())
     }
 
@@ -3740,6 +3964,7 @@ mod tests {
         )?;
         let (review, payload) = delivery_review();
         let mut transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([{
@@ -3791,6 +4016,7 @@ mod tests {
         )?;
         let (review, payload) = delivery_review();
         let mut transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([{
@@ -3851,6 +4077,7 @@ mod tests {
         )?;
         let (review, payload) = delivery_review();
         let mut transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::json!({"head": {"sha": HEAD}}),
                 serde_json::json!([{
@@ -4010,6 +4237,7 @@ mod tests {
             .map(|id| serde_json::json!({"id": id}))
             .collect::<Vec<_>>();
         let mut transport = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([
                 serde_json::Value::Array(first_page),
                 serde_json::json!([{"id": 100}]),
@@ -4026,6 +4254,7 @@ mod tests {
         ensure!(comments.as_array().is_some_and(|items| items.len() == 101));
         ensure!(transport.gets.is_empty());
         let mut malformed = ScriptedTransport {
+            send_attempts: 0,
             gets: VecDeque::from([serde_json::json!({"not": "an array"})]),
             sends: VecDeque::new(),
         };
@@ -4184,7 +4413,7 @@ mod tests {
         let review = review_with_comment("src/lib.rs", 12, "[tests] exact body");
         let graph = graph_for("src/lib.rs", 12, "inline", HEAD);
         let planned = build_planned_deliveries(&review, HEAD, Some(&graph))?;
-        write_retry_decisions(&args, &planned, &[])?;
+        write_retry_decisions(&args, &planned, &Confirmations::new())?;
         let decisions: serde_json::Value =
             serde_json::from_slice(&fs::read(args.out.join("delivery-retry-decisions.json"))?)?;
         ensure!(decisions.as_array().is_some_and(|items| items.len() == 1));
@@ -4426,15 +4655,31 @@ mod tests {
             observed_deliveries(&unexpected, std::slice::from_ref(&planned), HEAD).is_err(),
             "unexpected returned comment was accepted"
         );
-        let duplicate = serde_json::json!([
-            {"id": 42, "path": "src/lib.rs", "line": 12, "side": "RIGHT", "commit_id": HEAD, "body": "exact body"},
-            {"id": 42, "path": "src/lib.rs", "line": 12, "side": "RIGHT", "commit_id": HEAD, "body": "exact body"}
-        ]);
-        let observed = observed_deliveries(&duplicate, std::slice::from_ref(&planned), HEAD)?;
-        ensure!(
-            reconcile_deliveries(HEAD, "review-1", &[planned], &observed).is_err(),
-            "duplicate returned comment id was accepted"
-        );
+        for (second_id, expected_error) in [
+            (
+                42,
+                "duplicate GitHub comment id in returned delivery set: 42",
+            ),
+            (
+                43,
+                "duplicate planned delivery identity in returned delivery set",
+            ),
+        ] {
+            let duplicate = serde_json::json!([
+                {"id": 42, "path": "src/lib.rs", "line": 12, "side": "RIGHT", "commit_id": HEAD, "body": "exact body"},
+                {"id": second_id, "path": "src/lib.rs", "line": 12, "side": "RIGHT", "commit_id": HEAD, "body": "exact body"}
+            ]);
+            let observed = observed_deliveries(&duplicate, std::slice::from_ref(&planned), HEAD)?;
+            ensure!(observed.len() == 2);
+            let error =
+                reconcile_deliveries(HEAD, "review-1", std::slice::from_ref(&planned), &observed)
+                    .err()
+                    .ok_or_else(|| anyhow::anyhow!("duplicate semantic delivery was accepted"))?;
+            ensure!(
+                error.to_string() == expected_error,
+                "wrong duplicate rejection: {error:#}"
+            );
+        }
         Ok(())
     }
 }

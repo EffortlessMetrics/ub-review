@@ -10472,6 +10472,9 @@ fn action_exposes_publication_only_after_post_and_keeps_legacy_enforcement() -> 
     assert!(send.contains("--fail-on-post-error"));
     assert!(publish.contains("if: always()"));
     assert!(publish.contains("read_field publication_result not_proven"));
+    assert!(publish.contains("steps.post_review.outcome"));
+    assert!(publish.contains("read_field delivery_result unknown"));
+    assert!(publish.contains("publication=not_proven"));
     assert!(publish.contains("read_field conclusion missing"));
     assert!(enforce.contains("gate-check") && enforce.contains("--gate-outcome"));
     assert!(!enforce.contains("publication-result"));

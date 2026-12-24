@@ -93,3 +93,28 @@ fn current_success_overrides_retained_error_only_after_new_confirmation() -> Res
     }
     Ok(())
 }
+
+#[test]
+fn publication_regression_unreadable_replacement_invalidates_stale_success() -> Result<()> {
+    let (_temp, args) = fixture()?;
+    let first = snapshot(&args)?;
+    write_post_receipt_and_finalize(&args, Some(&first), "post-result.json", &success(&args))?;
+    assert_eq!(gate(&args)?["publication_result"], "posted");
+    let old = fs::read(args.out.join("post-result.json"))?;
+    fs::write(&args.review_json, vec![b'x'; 1_048_577])?;
+    let error = begin_post_publication(&args)
+        .err()
+        .context("oversized review accepted")?;
+    assert_eq!(error.to_string(), "publication input exceeds 1 MiB");
+    let pending = gate(&args)?;
+    assert_eq!(pending["publication_result"], "not_proven");
+    assert_eq!(pending["gate_result"], "not_proven");
+    assert_eq!(pending["delivery_result"], "unknown");
+    assert_eq!(pending["code_gate_result"], "pass");
+    assert!(pending.get("delivery_receipt_sha256").is_none());
+    let current: serde_json::Value =
+        serde_json::from_slice(&fs::read(args.out.join("post-current.json"))?)?;
+    assert!(current["receipt"].is_null());
+    assert_eq!(old, fs::read(args.out.join("post-result.json"))?);
+    Ok(())
+}

@@ -43,6 +43,18 @@ fn bind_skip(args: &PostArgs) -> Result<()> {
     Ok(())
 }
 
+fn fixture_decisions() -> String {
+    serde_json::json!([{
+        "identity": {
+            "exact_head_sha": "b".repeat(40), "claim_id": "claim-1", "action": "inline",
+            "path":"src/lib.rs", "line":2, "side":"RIGHT","source_thread_id":null,
+            "expected_body_digest": sha256_hex(b"The authored fixture demonstrates a missing boundary assertion.")
+        },
+        "status":"confirmed_current_head",
+        "observation":{"source":"pending_review","comment_id":"18"}
+    }]).to_string()
+}
+
 fn fixture() -> Result<(tempfile::TempDir, PostArgs)> {
     let temp = tempfile::tempdir()?;
     let out = temp.path().join("review");
@@ -64,6 +76,10 @@ fn fixture() -> Result<(tempfile::TempDir, PostArgs)> {
     fs::write(
         args.out.join("diff.patch"),
         "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,3 @@\n pub fn count() -> usize {\n+    let value = 1;\n     1\n",
+    )?;
+    fs::write(
+        args.out.join("delivery-retry-decisions.json"),
+        fixture_decisions(),
     )?;
     let revision = write_candidate(temp.path(), &"b".repeat(40))?;
     fs::write(
@@ -95,7 +111,7 @@ fn success(args: &PostArgs) -> serde_json::Value {
         "review_json_exists":true,"review_json_valid":true,"token_present":true,"payload_written":true,
         "http_status":200,"comments":1,"response":{"id":17,"state":"COMMENTED","commit_id":"b".repeat(40),
         "delivery_confirmation":{"kind":"submitted_review","exact_head_sha":"b".repeat(40),
-            "planned_count":1,"confirmed_count":1}}})
+            "planned_count":1,"confirmed_count":1,"decisions_sha256":sha256_hex(fixture_decisions().as_bytes())}}})
 }
 
 fn snapshot(args: &PostArgs) -> Result<PostPublication> {
@@ -580,7 +596,6 @@ fn rest_grouped_submission_accepts_lowercase_state_and_current_transaction_head(
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("response absent"))?
         .remove("commit_id");
-    receipt["response"]["delivery_confirmation"] = serde_json::json!({"kind":"submitted_review", "exact_head_sha":"b".repeat(40), "planned_count":1, "confirmed_count":1});
     assert_eq!(
         post_publication_state(&args, &publication, &receipt).0,
         "posted"
@@ -601,7 +616,12 @@ fn direct_reply_and_already_delivered_need_complete_current_transaction_confirma
     for state in ["commented", "already_delivered"] {
         let mut receipt = success(&args);
         receipt["comments"] = 1.into();
-        receipt["response"] = serde_json::json!({"state":state,"delivery_confirmation":{"kind":"reconciled_comments","exact_head_sha":"b".repeat(40),"planned_count":1,"confirmed_count":1}});
+        receipt["response"]["state"] = state.into();
+        receipt["response"]["delivery_confirmation"]["kind"] = "reconciled_comments".into();
+        receipt["response"]
+            .as_object_mut()
+            .context("response")?
+            .remove("id");
         if state == "commented" {
             receipt["response"]["id"] = 17.into();
         }
@@ -643,7 +663,7 @@ fn explicit_response_commit_cannot_hide_a_conflicting_native_transaction_head() 
         receipt["response"]["state"] = "commented".into();
         receipt["response"]["delivery_confirmation"] = serde_json::json!({
             "kind":kind, "exact_head_sha":"c".repeat(40),
-            "planned_count":1, "confirmed_count":1
+            "planned_count":1, "confirmed_count":1,"decisions_sha256":sha256_hex(fixture_decisions().as_bytes())
         });
         assert_eq!(
             post_publication_state(&args, &publication, &receipt).0,
@@ -893,5 +913,28 @@ fn current_record_is_invalidated_and_must_be_persisted_for_confirmation() -> Res
     assert_eq!(current["delivery_reason"], "receipt_persistence");
     assert_eq!(current["publication_result"], "failed");
     assert!(current.get("delivery_receipt_sha256").is_none());
+    Ok(())
+}
+
+#[test]
+fn current_confirmation_requires_retained_decision_bytes() -> Result<()> {
+    let (_temp, args) = fixture()?;
+    let publication = snapshot(&args)?;
+    let receipt = success(&args);
+    let path = args.out.join("delivery-retry-decisions.json");
+    let project =
+        |receipt: &serde_json::Value| post_publication_state(&args, &publication, receipt).0;
+    assert_eq!(project(&receipt), "posted");
+    for hash in [serde_json::Value::Null, "f".repeat(64).into()] {
+        let mut changed = receipt.clone();
+        changed["response"]["delivery_confirmation"]["decisions_sha256"] = hash;
+        assert_eq!(project(&changed), "not_proven");
+    }
+    fs::write(&path, format!("{}\n", fixture_decisions()))?;
+    assert_eq!(project(&receipt), "not_proven");
+    fs::remove_file(&path)?;
+    assert_eq!(project(&receipt), "not_proven");
+    fs::write(&path, fixture_decisions())?;
+    assert_eq!(project(&receipt), "posted");
     Ok(())
 }
