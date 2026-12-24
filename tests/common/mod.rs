@@ -123,26 +123,34 @@ pub fn serve_fake_http(
 }
 
 pub fn spawn_fake_github_api() -> Result<(String, thread::JoinHandle<Result<Vec<String>>>)> {
-    spawn_fake_github_api_with_options(false, false, true)
+    spawn_fake_github_api_with_options(false, false, true, "test-head")
 }
 
 pub fn spawn_fake_github_api_with_inline_comment(
     include_inline_comment: bool,
 ) -> Result<(String, thread::JoinHandle<Result<Vec<String>>>)> {
-    spawn_fake_github_api_with_options(include_inline_comment, false, true)
+    spawn_fake_github_api_with_options(include_inline_comment, false, true, "test-head")
 }
 
 pub fn spawn_fake_github_api_submit_failure(
     cleanup_success: bool,
 ) -> Result<(String, thread::JoinHandle<Result<Vec<String>>>)> {
-    spawn_fake_github_api_with_options(false, true, cleanup_success)
+    spawn_fake_github_api_with_options(false, true, cleanup_success, "test-head")
+}
+
+pub fn spawn_fake_github_api_for_head(
+    head: &str,
+) -> Result<(String, thread::JoinHandle<Result<Vec<String>>>)> {
+    spawn_fake_github_api_with_options(false, false, true, head)
 }
 
 fn spawn_fake_github_api_with_options(
     include_inline_comment: bool,
     fail_submission: bool,
     cleanup_success: bool,
+    head: &str,
 ) -> Result<(String, thread::JoinHandle<Result<Vec<String>>>)> {
+    let head = head.to_owned();
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let url = format!("http://{}", listener.local_addr()?);
@@ -159,6 +167,7 @@ fn spawn_fake_github_api_with_options(
                     include_inline_comment,
                     fail_submission,
                     cleanup_success,
+                    &head,
                 )
             },
         )
@@ -267,6 +276,7 @@ fn handle_fake_github_request_at(
     include_inline_comment: bool,
     fail_submission: bool,
     cleanup_success: bool,
+    head: &str,
 ) -> Result<String> {
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(FAKE_HTTP_STREAM_TIMEOUT))?;
@@ -304,7 +314,7 @@ fn handle_fake_github_request_at(
     {
         (
             "HTTP/1.1 200 OK",
-            serde_json::json!({"head": {"sha": "test-head"}}),
+            serde_json::json!({"head": {"sha": head}}),
         )
     } else if request_line.starts_with("POST ") && request_line.contains("/reviews ") {
         (
@@ -318,7 +328,7 @@ fn handle_fake_github_request_at(
                 "path": "src/lib.rs",
                 "line": 2,
                 "side": "RIGHT",
-                "commit_id": "test-head",
+                "commit_id": head,
                 // GitHub echoes back what was posted, and lane identity is now
                 // stripped at the payload boundary, so this response must not
                 // carry the `[unsafe-review] ` prefix. The delivery digest is
@@ -343,7 +353,7 @@ fn handle_fake_github_request_at(
     } else if request_line.starts_with("POST ") && request_line.contains("/reviews/987/events ") {
         (
             "HTTP/1.1 200 OK",
-            serde_json::json!({"id": 988, "state": "COMMENTED", "body": "fake review posted"}),
+            serde_json::json!({"id": 987, "state": "COMMENTED", "body": "fake review posted"}),
         )
     } else if request_line.starts_with("DELETE ") && request_line.contains("/reviews/987 ") {
         if cleanup_success {

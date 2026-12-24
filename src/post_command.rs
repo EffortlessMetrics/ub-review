@@ -263,7 +263,9 @@ pub(crate) fn build_post_error_receipt(args: &PostArgs, err: &anyhow::Error) -> 
     let review_json_valid = review_metadata
         .as_ref()
         .is_some_and(|metadata| metadata.valid);
-    let http_status = http_status_from_error(err);
+    // curl's 000 means the peer supplied no HTTP status. In particular a
+    // response lost after submission cannot prove the server rejected it.
+    let http_status = http_status_from_error(err).filter(|code| (100..600).contains(code));
     let (error_kind, failure_stage) = classify_post_error(
         args,
         err,
@@ -328,6 +330,20 @@ pub(crate) fn classify_post_error(
         .github_token
         .as_ref()
         .is_some_and(|value| !value.trim().is_empty());
+    if let Some(failure) = err.downcast_ref::<PublicationFailure>() {
+        return (failure.0.to_owned(), failure.1.to_owned());
+    }
+    if err
+        .downcast_ref::<crate::github_delivery::HeadRevalidationFailure>()
+        .is_some()
+    {
+        let stage = if args.out.join("delivery-attempt.json").exists() {
+            "network_post"
+        } else {
+            "preflight"
+        };
+        return ("stale_head".to_owned(), stage.to_owned());
+    }
     if !token_present {
         return ("missing_token".to_owned(), "preflight".to_owned());
     }
@@ -348,7 +364,12 @@ pub(crate) fn classify_post_error(
     }
     let text = model_error_chain_text(err).to_ascii_lowercase();
     if text.contains("curl") || text.contains("github review post failed") {
-        return ("post_failed".to_owned(), "network_post".to_owned());
+        let kind = if args.out.join("delivery-attempt.json").exists() {
+            "remote_outcome_unknown"
+        } else {
+            "post_failed"
+        };
+        return (kind.to_owned(), "network_post".to_owned());
     }
     ("failed".to_owned(), "unknown".to_owned())
 }
@@ -429,3 +450,529 @@ pub(crate) fn off_diff_comment_count(
         })
         .count()
 }
+
+/// The existing run artifact, frozen before this post attempt. No prior
+/// post-result/error file is used to confirm a new attempt.
+pub(crate) struct PostPublication {
+    path: PathBuf,
+    source: serde_json::Value,
+    review_sha256: Option<String>,
+    expected_pull_number: Option<u64>,
+    expected_head: Option<String>,
+    review_count: Option<u64>,
+    not_needed: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct PublicationFailure(pub(crate) &'static str, pub(crate) &'static str);
+
+impl std::fmt::Display for PublicationFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for PublicationFailure {}
+
+fn admitted_publication_head(args: &PostArgs, source: &serde_json::Value) -> Result<String> {
+    let revision: RevisionRef = serde_json::from_value(source["revision"].clone())?;
+    revision.validate()?;
+    let directory = args
+        .review_json
+        .parent()
+        .context("post requires a review directory")?;
+    let packet = if directory.ends_with("review") {
+        directory.parent().context("post requires a packet root")?
+    } else {
+        directory
+    };
+    let admission: crate::revision_admission::RevisionAdmission = serde_json::from_slice(
+        &publication_bytes(&packet.join("input/revision-admission.json"))?,
+    )?;
+    let identity = admission.validate()?;
+    anyhow::ensure!(
+        revision == identity.revision_ref(),
+        "gate revision disagrees with admission"
+    );
+    Ok(identity.candidate_head_commit().to_owned())
+}
+
+impl PostPublication {
+    /// Run and post can be separate processes. The immutable intent, unlike
+    /// the previous delivery projection, survives blocked and interrupted posts.
+    fn validate_intent(&self, args: &PostArgs) -> Result<()> {
+        let intent = &self.source["prepared_delivery"];
+        let kind = intent["kind"].as_str();
+        if let Some(hash) = &self.review_sha256 {
+            if kind != Some("prepared") || intent["sha256"].as_str() != Some(hash) {
+                return Err(PublicationFailure("prepared_review_changed", "preflight").into());
+            }
+            if self.expected_head.is_none() {
+                return Err(PublicationFailure("invalid_publication_revision", "preflight").into());
+            }
+            #[derive(Deserialize)]
+            struct GraphRevision {
+                revision: RevisionRef,
+            }
+            let graph = args.review_json.with_file_name("claim_graph.json");
+            let binding = fs::File::open(graph).ok().and_then(|f| {
+                serde_json::from_reader::<_, GraphRevision>(std::io::BufReader::new(f)).ok()
+            });
+            if !binding.is_some_and(|graph| {
+                serde_json::to_value(graph.revision).ok().as_ref() == self.source.get("revision")
+            }) {
+                return Err(PublicationFailure("claim_revision_mismatch", "preflight").into());
+            }
+        } else {
+            let bytes = publication_bytes(&github_review_skip_path(&args.review_json)).ok();
+            if !matches!(kind, Some("not_needed" | "failed" | "unknown"))
+                || !bytes.is_some_and(|bytes| intent["sha256"] == sha256_hex(&bytes))
+            {
+                return Err(PublicationFailure("prepared_skip_changed", "preflight").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn check_post_publication(
+    args: &PostArgs,
+    publication: Option<&PostPublication>,
+) -> Result<()> {
+    if let Some(publication) = publication {
+        publication.validate_intent(args)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn publication_bytes(path: &Path) -> Result<Vec<u8>> {
+    publication_reader_bytes(fs::File::open(path)?)
+}
+
+fn publication_reader_bytes(reader: impl std::io::Read) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(1_048_577).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() <= 1_048_576, "publication input exceeds 1 MiB");
+    Ok(bytes)
+}
+
+fn publication_source(mut gate: serde_json::Value) -> Result<serde_json::Value> {
+    let object = gate
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("gate outcome must be an object"))?;
+    anyhow::ensure!(
+        object.get("schema").and_then(serde_json::Value::as_str)
+            == Some("ub-review.gate_outcome.v1"),
+        "unsupported gate outcome schema"
+    );
+    for field in [
+        "publication_result",
+        "gate_result",
+        "delivery_result",
+        "delivery_attempt",
+        "delivery_reason",
+        "delivery_receipt_sha256",
+        "delivery_review_sha256",
+    ] {
+        object.remove(field);
+    }
+    if let Some(reasons) = object
+        .get_mut("not_proven_reasons")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        reasons.retain(|reason| {
+            !reason
+                .as_str()
+                .is_some_and(|text| text.starts_with("publication:"))
+        });
+    }
+    Ok(gate)
+}
+
+pub(crate) fn begin_post_publication(args: &PostArgs) -> Result<Option<PostPublication>> {
+    let path = args
+        .review_json
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("gate_outcome.json");
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        other => anyhow::ensure!(other?.is_file(), "gate outcome must be a regular file"),
+    }
+    let mut gate: serde_json::Value = serde_json::from_slice(&publication_bytes(&path)?)?;
+    let source = publication_source(gate.clone())?;
+    anyhow::ensure!(
+        matches!(
+            source["code_gate_result"].as_str(),
+            Some("pass" | "finding" | "not_proven")
+        ),
+        "gate outcome has no supported independent code result"
+    );
+    anyhow::ensure!(
+        source["not_proven_reasons"].is_array(),
+        "gate outcome reasons must be an array"
+    );
+    let not_needed = source["prepared_delivery"]["kind"] == "not_needed";
+    let review = args
+        .review_json
+        .try_exists()?
+        .then(|| publication_bytes(&args.review_json))
+        .transpose()?;
+    let review_sha256 = review.as_deref().map(sha256_hex);
+    let review_count = review
+        .as_deref()
+        .and_then(|bytes| serde_json::from_slice::<GitHubReview>(bytes).ok())
+        .map(|review| review.comments.len() as u64);
+    let expected_head = admitted_publication_head(args, &source).ok();
+    let reserved = args.out.join("delivery-attempt.json").try_exists()?;
+    gate["publication_result"] = if not_needed && review_sha256.is_none() {
+        "not_needed".into()
+    } else {
+        "not_proven".into()
+    };
+    gate["delivery_result"] = if review_sha256.is_some() && !reserved {
+        "prepared"
+    } else {
+        "unknown"
+    }
+    .into();
+    let reason = if reserved {
+        "previous_attempt_unresolved"
+    } else {
+        "post_confirmation_unavailable"
+    };
+    gate["delivery_attempt"] = if reserved { "unknown" } else { "not_attempted" }.into();
+    gate["delivery_reason"] = reason.into();
+    if let Some(object) = gate.as_object_mut() {
+        object.remove("delivery_receipt_sha256");
+    }
+    gate["delivery_review_sha256"] = serde_json::to_value(&review_sha256)?;
+    project_publication_result(&mut gate, reason)?;
+    write_publication_artifact(&path, &serde_json::to_vec_pretty(&gate)?)?;
+    let frozen = PostPublication {
+        path,
+        source,
+        review_sha256,
+        review_count,
+        expected_head,
+        expected_pull_number: args.pull_number.or_else(detect_pull_number_from_event),
+        not_needed,
+    };
+    if let Err(error) = write_current_post(args, &frozen, None) {
+        mark_persistence_failure(args, &frozen)?;
+        return Err(error);
+    }
+    Ok(Some(frozen))
+}
+
+pub(crate) fn positive_delivery_id(value: &serde_json::Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| {
+            let text = value.as_str()?;
+            let id: u64 = text.parse().ok()?;
+            (id.to_string() == text).then_some(id)
+        })
+        .filter(|id| *id > 0)
+}
+
+fn positive_review_id(value: &serde_json::Value) -> bool {
+    positive_delivery_id(value).is_some()
+}
+
+fn project_publication_result(gate: &mut serde_json::Value, reason: &str) -> Result<()> {
+    let publication_unproven = matches!(
+        gate["publication_result"].as_str(),
+        Some("failed" | "not_proven")
+    );
+    gate["gate_result"] = if publication_unproven {
+        "not_proven".into()
+    } else {
+        gate["code_gate_result"].clone()
+    };
+    let reasons = gate
+        .get_mut("not_proven_reasons")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| anyhow::anyhow!("gate outcome reasons must be an array"))?;
+    reasons.retain(|reason| {
+        !reason
+            .as_str()
+            .is_some_and(|text| text.starts_with("publication:"))
+    });
+    if publication_unproven {
+        reasons.push(format!("publication: {reason}").into());
+    }
+    Ok(())
+}
+
+fn post_publication_state(
+    args: &PostArgs,
+    publication: &PostPublication,
+    receipt: &serde_json::Value,
+) -> (&'static str, &'static str, &'static str, &'static str) {
+    if receipt["schema_version"] != 1 {
+        return ("not_proven", "unknown", "unknown", "invalid_post_receipt");
+    }
+    match receipt["status"].as_str() {
+        Some("failed") => {
+            let stage = receipt["failure_stage"].as_str();
+            let attempt = match stage {
+                Some("preflight" | "payload_validation") => "blocked",
+                Some("network_post") => "attempted",
+                _ => "unknown",
+            };
+            let reason = match receipt["error_kind"].as_str() {
+                Some("missing_token") => "missing_token",
+                Some("receipt_persistence") => "receipt_persistence",
+                Some("prepared_review_changed") => "prepared_review_changed",
+                Some("prepared_skip_changed") => "prepared_skip_changed",
+                Some("invalid_publication_revision") => "invalid_publication_revision",
+                Some("claim_revision_mismatch") => "claim_revision_mismatch",
+                Some("stale_head") => "stale_head",
+                Some("invalid_delivery_id") => "invalid_delivery_id",
+                Some("previous_attempt_unresolved") => "previous_attempt_unresolved",
+                Some("remote_outcome_unknown") => "remote_outcome_unknown",
+                _ => "post_failed",
+            };
+            ("failed", "failed", attempt, reason)
+        }
+        Some("skipped") if publication.not_needed && publication.review_sha256.is_none() => (
+            "not_needed",
+            "not_needed",
+            "not_attempted",
+            "public_value_not_needed",
+        ),
+        Some("skipped")
+            if publication.review_sha256.is_none()
+                && publication.source["prepared_delivery"]["kind"] == "failed" =>
+        {
+            ("failed", "failed", "not_attempted", "public_value_withheld")
+        }
+        Some("skipped") if publication.review_sha256.is_none() => (
+            "not_proven",
+            "unknown",
+            "not_attempted",
+            "post_confirmation_unavailable",
+        ),
+        Some("ok") => {
+            let confirmation = &receipt["response"]["delivery_confirmation"];
+            let current_revision = publication.expected_head.as_ref().is_some_and(|head| {
+                confirmation["exact_head_sha"].as_str() == Some(head)
+                    && receipt["response"]
+                        .get("commit_id")
+                        .is_none_or(|commit| commit.as_str() == Some(head))
+            });
+            let planned = confirmation["planned_count"].as_u64();
+            let complete = planned.is_some()
+                && planned == publication.review_count
+                && planned == confirmation["confirmed_count"].as_u64()
+                && planned == receipt["comments"].as_u64();
+            let grouped = matches!(
+                receipt["response"]["state"].as_str(),
+                Some("COMMENTED" | "commented")
+            ) && positive_review_id(&receipt["response"]["id"])
+                && confirmation["kind"] == "submitted_review";
+            let comments = confirmation["kind"] == "reconciled_comments"
+                && planned.is_some_and(|count| count > 0)
+                && (receipt["response"]["state"] == "already_delivered"
+                    || (receipt["response"]["state"] == "commented"
+                        && positive_review_id(&receipt["response"]["id"])));
+
+            let valid = current_revision
+                && complete
+                && publication.source["prepared_delivery"]["kind"] == "prepared"
+                && publication.source["prepared_delivery"]["sha256"].as_str()
+                    == publication.review_sha256.as_deref()
+                && matches!(
+                    publication.source["code_gate_result"].as_str(),
+                    Some("pass" | "finding" | "not_proven")
+                )
+                && publication.review_sha256.is_some()
+                && (grouped || comments)
+                && receipt["http_status"]
+                    .as_u64()
+                    .is_some_and(|value| (200..300).contains(&value))
+                && receipt["repo"].as_str().is_some_and(|repo| {
+                    is_valid_repo_slug(repo) && args.repo.as_deref() == Some(repo)
+                })
+                && receipt["pull_number"].as_u64().is_some_and(|number| {
+                    number > 0 && publication.expected_pull_number == Some(number)
+                })
+                && receipt["review_json"] == args.review_json.display().to_string()
+                && receipt["repo_valid"] == true
+                && receipt["review_json_exists"] == true
+                && receipt["review_json_valid"] == true
+                && receipt["token_present"] == true
+                && receipt["payload_written"] == true;
+            if valid {
+                (
+                    "posted",
+                    "confirmed",
+                    if receipt["response"]["state"] == "already_delivered" {
+                        "not_attempted"
+                    } else {
+                        "attempted"
+                    },
+                    "current_revision_confirmed",
+                )
+            } else {
+                (
+                    "not_proven",
+                    "unknown",
+                    "attempted",
+                    "post_confirmation_unverifiable",
+                )
+            }
+        }
+        _ => (
+            "not_proven",
+            "unknown",
+            "unknown",
+            "post_confirmation_unavailable",
+        ),
+    }
+}
+
+pub(crate) fn finalize_post_publication(
+    args: &PostArgs,
+    publication: &PostPublication,
+    receipt: &serde_json::Value,
+) -> Result<()> {
+    let mut gate: serde_json::Value =
+        serde_json::from_slice(&publication_bytes(&publication.path)?)?;
+    anyhow::ensure!(
+        publication_source(gate.clone())? == publication.source,
+        "gate source changed during posting"
+    );
+    let current = args
+        .review_json
+        .exists()
+        .then(|| publication_bytes(&args.review_json).map(|bytes| sha256_hex(&bytes)))
+        .transpose()?;
+    let state = if receipt["status"] == "ok"
+        && admitted_publication_head(args, &publication.source).ok() != publication.expected_head
+    {
+        (
+            "not_proven",
+            "unknown",
+            "unknown",
+            "invalid_publication_revision",
+        )
+    } else if current == publication.review_sha256 {
+        post_publication_state(args, publication, receipt)
+    } else {
+        (
+            "not_proven",
+            "unknown",
+            "unknown",
+            "prepared_review_changed",
+        )
+    };
+    gate["publication_result"] = state.0.into();
+    gate["delivery_result"] = state.1.into();
+    gate["delivery_attempt"] = state.2.into();
+    gate["delivery_reason"] = state.3.into();
+    project_publication_result(&mut gate, state.3)?;
+    if state.3 == "receipt_persistence" {
+        if let Some(fields) = gate.as_object_mut() {
+            fields.remove("delivery_receipt_sha256");
+        }
+    } else {
+        gate["delivery_receipt_sha256"] = sha256_hex(&serde_json::to_vec(receipt)?).into();
+    }
+    gate["delivery_review_sha256"] = serde_json::to_value(&publication.review_sha256)?;
+    write_publication_artifact(&publication.path, &serde_json::to_vec_pretty(&gate)?)?;
+    Ok(())
+}
+
+/// Keep both diagnostic files across retries. This small record names the
+/// bytes persisted by the current command independently of the gate projection.
+fn write_current_post(
+    args: &PostArgs,
+    publication: &PostPublication,
+    completed: Option<(&str, &[u8])>,
+) -> Result<()> {
+    let receipt = completed.map(|(file, bytes)| {
+        serde_json::json!({
+            "file": file, "sha256": sha256_hex(bytes),
+        })
+    });
+    let current = serde_json::json!({
+        "schema": "ub-review.current_post.v1",
+        "revision": publication.source["revision"],
+        "prepared_delivery": publication.source["prepared_delivery"],
+        "publication_head": publication.expected_head,
+        "repo": args.repo.as_deref().filter(|repo| is_valid_repo_slug(repo)),
+        "pull_number": publication.expected_pull_number,
+        "receipt": receipt,
+    });
+    write_publication_artifact(
+        &args.out.join("post-current.json"),
+        &serde_json::to_vec_pretty(&current)?,
+    )
+}
+
+/// Stage alongside the destination so an interrupted replace cannot expose
+/// a partially serialized confirmation. This is a single-writer packet.
+fn write_publication_artifact(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let temporary = path.with_extension(format!("{}.post-tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)?;
+    let write = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    write
+}
+
+fn mark_persistence_failure(args: &PostArgs, publication: &PostPublication) -> Result<()> {
+    finalize_post_publication(
+        args,
+        publication,
+        &serde_json::json!({
+            "schema_version":1, "status":"failed", "error_kind":"receipt_persistence",
+            "failure_stage":"receipt_persistence"
+        }),
+    )
+}
+
+pub(crate) fn write_post_receipt_and_finalize(
+    args: &PostArgs,
+    publication: Option<&PostPublication>,
+    filename: &str,
+    receipt: &impl Serialize,
+) -> Result<()> {
+    let value = serde_json::to_value(receipt)?;
+    let bytes = serde_json::to_vec_pretty(&value)?;
+    let persisted =
+        write_publication_artifact(&args.out.join(filename), &bytes).and_then(
+            |()| match publication {
+                Some(frozen) => write_current_post(args, frozen, Some((filename, &bytes))),
+                None => Ok(()),
+            },
+        );
+    if let Err(error) = persisted {
+        if let Some(publication) = publication {
+            mark_persistence_failure(args, publication)?;
+        }
+        return Err(error);
+    }
+    if let Some(publication) = publication {
+        finalize_post_publication(args, publication, &value)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "post_publication_tests.rs"]
+pub(crate) mod publication_tests;

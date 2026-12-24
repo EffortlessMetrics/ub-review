@@ -285,6 +285,15 @@ pub(crate) struct GateOutcome {
     /// masking this separation removes; enforcement still follows
     /// `conclusion`, so an advisory workflow stays non-blocking.
     pub(crate) gate_result: String,
+    /// The same receipt-derived result before publication uncertainty. Post
+    /// finalization uses it without recomputing or changing code enforcement.
+    pub(crate) code_gate_result: String,
+    pub(crate) delivery_result: &'static str,
+    pub(crate) delivery_attempt: &'static str,
+    pub(crate) delivery_reason: &'static str,
+    /// Immutable run intent and raw payload or skip bytes. Retained on retries.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) prepared_delivery: Option<PreparedDelivery>,
     pub(crate) reasons: Vec<GateReason>,
     pub(crate) required_proof: GateRequiredProofCounts,
     pub(crate) tool_gates: GateToolGateCounts,
@@ -310,6 +319,12 @@ pub(crate) struct GateOutcome {
     /// follows `conclusion` alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) planner_required_proofs: Option<PlannerRequiredProofAccounting>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct PreparedDelivery {
+    pub(crate) kind: &'static str,
+    pub(crate) sha256: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -845,6 +860,16 @@ pub(crate) fn build_gate_outcome(input: GateOutcomeInput<'_>) -> GateOutcome {
         conclusion,
     });
 
+    let (delivery_result, delivery_reason) =
+        if input.terminal_state.review_payload_status == "prepared" {
+            ("prepared", "post_confirmation_unavailable")
+        } else {
+            match truth.publication_result.as_str() {
+                "not_needed" => ("not_needed", "public_value_not_needed"),
+                "failed" => ("failed", "public_value_withheld"),
+                _ => ("unknown", "post_confirmation_unavailable"),
+            }
+        };
     GateOutcome {
         schema: GATE_OUTCOME_SCHEMA.to_owned(),
         conclusion: conclusion.to_owned(),
@@ -852,6 +877,11 @@ pub(crate) fn build_gate_outcome(input: GateOutcomeInput<'_>) -> GateOutcome {
         analysis_result: truth.analysis_result,
         publication_result: truth.publication_result,
         gate_result: truth.gate_result,
+        code_gate_result: truth.code_gate_result,
+        delivery_result,
+        delivery_attempt: "not_attempted",
+        delivery_reason,
+        prepared_delivery: None,
         reasons,
         required_proof,
         planner_required_proofs,

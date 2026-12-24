@@ -206,12 +206,17 @@ analysis_result     what the investigation established. Insufficient evidence
                     `failed-to-review`, no model lane produced usable output,
                     or no sensor reported at all.
 publication_result  whether reviewer-facing value reached the PR surface.
-                    `posted` means `run` prepared the grouped review payload
-                    (`post` submits it and fails the job on a submission
-                    error). `not_needed` means there was nothing material to
-                    publish. `failed` means material findings existed and the
-                    payload was withheld. `not_proven` means the run never
-                    reached a reviewable state.
+                    `run` reports `not_proven` for a prepared payload.
+                    `posted` requires confirmation for the current PR head
+                    after the post receipt has been persisted. `not_needed`
+                    means there was no public value to deliver. `failed`
+                    includes a failed post or withheld material findings.
+                    Unknown delivery remains `not_proven`.
+code_gate_result    the compatibility code projection before publication.
+                    Finalization preserves this value and `conclusion`.
+delivery_result     `prepared`, `not_needed`, `confirmed`, `failed` or
+                    `unknown`. A failed client operation may have a remote
+                    effect. See delivery_attempt and delivery_reason.
 gate_result         the truthful check verdict. `not_proven` whenever
                     publication is `failed`/`not_proven` or the analysis is
                     `not_proven`; `finding` when a deterministic finding was
@@ -220,6 +225,8 @@ gate_result         the truthful check verdict. `not_proven` whenever
                     the analysis is `clean`/`limited`/model-only-`findings`,
                     publication is proven, and `conclusion` is `pass`.
 ```
+
+The [post transaction](../POST_PUBLICATION.md) documents the receipt and retry rules.
 
 `gate_result` may therefore be `not_proven` while `conclusion` is `pass`. That
 divergence is the point: it removes the masking without changing enforcement

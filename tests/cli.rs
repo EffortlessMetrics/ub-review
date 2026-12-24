@@ -8564,7 +8564,15 @@ fn post_receipt_writes_success_receipt_with_fake_github_api() -> Result<()> {
     assert_eq!(post_result["payload_written"], true);
     assert_eq!(post_result["post_stdout_written"], true);
     assert_eq!(post_result["post_stderr_written"], true);
-    assert_eq!(post_result["response"]["id"], 988);
+    assert_eq!(post_result["response"]["id"], 987);
+    assert_eq!(
+        post_result["response"]["delivery_confirmation"]["kind"],
+        "submitted_review"
+    );
+    assert_eq!(
+        post_result["response"]["delivery_confirmation"]["exact_head_sha"],
+        "test-head"
+    );
     assert_eq!(post_result["response"]["state"], "COMMENTED");
 
     for path in [
@@ -10212,5 +10220,260 @@ fn cli_reconciles_real_proof_and_rejects_changed_delivery() -> Result<()> {
             .iter()
             .any(|issue| issue["code"] == "posted_without_confirmed_delivery")
     );
+    Ok(())
+}
+
+#[test]
+fn run_and_post_keep_current_publication_separate_from_code() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    let bin = env!("CARGO_BIN_EXE_ub-review");
+    let config = temp.path().join("config.toml");
+    fs::write(
+        &config,
+        r#"[repo]
+kind = "rust"
+ledger = ""
+[review]
+enable_default_lanes = false
+[review_body]
+summary_only_body = "post_all"
+[[lanes]]
+id = "correctness"
+role = "Correctness"
+focus = "Inspect the changed answer"
+[tools.tokmd]
+enabled = false
+required = false
+"#,
+    )?;
+    let finding = "Add a regression test for the changed answer";
+    let (url, provider) = spawn_fake_openai_provider_with_contents(vec![
+        fake_openai_lane_content(),
+        serde_json::json!({
+            "summary": finding, "inline_comments": [],
+            "summary_only_findings": [{
+                "severity": "medium", "confidence": "high", "reason": finding,
+                "evidence": "src/lib.rs changes answer from 41 to 42 without updating a test."
+            }]
+        })
+        .to_string(),
+    ])?;
+    let out = temp.path().join("packet");
+    run_with_env(
+        temp.path(),
+        bin,
+        &[
+            "run",
+            "--dry-run",
+            "--config",
+            path_str(&config)?,
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&out)?,
+            "--run-pass",
+            "opened",
+            "--no-github-summary",
+            "--posting",
+            "review",
+            "--model-mode",
+            "auto",
+            "--provider-policy",
+            "minimax-only",
+            "--minimax-provider-kind",
+            "openai",
+            "--lanes",
+            "correctness",
+            "--tools",
+            "tokmd",
+            "--model-concurrency",
+            "1",
+            "--max-model-calls",
+            "1",
+            "--model-timeout-sec",
+            "10",
+        ],
+        &[
+            ("UB_REVIEW_MINIMAX_API_KEY", "dummy-local-post-fixture"),
+            ("UB_REVIEW_MINIMAX_API_URL", url.as_str()),
+        ],
+    )?;
+    assert_eq!(join_fake_provider(provider)?.len(), 2);
+    let review = out.join("review");
+    let read = |name: &str| -> Result<serde_json::Value> {
+        Ok(serde_json::from_slice(
+            &fs::read(review.join(name)).with_context(|| name.to_owned())?,
+        )?)
+    };
+    let gate = || read("gate_outcome.json");
+    let prepared = gate()?;
+    let payload = review.join("github-review.json");
+    assert!(fs::read_to_string(&payload)?.contains(finding));
+    assert_eq!(prepared["analysis_result"], "findings");
+    assert_eq!(prepared["publication_result"], "not_proven");
+    assert_eq!(prepared["delivery_result"], "prepared");
+    assert_eq!(prepared["delivery_attempt"], "not_attempted");
+    assert_eq!(prepared["gate_result"], "not_proven");
+    let gate_path = review.join("gate_outcome.json");
+    let legacy = || -> Result<bool> {
+        Ok(isolated_command(bin, temp.path())
+            .args([
+                "gate-check",
+                "--gate-outcome",
+                path_str(&gate_path)?,
+                "--mode",
+                "intelligent-ci",
+                "--fail-on-gate",
+                "true",
+            ])
+            .fixture_output()?
+            .status
+            .success())
+    };
+    assert_eq!(prepared["conclusion"], "pass");
+    assert!(legacy()?);
+    let code = &prepared["code_gate_result"];
+    let verify_code = |current: &serde_json::Value| {
+        for field in [
+            "revision",
+            "conclusion",
+            "code_gate_result",
+            "reasons",
+            "analysis_result",
+            "required_proof",
+            "model_coverage",
+            "sensor_coverage",
+        ] {
+            assert_eq!(current[field], prepared[field], "{field}");
+        }
+    };
+    let patch = out.join("input/diff.patch");
+    let post = |api: &str, extra: &[&str]| -> Result<_> {
+        isolated_command(bin, temp.path())
+            .args([
+                "post",
+                "--review-json",
+                path_str(&payload)?,
+                "--out",
+                path_str(&review)?,
+                "--diff-patch",
+                path_str(&patch)?,
+                "--repo",
+                "Example/review-fixture",
+                "--pull-number",
+                "123",
+                "--github-api-url",
+                api,
+            ])
+            .args(extra)
+            .fixture_output()
+            .map_err(Into::into)
+    };
+    for strict in [false, true] {
+        let result = post(
+            "http://127.0.0.1:1",
+            if strict {
+                &["--fail-on-post-error"]
+            } else {
+                &[]
+            },
+        )?;
+        assert_eq!(result.status.success(), !strict);
+        let error = read("post-error.json")?;
+        assert_eq!(error["error_kind"], "missing_token");
+        assert_eq!(error["would_post"], false);
+        assert_eq!(error["failure_tolerated"], !strict);
+        let blocked = gate()?;
+        verify_code(&blocked);
+        assert!(legacy()?);
+        assert_eq!(
+            read("post-current.json")?["receipt"]["file"],
+            "post-error.json"
+        );
+        assert_eq!(blocked["publication_result"], "failed");
+        assert_eq!(blocked["delivery_result"], "failed");
+        assert_eq!(blocked["delivery_attempt"], "blocked");
+        assert_eq!(blocked["delivery_reason"], "missing_token");
+        assert_eq!(blocked["gate_result"], "not_proven");
+        assert!(!review.join("delivery-attempt.json").exists());
+    }
+    let head = prepared["revision"]["reviewed_commit"]
+        .as_str()
+        .context("reviewed commit")?;
+    let (api, server) = spawn_fake_github_api_for_head(head)?;
+    let result = post(
+        &api,
+        &["--github-token", "local-test-token", "--fail-on-post-error"],
+    )?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let requests = join_fake_provider(server)?;
+    assert_eq!(requests.len(), 5);
+    assert!(requests[1].contains(head));
+    assert!(requests[4].contains(finding));
+    let confirmed = gate()?;
+    verify_code(&confirmed);
+    assert!(legacy()?);
+    assert_eq!(
+        read("post-current.json")?["receipt"]["file"],
+        "post-result.json"
+    );
+    assert_eq!(confirmed["publication_result"], "posted");
+    assert_eq!(confirmed["delivery_result"], "confirmed");
+    assert_eq!(confirmed["delivery_attempt"], "attempted");
+    assert_eq!(confirmed["gate_result"], *code);
+    assert_eq!(
+        read("post-result.json")?["response"]["delivery_confirmation"]["exact_head_sha"],
+        head
+    );
+    assert_eq!(read("post-error.json")?["error_kind"], "missing_token");
+    assert!(post("http://127.0.0.1:1", &[])?.status.success());
+    let blocked = gate()?;
+    verify_code(&blocked);
+    assert_eq!(blocked["publication_result"], "failed");
+    assert_eq!(blocked["delivery_reason"], "missing_token");
+    assert_ne!(
+        blocked["delivery_receipt_sha256"],
+        confirmed["delivery_receipt_sha256"]
+    );
+    assert_eq!(read("post-result.json")?["status"], "ok");
+    Ok(())
+}
+
+#[test]
+fn action_exposes_publication_only_after_post_and_keeps_legacy_enforcement() -> Result<()> {
+    let action = include_str!("../action.yml");
+    let (_, run) = action
+        .split_once("- name: Build UB review packet")
+        .context("run step")?;
+    let (build, post) = run
+        .split_once("- name: Post grouped PR review")
+        .context("post step")?;
+    let (send, rest) = post
+        .split_once("- name: Publish gate result outputs")
+        .context("publication step")?;
+    let (publish, enforce) = rest
+        .split_once("- name: Enforce gate outcome")
+        .context("legacy gate step")?;
+    assert!(build.contains("steps.runner.outputs.bin") && build.contains("--posting"));
+    assert!(send.contains("inputs.posting == 'review'"));
+    assert!(send.contains("--review-json \"${{ inputs.out }}/review/github-review.json\""));
+    assert!(send.contains("--out \"${{ inputs.out }}/review\""));
+    assert!(send.contains("--fail-on-post-error"));
+    assert!(publish.contains("if: always()"));
+    assert!(publish.contains("read_field publication_result not_proven"));
+    assert!(publish.contains("read_field conclusion missing"));
+    assert!(enforce.contains("gate-check") && enforce.contains("--gate-outcome"));
+    assert!(!enforce.contains("publication-result"));
     Ok(())
 }

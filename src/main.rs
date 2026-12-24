@@ -4794,13 +4794,13 @@ fn cmd_summary(args: SummaryArgs) -> Result<()> {
 
 fn cmd_post(args: PostArgs) -> Result<()> {
     fs::create_dir_all(&args.out)?;
-    if !args.review_json.exists()
+    let publication = begin_post_publication(&args)?;
+    let checked = check_post_publication(&args, publication.as_ref());
+    if checked.is_ok()
+        && !args.review_json.exists()
         && let Some(skip) = read_github_review_skip_receipt(&args.review_json)
     {
-        fs::write(
-            args.out.join("post-result.json"),
-            serde_json::to_vec_pretty(&skip)?,
-        )?;
+        write_post_receipt_and_finalize(&args, publication.as_ref(), "post-result.json", &skip)?;
         println!(
             "skipped GitHub review post; wrote {}/post-result.json",
             args.out.display()
@@ -4808,20 +4808,24 @@ fn cmd_post(args: PostArgs) -> Result<()> {
         run_issue_broker_step(&args);
         return Ok(());
     }
-    let post_outcome = match post_github_review(&args) {
+    let post_outcome = match checked.and_then(|()| post_github_review(&args)) {
         Ok(value) => {
-            fs::write(
-                args.out.join("post-result.json"),
-                serde_json::to_vec_pretty(&value)?,
+            write_post_receipt_and_finalize(
+                &args,
+                publication.as_ref(),
+                "post-result.json",
+                &value,
             )?;
             println!("wrote {}/post-result.json", args.out.display());
             Ok(())
         }
         Err(err) => {
             let value = build_post_error_receipt(&args, &err);
-            fs::write(
-                args.out.join("post-error.json"),
-                serde_json::to_vec_pretty(&value)?,
+            write_post_receipt_and_finalize(
+                &args,
+                publication.as_ref(),
+                "post-error.json",
+                &value,
             )?;
             if args.fail_on_post_error {
                 Err(err)
@@ -6252,7 +6256,7 @@ fn write_review_artifacts(
     // it before the compiler ran); absence or parse failure degrades to
     // `None` and the gate omits the planner-required section without failing.
     let planner_portfolio = read_planner_portfolio_snapshot(out);
-    let gate_outcome = build_gate_outcome(GateOutcomeInput {
+    let mut gate_outcome = build_gate_outcome(GateOutcomeInput {
         args,
         config,
         plan,
@@ -6334,6 +6338,16 @@ fn write_review_artifacts(
         review_dir.join("terminal_state.json"),
         serde_json::to_vec_pretty(&review.terminal_state)?,
     )?;
+    let skip = (!should_prepare_github_review).then(|| {
+        build_github_review_skip_receipt(args, &review, config.review_body.summary_only_body)
+    });
+    gate_outcome.prepared_delivery = Some(gate::PreparedDelivery {
+        kind: gate_outcome.delivery_result,
+        sha256: sha256_hex(&match skip.as_ref() {
+            Some(receipt) => serde_json::to_vec_pretty(receipt)?,
+            None => serde_json::to_vec_pretty(&github_review)?,
+        }),
+    });
     fs::write(
         review_dir.join("gate_outcome.json"),
         serde_json::to_vec_pretty(&gate_outcome)?,
@@ -6374,18 +6388,15 @@ fn write_review_artifacts(
         &diff.base,
         &diff.head,
     );
-    if should_prepare_github_review {
+    if let Some(receipt) = skip {
+        write_github_review_skip_receipt(&review_dir, receipt)?;
+    } else {
         write_github_review_payload(
             &review_dir,
             &github_review,
             &line_map,
             &config.review_body,
             summary_only_policy_posted,
-        )?;
-    } else {
-        write_github_review_skip_receipt(
-            &review_dir,
-            build_github_review_skip_receipt(args, &review, config.review_body.summary_only_body),
         )?;
     }
     event_log.append("run_finished", serde_json::json!({"run_dir": out}))?;
@@ -20543,6 +20554,11 @@ index 1111111..2222222 100644
             analysis_result: "clean".to_owned(),
             publication_result: "not_needed".to_owned(),
             gate_result: "pass".to_owned(),
+            code_gate_result: "pass".to_owned(),
+            delivery_result: "not_needed",
+            delivery_attempt: "not_attempted",
+            delivery_reason: "public_value_not_needed",
+            prepared_delivery: None,
             reasons: Vec::new(),
             required_proof: super::GateRequiredProofCounts::default(),
             tool_gates: super::GateToolGateCounts::default(),
