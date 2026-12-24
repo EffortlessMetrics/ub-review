@@ -616,10 +616,6 @@ where
 }
 
 #[cfg(test)]
-pub(crate) const LIBTEST_FIXTURE_STDERR: &str =
-    "     Running tests/check.rs (target/debug/deps/check-abc)\n";
-
-#[cfg(test)]
 pub(crate) fn libtest_fixture_output(success: bool) -> &'static str {
     if success { tests::PASS } else { tests::FAIL }
 }
@@ -630,7 +626,7 @@ mod tests {
     use crate::task_ledger::TaskEvent;
     #[cfg(unix)]
     use crate::task_ledger::TaskTerminalDisposition;
-    use crate::tests::{run_test_command, test_diff, test_run_args};
+    use crate::tests::{LIBTEST_FIXTURE_STDERR, run_test_command, test_diff, test_run_args};
     use anyhow::ensure;
     use std::fs;
     use std::time::Instant;
@@ -693,6 +689,13 @@ mod tests {
     fn rust_test_credit_requires_matching_completed_cases() -> Result<()> {
         let read = |text: &str, success| libtest_cases(text, success, LIBTEST_FIXTURE_STDERR, &[]);
         assert!(read(EMPTY, true).is_none());
+        assert!(
+            read(
+                &PASS.replace("0 filtered out", "18446744073709551616 filtered out"),
+                true
+            )
+            .is_none()
+        );
         assert!(read("error[E0425]: missing function", false).is_none());
         assert!(read(PASS, false).is_none());
         assert!(read(FAIL, true).is_none());

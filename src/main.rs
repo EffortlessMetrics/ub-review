@@ -10508,6 +10508,9 @@ index 1111111..2222222 100644
         Ok(())
     }
 
+    pub(crate) const LIBTEST_FIXTURE_STDERR: &str =
+        "     Running tests/check.rs (target/debug/deps/check-abc)\n";
+
     #[test]
     fn proof_broker_v0_executes_allowlisted_cargo_test_request_as_red_green_proof() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -10583,7 +10586,7 @@ index 1111111..2222222 100644
                     crate::libtest_fixture_output(!is_base)
                         .replace("classifies_boundary", "cargo_focused_red_green"),
                 )?;
-                fs::write(stderr, crate::LIBTEST_FIXTURE_STDERR)?;
+                fs::write(stderr, LIBTEST_FIXTURE_STDERR)?;
                 Ok(CommandStatus {
                     exit_code: Some(if is_base { 1 } else { 0 }),
                     timed_out: false,

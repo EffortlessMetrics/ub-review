@@ -9521,13 +9521,14 @@ def cargo_test_cases(root: pathlib.Path, command: dict) -> set[tuple[str, str]]:
         elif line.startswith("test result: "):
             result = re.fullmatch(
                 r"test result: (ok|FAILED)\. ([0-9]{1,20}) passed; ([0-9]{1,20}) failed; "
-                r"([0-9]{1,20}) ignored; ([0-9]{1,20}) measured; [0-9]{1,20} filtered out; "
+                r"([0-9]{1,20}) ignored; ([0-9]{1,20}) measured; ([0-9]{1,20}) filtered out; "
                 r"finished in ([0-9]+(?:\.[0-9]+)?)s", line,
             )
             if (not result or len(passed) != int(result[2]) or len(failed) != int(result[3])
                     or expected != sum(int(result[i]) for i in range(2, 6))
                     or result[1] != ("FAILED" if failed else "ok")
-                    or not math.isfinite(float(result[6])) or (passing and failed)):
+                    or expected >= 1 << 64 or int(result[6]) >= 1 << 64
+                    or not math.isfinite(float(result[7])) or (passing and failed)):
                 return set()
             target = next(harness, None)
             if not target:
@@ -11789,7 +11790,8 @@ def self_test_cargo_test_execution() -> None:
             lambda: require_proof_receipt_schema(root, dict(receipt, commands=commands[:1], result="head_passed")),
         )
         for output in ("", "error[E0425]: missing API\n", failed.replace("api", "other"),
-                       failed.replace("1 failed", "2 failed"), failed + "running 2 tests\n"):
+                       failed.replace("1 failed", "2 failed"), failed + "running 2 tests\n",
+                       failed.replace("1 filtered out", "18446744073709551616 filtered out")):
             base.write_text(output, encoding="utf-8")
             require_proof_receipt_schema(root, missing)
             expect_self_test_failure("missing test evidence", "matching completed cases",

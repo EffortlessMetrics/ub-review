@@ -2264,7 +2264,7 @@ mod tests {
     use super::*;
     use crate::task_ledger_artifact::build_task_ledger_artifacts;
     use crate::test_parse::command_display_with_env;
-    use crate::tests::test_run_args;
+    use crate::tests::{LIBTEST_FIXTURE_STDERR, test_run_args};
     use crate::{CommandStatus, DiffContext, DiffFlags};
 
     fn portfolio_revision() -> crate::RevisionRef {

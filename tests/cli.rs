@@ -9441,6 +9441,12 @@ fn write_fake_cargo(dir: &Path) -> Result<()> {
             &script,
             r#"#!/bin/sh
 echo "fake cargo $*"
+if [ "$1" = test ] && [ "$2" = --locked ] && [ "$#" = 3 ]; then
+  echo "     Running unittests src/lib.rs (target/debug/deps/fixture-abc)" >&2
+  echo "running 1 test"
+  echo "test $3 ... ok"
+  echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s"
+fi
 config="$(dirname "$0")/fake-cargo-config.txt"
 if [ -f "$config" ]; then
   log=$(sed -n 's/^log=//p' "$config" | head -n 1)
@@ -9555,6 +9561,12 @@ fn config_value(key: &str) -> Option<String> {
 fn main() {
     let args = env::args().skip(1).collect::<Vec<_>>();
     println!("fake cargo {}", args.join(" "));
+    if args.len() == 3 && args[0] == "test" && args[1] == "--locked" {
+        eprintln!("     Running unittests src/lib.rs (target/debug/deps/fixture-abc.exe)");
+        println!("running 1 test");
+        println!("test {} ... ok", args[2]);
+        println!("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s");
+    }
     if let Some(path) = config_value("log") {
         let _ = fs::OpenOptions::new()
             .create(true)
