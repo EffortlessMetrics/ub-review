@@ -17,6 +17,7 @@ use xtask::release_publish;
 // xtask is workspace-only. The installed CLI has no dependency on xtask.
 #[path = "../../src/sensors/ripr/input.rs"]
 mod ripr_input;
+mod ripr_ledger;
 
 fn main() {
     if let Err(error) = run() {
@@ -66,6 +67,7 @@ fn run() -> Result<()> {
                 );
             }
         }
+        "ripr-ledger" => ripr_ledger::run(&root, args)?,
         "ripr" => {
             let options = RiprOptions::parse(args)?;
             run_local_ripr(&root, options)?;
@@ -102,7 +104,7 @@ fn run() -> Result<()> {
         }
         other => {
             bail!(
-                "unknown xtask command `{other}`; expected policy-check, policy-inventory, audit, precommit, ripr, smoke-base, calibration-report, render-release-notes, validate-release, release-packet-digest, prove-install, or help"
+                "unknown xtask command `{other}`; expected policy-check, policy-inventory, audit, precommit, ripr, ripr-ledger, smoke-base, calibration-report, render-release-notes, validate-release, release-packet-digest, prove-install, or help"
             )
         }
     }
@@ -126,6 +128,7 @@ cargo xtask commands
   cargo xtask policy-inventory  print receipt and CI policy counts
   cargo xtask audit             run cargo-audit for RUSTSEC advisories (advisory)
   cargo xtask precommit         run diff-scoped Rust precommit checks
+  cargo xtask ripr-ledger       plan, apply or verify exact suppression changes, or inspect history
   cargo xtask ripr              reproduce hosted ripr ready-mode feedback locally
   cargo xtask smoke-base        select a non-empty local smoke diff base
   cargo xtask calibration-report <dir>  aggregate review/calibration.json files

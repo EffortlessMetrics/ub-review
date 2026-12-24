@@ -11,6 +11,8 @@ feeding it back into agent lanes without copying unimplemented claims.
 - Seed `policy/allow.toml` as the default source-tree exception ledger.
 - Add separate suppression ledgers only when real volume makes them easier to
   review than the consolidated ledger.
+- For this repository, use the [RIPR transaction guide](RIPR_SUPPRESSION_TRANSACTIONS.md)
+  to preview exact changes and verify the receipt against the resulting file.
 - Seed CI budget/routing ledgers when the repo needs risk-routed verification.
 - Prefer `#[expect(..., reason = "...")]` over bare `#[allow(...)]` for durable
   Clippy suppressions, with a matching debt or exception receipt.
