@@ -717,7 +717,7 @@ fn receipt_matches_request_on_head(receipt: &ProofReceipt, request_id: &str, hea
 fn proof_request_terminal_status(result: &str) -> &'static str {
     match result {
         "discriminating" | "head_passed" | "sanitizer_clean" => "satisfied",
-        "non_discriminating" | "executed" => "executed",
+        "non_discriminating" | "test_execution_unproven" | "executed" => "executed",
         "skipped_budget" | "skipped_profile" | "skipped_nightly" | "skipped_unresolved" => {
             "deferred"
         }
@@ -1765,6 +1765,7 @@ index 1111111..2222222 100644
             ("head_passed", "satisfied"),
             ("sanitizer_clean", "satisfied"),
             ("non_discriminating", "executed"),
+            ("test_execution_unproven", "executed"),
             ("executed", "executed"),
             ("skipped_budget", "deferred"),
             ("skipped_profile", "deferred"),

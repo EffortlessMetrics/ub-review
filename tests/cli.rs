@@ -9784,3 +9784,84 @@ fn audit_ci_rejects_unrepresentable_history_window() -> Result<()> {
     assert!(!temp.path().join("target/ub-review").exists());
     Ok(())
 }
+
+#[test]
+fn cargo_compile_failure_and_empty_test_filter_do_not_establish_a_repair() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    for filter in ["calls_new_api", "no_matching_case"] {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        write_file(
+            &repo.join("Cargo.toml"),
+            "[package]\nname = \"proof-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?;
+        write_file(
+            &repo.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"proof-app\"\nversion = \"0.1.0\"\n",
+        )?;
+        init_minimal_repo(&repo)?;
+        // Production adds an API. The test-only patch compiles on HEAD and
+        // fails to compile on base, before libtest can run an assertion.
+        write_file(&repo.join("src/lib.rs"), "pub fn new_api() -> u8 { 42 }\n")?;
+        write_file(
+            &repo.join("tests/check.rs"),
+            "#[test]\nfn calls_new_api() { assert_eq!(proof_app::new_api(), 42); }\n",
+        )?;
+        run(&repo, "git", &["add", "."])?;
+        run(&repo, "git", &["commit", "-m", "exercise the new API"])?;
+        let config = temp.path().join("config.toml");
+        write_file(
+            &config,
+            &format!(
+                r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "api"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "cargo test --locked --offline --test check {filter} -- --exact"
+reason = "Exercise the API"
+cost = "focused-test"
+timeout_sec = 60
+required = true
+"#
+            ),
+        )?;
+        run_impact_fixture_with_config(temp.path(), &config)?;
+        let out = temp.path().join("packet");
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(out.join("review/proof_receipts.json"))?)?;
+        let proof = rows
+            .iter()
+            .find(|row| row["kind"] == "focused-red-green")
+            .context("missing focused comparison")?;
+        let commands = json_array_field(proof, "commands")?;
+        assert_eq!(commands[0]["exit_code"], 0);
+        if filter == "calls_new_api" {
+            assert_eq!(commands.len(), 2);
+            assert_eq!(commands[1]["exit_code"], 101);
+            let errors = fs::read_to_string(out.join(json_str_field(&commands[1], "stderr")?))?;
+            assert!(
+                errors.contains("E0425") && errors.contains("new_api"),
+                "{errors}"
+            );
+        } else {
+            let output = fs::read_to_string(out.join(json_str_field(&commands[0], "stdout")?))?;
+            assert!(output.contains("running 0 tests"), "{output}");
+            assert_eq!(
+                commands.len(),
+                1,
+                "zero tests cannot justify a baseline run"
+            );
+        }
+        assert_eq!(proof["result"], "test_execution_unproven", "{proof}");
+        let gate = read_json(&out.join("review/gate_outcome.json"))?;
+        assert_eq!(gate["required_proof"]["passed"], 0);
+        assert_eq!(gate["required_proof"]["failed"], 0);
+        assert_eq!(gate["required_proof"]["skipped"], 1);
+        assert_ne!(gate["gate_result"], "pass");
+    }
+    Ok(())
+}

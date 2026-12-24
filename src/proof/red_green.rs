@@ -9,6 +9,128 @@ use anyhow::{Context, Result};
 use crate::task_ledger::TaskNonExecutionDisposition;
 use crate::*;
 
+/// Cargo returns 101 for both compilation errors and failing tests, and
+/// returns zero when a filter selected nothing. Keep the process outcome in
+/// the command receipt. A test verdict additionally requires completed cases.
+enum CargoWitness {
+    NotApplicable,
+    Unproven,
+    Cases(BTreeSet<String>),
+}
+
+impl CargoWitness {
+    fn read(out: &Path, spec: &ProofCommandSpec, command: &ProofCommandReceipt) -> Self {
+        if !matches!(spec.argv.as_slice(), [program, subcommand, ..] if program == "cargo" && subcommand == "test")
+            || !matches!(command.status.as_str(), "passed" | "failed")
+            || command.exit_code.is_none()
+            || command.timed_out
+        {
+            return Self::NotApplicable;
+        }
+        // This is the broker's own bounded stream, not an arbitrary path
+        // supplied by a model or a recorded packet.
+        let Some(cases) = std::fs::read(out.join(&command.stdout))
+            .ok()
+            .and_then(|bytes| {
+                libtest_cases(
+                    std::str::from_utf8(&bytes).ok()?,
+                    command.status == "passed",
+                )
+            })
+        else {
+            return Self::Unproven;
+        };
+        Self::Cases(cases)
+    }
+
+    fn unproven(&self) -> bool {
+        matches!(self, Self::Unproven)
+    }
+
+    fn comparable_to(&self, head: &Self) -> bool {
+        match (self, head) {
+            (Self::Cases(base), Self::Cases(head)) => !base.is_disjoint(head),
+            (Self::NotApplicable, _) => true,
+            _ => false,
+        }
+    }
+}
+
+// Parse standard uncolored libtest output conservatively. Cargo may run
+// multiple harnesses, some of which match zero tests. Require a completed
+// harness and an actual case consistent with the exit status. Decline credit
+// for incomplete output, an unsupported harness, or a zero/ignored-only run.
+fn libtest_cases(output: &str, success: bool) -> Option<BTreeSet<String>> {
+    let mut cases = BTreeSet::new();
+    let mut expected = None;
+    let mut passed = Vec::new();
+    let mut failed = Vec::new();
+    for line in output.lines() {
+        if let Some(count) = line.strip_prefix("running ").and_then(|line| {
+            line.strip_suffix(" tests")
+                .or_else(|| line.strip_suffix(" test"))
+        }) {
+            if expected.is_some() {
+                return None;
+            }
+            expected = Some(count.parse::<usize>().ok()?);
+        } else if let Some(row) = line.strip_prefix("test result: ") {
+            let (verdict, counts) = row.split_once(". ")?;
+            let mut fields = counts.split("; ");
+            let mut count = |suffix| fields.next()?.strip_suffix(suffix)?.parse::<usize>().ok();
+            let n_passed = count(" passed")?;
+            let n_failed = count(" failed")?;
+            let ignored = count(" ignored")?;
+            let measured = count(" measured")?;
+            count(" filtered out")?;
+            let elapsed = fields
+                .next()?
+                .strip_prefix("finished in ")?
+                .strip_suffix('s')?;
+            if fields.next().is_some()
+                || !elapsed.parse::<f64>().ok()?.is_finite()
+                || n_passed != passed.len()
+                || n_failed != failed.len()
+                || expected.take()?
+                    != n_passed
+                        .checked_add(n_failed)?
+                        .checked_add(ignored)?
+                        .checked_add(measured)?
+                || verdict != if n_failed == 0 { "ok" } else { "FAILED" }
+                || (success && n_failed != 0)
+            {
+                return None;
+            }
+            cases.extend(
+                if success { &passed } else { &failed }
+                    .iter()
+                    .map(|name: &&str| (*name).to_owned()),
+            );
+            passed.clear();
+            failed.clear();
+        } else if expected.is_some()
+            && let Some((name, verdict)) = line
+                .strip_prefix("test ")
+                .and_then(|line| line.rsplit_once(" ... "))
+            && !name.trim().is_empty()
+        {
+            match verdict {
+                "ok" => passed.push(name),
+                "FAILED" => failed.push(name),
+                _ => {}
+            }
+        }
+    }
+    (expected.is_none() && !cases.is_empty()).then_some(cases)
+}
+
+fn missing_test_reason(command: &ProofCommandReceipt) -> String {
+    format!(
+        "{} Cargo test did not establish a matching completed case. Check the filter and build diagnostics in {} and {}.",
+        command.side, command.stdout, command.stderr
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "tracked in policy/allow.toml#clippy-too-many-arguments-artifact-writers"
@@ -164,14 +286,20 @@ where
                     execution_phase,
                     &mut runner,
                 )?;
+                let witness = CargoWitness::read(out, &head_spec, &head);
                 let result = match head.status.as_str() {
+                    _ if witness.unproven() => "test_execution_unproven",
                     "passed" => "head_passed",
                     "failed" if head.exit_code.is_some() => "head_failed",
                     "failed" => "terminated_without_exit_code",
                     "timed_out" => "timed_out",
                     _ => "skipped_profile",
                 };
-                let reason = format!("HEAD proof {}: {}", head.status, head.reason);
+                let reason = if witness.unproven() {
+                    missing_test_reason(&head)
+                } else {
+                    format!("HEAD proof {}: {}", head.status, head.reason)
+                };
                 focused_head_receipt(diff, &task, vec![head], result.to_owned(), reason)
             }
             FocusedProofMode::RedGreen => run_focused_red_green_proof_task(
@@ -308,6 +436,17 @@ where
         execution_phase,
         runner,
     )?;
+    let head_witness = CargoWitness::read(out, &head_spec, &head);
+    if head_witness.unproven() {
+        let reason = missing_test_reason(&head);
+        return Ok(focused_red_green_receipt(
+            diff,
+            task,
+            vec![head],
+            "test_execution_unproven".to_owned(),
+            reason,
+        ));
+    }
     let head_status = head.status.clone();
     if head_status != "passed" {
         let result = match head_status.as_str() {
@@ -376,7 +515,12 @@ where
         Some(&mut cleanup),
         runner,
     )?;
+    let base_witness = CargoWitness::read(out, &base_spec, &base);
     let (result, reason) = match base.status.as_str() {
+        _ if !base_witness.comparable_to(&head_witness) => (
+            "test_execution_unproven".to_owned(),
+            missing_test_reason(&base),
+        ),
         "failed" if base.exit_code.is_some() => (
             "discriminating".to_owned(),
             format!("HEAD passed; base+tests failed: {}", base.reason),
@@ -408,6 +552,11 @@ where
         result,
         reason,
     ))
+}
+
+#[cfg(test)]
+pub(crate) fn libtest_fixture_output(success: bool) -> &'static str {
+    if success { tests::PASS } else { tests::FAIL }
 }
 
 #[cfg(test)]
@@ -471,6 +620,43 @@ mod tests {
         })
     }
 
+    pub(super) const PASS: &str = "running 1 test\ntest classifies_boundary ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    pub(super) const FAIL: &str = "running 1 test\ntest classifies_boundary ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    const EMPTY: &str = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s\n";
+
+    #[test]
+    fn rust_test_credit_requires_matching_completed_cases() -> Result<()> {
+        assert!(libtest_cases(EMPTY, true).is_none());
+        assert!(libtest_cases("error[E0425]: missing function", false).is_none());
+        assert!(libtest_cases(PASS, false).is_none());
+        assert!(libtest_cases(FAIL, true).is_none());
+        assert!(libtest_cases(&PASS.replace("1 passed", "2 passed"), true).is_none());
+        assert!(libtest_cases(&FAIL.replace("running 1 test", ""), false).is_none());
+        assert!(libtest_cases(&format!("{PASS}running 1 test\n"), true).is_none());
+        assert!(
+            libtest_cases(
+                &PASS
+                    .replace(" ... ok", " ... ignored")
+                    .replace("1 passed", "0 passed")
+                    .replace("0 ignored", "1 ignored"),
+                true
+            )
+            .is_none()
+        );
+        let head = CargoWitness::Cases(
+            libtest_cases(&format!("{EMPTY}{PASS}{EMPTY}"), true).context("one completed case")?,
+        );
+        let base = CargoWitness::Cases(libtest_cases(FAIL, false).context("failure")?);
+        let other = CargoWitness::Cases(
+            libtest_cases(&FAIL.replace("classifies_boundary", "other"), false)
+                .context("other failure")?,
+        );
+        assert!(base.comparable_to(&head));
+        assert!(!other.comparable_to(&head));
+        assert!(!CargoWitness::Unproven.comparable_to(&head));
+        Ok(())
+    }
+
     fn cargo_test_task() -> FocusedTestTask {
         let spec = ProofCommandSpec {
             argv: vec![
@@ -532,14 +718,7 @@ mod tests {
                 let has_fix = source.contains("value >= 10");
                 observed.push((has_test, has_fix));
                 let success = !has_test || has_fix;
-                fs::write(
-                    stdout,
-                    if success {
-                        b"ok\n".as_slice()
-                    } else {
-                        b"FAILED\n".as_slice()
-                    },
-                )?;
+                fs::write(stdout, if success { PASS } else { FAIL })?;
                 fs::write(stderr, b"")?;
                 Ok(CommandStatus {
                     exit_code: Some(i32::from(!success)),
@@ -830,8 +1009,9 @@ mod tests {
                 vec![cargo_test_task()],
                 None,
                 ProofExecutionPhase::ModelRequest,
-                |_, _, _, _, _, _, _| {
+                |_, _, _, _, stdout, _, _| {
                     calls += 1;
+                    fs::write(stdout, if calls == 1 { PASS } else { FAIL })?;
                     Ok(CommandStatus {
                         exit_code: Some(if calls == 1 { 0 } else { 101 }),
                         timed_out: false,
@@ -880,7 +1060,7 @@ mod tests {
             None,
             ProofExecutionPhase::ModelRequest,
             |_root, _argv, _env, _timeout, stdout, stderr, _observe_process| {
-                fs::write(stdout, b"ok\n")?;
+                fs::write(stdout, PASS)?;
                 fs::write(stderr, b"")?;
                 Ok(CommandStatus {
                     exit_code: Some(0),
@@ -937,7 +1117,7 @@ mod tests {
                 |_root, _argv, _env, _timeout, stdout, stderr, observe_process| {
                     command_calls += 1;
                     observe_process(CommandProcessObservation::Spawned);
-                    fs::write(stdout, b"")?;
+                    fs::write(stdout, if command_calls == 1 { PASS } else { FAIL })?;
                     fs::write(stderr, b"")?;
                     if command_calls == 1 {
                         return Ok(CommandStatus {
@@ -1040,7 +1220,7 @@ mod tests {
                     |_root, _argv, _env, _timeout, stdout, stderr, observe_process| {
                         command_calls += 1;
                         observe_process(CommandProcessObservation::Spawned);
-                        fs::write(stdout, b"")?;
+                        fs::write(stdout, FAIL)?;
                         fs::write(stderr, b"")?;
                         Ok(CommandStatus {
                             exit_code: head_exit_code,
@@ -1191,7 +1371,7 @@ mod tests {
             ProofExecutionPhase::ModelRequest,
             &mut |_root, _argv, _env, _timeout, stdout, stderr, observe_process| {
                 observe_process(CommandProcessObservation::Spawned);
-                fs::write(stdout, b"ok\n")?;
+                fs::write(stdout, PASS)?;
                 fs::write(stderr, b"")?;
                 Ok(CommandStatus {
                     exit_code: Some(0),

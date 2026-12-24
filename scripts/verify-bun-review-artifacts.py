@@ -5140,6 +5140,8 @@ def routed_status_for_proof_receipt(receipt: dict) -> str:
         return "tool-confirmed"
     if result in {
         "non_discriminating",
+        "test_execution_unproven",
+        "terminated_without_exit_code",
         "base_patch_failed",
         "timed_out",
         "skipped_budget",
@@ -9452,6 +9454,85 @@ def require_proof_request_schema(request: dict) -> None:
         fail(f"proof request has unsupported status: {request!r}")
 
 
+def cargo_test_cases(root: pathlib.Path, command: dict) -> set[str]:
+    # A Cargo process status alone cannot distinguish assertion failures from
+    # compiler failure, or a passing test from an empty filter. Read only the
+    # bounded packet stream whose canonical path was checked above.
+    path = root / pathlib.PurePosixPath(command["stdout"].replace("\\", "/"))
+    try:
+        if not path.resolve(strict=True).is_relative_to(root.resolve(strict=True)):
+            fail("cargo test stdout resolves outside the review packet")
+        with path.open("rb") as stream:
+            data = stream.read(PROOF_COMMAND_STREAM_MAX_BYTES + 1)
+        if len(data) > PROOF_COMMAND_STREAM_MAX_BYTES:
+            fail("cargo test stdout exceeds the command stream limit")
+        output = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return set()
+    except (OSError, RuntimeError) as error:
+        fail(f"cargo test stdout is unavailable: {error}")
+
+    passing = command["status"] == "passed"
+    expected = None
+    passed, failed, cases = [], [], set()
+    for line in output.splitlines():
+        start = re.fullmatch(r"running ([0-9]{1,20}) tests?", line)
+        if start:
+            if expected is not None:
+                return set()
+            expected = int(start[1])
+        elif line.startswith("test result: "):
+            result = re.fullmatch(
+                r"test result: (ok|FAILED)\. ([0-9]{1,20}) passed; ([0-9]{1,20}) failed; "
+                r"([0-9]{1,20}) ignored; ([0-9]{1,20}) measured; [0-9]{1,20} filtered out; "
+                r"finished in ([0-9]+(?:\.[0-9]+)?)s", line,
+            )
+            if (not result or len(passed) != int(result[2]) or len(failed) != int(result[3])
+                    or expected != sum(int(result[i]) for i in range(2, 6))
+                    or result[1] != ("FAILED" if failed else "ok")
+                    or not math.isfinite(float(result[6])) or (passing and failed)):
+                return set()
+            cases.update(passed if passing else failed)
+            expected, passed, failed = None, [], []
+        elif expected is not None and line.startswith("test "):
+            name, sep, verdict = line[5:].rpartition(" ... ")
+            if sep and name.strip() and verdict in {"ok", "FAILED"}:
+                (passed if verdict == "ok" else failed).append(name)
+    return cases if expected is None else set()
+
+
+def require_cargo_test_execution(root: pathlib.Path, receipt: dict) -> None:
+    result, commands = receipt["result"], receipt["commands"]
+    if result == "terminated_without_exit_code":
+        if commands[-1]["status"] != "failed" or commands[-1].get("exit_code") is not None:
+            fail("interrupted proof result requires a failed command without an exit code")
+        return
+    expected = {
+        "head_passed": ["passed"], "head_failed": ["failed"],
+        "discriminating": ["passed", "failed"], "non_discriminating": ["passed", "passed"],
+    }
+    if result not in expected and result != "test_execution_unproven":
+        return
+    argv = [record["command"].split() for record in commands]
+    if not any(tokens[:2] == ["cargo", "test"] for tokens in argv):
+        if result == "test_execution_unproven":
+            fail("unproven Cargo execution requires a cargo test command")
+        return
+    if (receipt["kind"] == "focused-build" or any(tokens != argv[0] for tokens in argv)
+            or any(row["status"] not in {"passed", "failed"}
+                   or row["exit_code"] is None or row["timed_out"] for row in commands)):
+        fail("cargo test proof has inconsistent command identities or process outcomes")
+    if result in expected and expected[result] != [row["status"] for row in commands]:
+        fail("cargo test result contradicts the command outcomes")
+    cases = [cargo_test_cases(root, command) for command in commands]
+    if len(cases) == 2 and not cases[0]:
+        fail("cargo test baseline lacks a completed HEAD case")
+    established = bool(set.intersection(*cases))
+    if established != (result != "test_execution_unproven"):
+        fail("cargo test result contradicts matching completed cases")
+
+
+
 def require_proof_receipt_schema(root: pathlib.Path, receipt: dict) -> None:
     if receipt.get("schema") != "ub-review.proof_receipt.v1":
         fail(f"proof receipt has wrong schema: {receipt!r}")
@@ -9471,6 +9552,8 @@ def require_proof_receipt_schema(root: pathlib.Path, receipt: dict) -> None:
         "skipped_unresolved",
         "discriminating",
         "non_discriminating",
+        "test_execution_unproven",
+        "terminated_without_exit_code",
         "base_patch_failed",
     }:
         fail(f"proof receipt has unsupported result: {receipt!r}")
@@ -9494,6 +9577,7 @@ def require_proof_receipt_schema(root: pathlib.Path, receipt: dict) -> None:
         fail("proof receipt command sides contradict kind or cardinality")
     if len(commands) == 2 and commands[0]["status"] != "passed":
         fail("proof receipt command roles require passed HEAD before baseline")
+    require_cargo_test_execution(root, receipt)
     if receipt["result"] == "skipped_unresolved":
         statuses = [command["status"] for command in commands]
         if statuses != (["skipped"] if len(commands) == 1 else ["passed", "skipped"]):
@@ -11612,6 +11696,64 @@ def self_test_tool_status_metadata_mismatch_fails() -> None:
     require_tool_status_matches_resolved("ripr", resolved_entry, status_entry)
 
 
+def self_test_cargo_test_execution() -> None:
+    with tempfile.TemporaryDirectory() as directory:
+        root = pathlib.Path(directory)
+        commands = []
+        for side in ("head", "base-plus-tests"):
+            folder = root / "proof" / "cargo-test" / side
+            folder.mkdir(parents=True)
+            for stream in ("stdout", "stderr"):
+                (folder / f"{stream}.txt").write_bytes(b"")
+            commands.append({
+                "side": side, "command": "cargo test --locked --test api", "env": {},
+                "status": "passed" if side == "head" else "failed",
+                "exit_code": 0 if side == "head" else 101,
+                "timed_out": False, "duration_ms": 5, "timeout_sec": 60,
+                "stdout": f"proof/cargo-test/{side}/stdout.txt",
+                "stderr": f"proof/cargo-test/{side}/stderr.txt", "reason": "completed",
+            })
+        receipt = {
+            "schema": "ub-review.proof_receipt.v1", "id": "cargo-test",
+            "kind": "focused-red-green", "test_patch_mode": "base-plus-tests",
+            "base": "a" * 40, "head": "b" * 40, "result": "discriminating",
+            "reason": "controlled", "commands": commands, "requested_by": [], "request_ids": [],
+        }
+        missing = dict(receipt, result="test_execution_unproven")
+        if routed_status_for_proof_receipt(missing) != "missing-evidence":
+            fail("unproven Cargo execution must be missing evidence")
+        head, base = (root / command["stdout"] for command in commands)
+        passed = ("running 1 test\ntest api ... ok\n\ntest result: ok. 1 passed; 0 failed; "
+                  "0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n")
+        failed = ("running 1 test\ntest api ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; "
+                  "0 ignored; 0 measured; 1 filtered out; finished in 0.00s\n")
+        empty = ("running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; "
+                 "0 measured; 2 filtered out; finished in 0.00s\n")
+        head.write_text(empty, encoding="utf-8")
+        require_proof_receipt_schema(root, dict(missing, commands=commands[:1]))
+        expect_self_test_failure("zero matched", "matching completed cases",
+                                 lambda: require_proof_receipt_schema(
+                                     root, dict(receipt, commands=commands[:1], result="head_passed")))
+        head.write_text(empty + passed + empty, encoding="utf-8")
+        for output in ("", "error[E0425]: missing API\n", failed.replace("api", "other"),
+                       failed.replace("1 failed", "2 failed"), failed + "running 2 tests\n"):
+            base.write_text(output, encoding="utf-8")
+            require_proof_receipt_schema(root, missing)
+            expect_self_test_failure("missing test evidence", "matching completed cases",
+                                     lambda: require_proof_receipt_schema(root, receipt))
+        base.write_text(failed, encoding="utf-8")
+        require_proof_receipt_schema(root, receipt)
+        expect_self_test_failure("inconsistent missing evidence", "matching completed cases",
+                                 lambda: require_proof_receipt_schema(root, missing))
+        expect_self_test_failure("contradictory process", "command outcomes",
+                                 lambda: require_proof_receipt_schema(
+                                     root, dict(receipt, result="non_discriminating")))
+        expect_self_test_failure("unbound process", "without an exit code",
+                                 lambda: require_proof_receipt_schema(
+                                     root, dict(receipt, result="terminated_without_exit_code")))
+
+
+
 def self_test_non_discriminating_routes_as_missing_evidence() -> None:
     status = routed_status_for_proof_receipt(
         {
@@ -11835,6 +11977,12 @@ def self_test_proof_command_exit_contract() -> None:
             )
             require_proof_receipt_ndjson(root, load_json(root / "review/proof_receipts.json"))
 
+        passed = ("running 1 test\ntest controlled_fixture ... ok\n\ntest result: ok. 1 passed; "
+                  "0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n")
+        failed = ("running 1 test\ntest controlled_fixture ... FAILED\n\ntest result: FAILED. 0 passed; "
+                  "1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n")
+        for command in commands:
+            (root / command["stdout"]).write_text(passed, encoding="utf-8")
         verify(receipt)
         skipped = dict(commands[1], status="skipped", exit_code=None, duration_ms=0, timeout_sec=0)
         unresolved = dict(receipt, result="skipped_unresolved", commands=[commands[0], skipped])
@@ -11842,8 +11990,15 @@ def self_test_proof_command_exit_contract() -> None:
         verify(dict(receipt, result="head_passed", commands=[commands[0]]))
         verify(dict(receipt, result="skipped_profile", commands=[dict(skipped, side="head",
                     stdout=commands[0]["stdout"], stderr=commands[0]["stderr"], timeout_sec=30)]))
-        for code in (101, None):
-            verify(dict(receipt, result="head_failed", commands=[dict(commands[0], status="failed", exit_code=code)]))
+        (root / commands[0]["stdout"]).write_text(failed, encoding="utf-8")
+        verify(dict(receipt, result="head_failed", commands=[dict(commands[0], status="failed", exit_code=101)]))
+        interrupted = dict(commands[0], status="failed", exit_code=None)
+        verify(dict(receipt, result="terminated_without_exit_code", commands=[interrupted]))
+        expect_self_test_failure(
+            "signal cannot prove a Cargo test failure", "process outcomes",
+            lambda: verify(dict(receipt, result="head_failed", commands=[interrupted])),
+        )
+        (root / commands[0]["stdout"]).write_text(passed, encoding="utf-8")
         verify(dict(receipt, result="timed_out", commands=[dict(commands[0], status="timed_out",
                     exit_code=None, timed_out=True)]))
 
@@ -17618,6 +17773,7 @@ def run_self_tests() -> None:
     )
     self_test_coverage_sidecar_receipts()
     self_test_non_discriminating_routes_as_missing_evidence()
+    self_test_cargo_test_execution()
     self_test_skipped_unresolved_receipt_contract()
     self_test_proof_command_exit_contract()
     self_test_unavailable_proof_elapsed_time()

@@ -2389,7 +2389,12 @@ mod tests {
                 ProofExecutionPhase::InitialImpact,
                 |_root, argv, _env, _timeout, stdout, stderr, _observe| {
                     initial_commands.push(argv.to_vec());
-                    fs::write(stdout, b"initial target result\n")?;
+                    fs::write(
+                        stdout,
+                        libtest_fixture_output(
+                            !stdout.to_string_lossy().contains("base-plus-tests"),
+                        ),
+                    )?;
                     fs::write(stderr, b"")?;
                     let success = !stdout.to_string_lossy().contains("base-plus-tests");
                     Ok(CommandStatus {
@@ -2452,7 +2457,7 @@ mod tests {
                 &[],
                 |_root, argv, _env, _timeout, stdout, stderr, _observe| {
                     requested_commands.push(argv.to_vec());
-                    fs::write(stdout, b"requested target fails\n")?;
+                    fs::write(stdout, libtest_fixture_output(false))?;
                     fs::write(stderr, b"")?;
                     Ok(CommandStatus {
                         exit_code: Some(1),
@@ -2532,6 +2537,24 @@ mod tests {
             "/C".to_owned(),
             format!("exit {code}"),
         ];
+        argv
+    }
+
+    fn test_exit_fixture_argv(code: u8) -> Vec<String> {
+        let mut argv = exit_fixture_argv(code);
+        let output = libtest_fixture_output(code == 0);
+        #[cfg(unix)]
+        let command = format!("printf '%s' '{output}'; exit {code}");
+        #[cfg(windows)]
+        let command = format!(
+            "{}exit {code}",
+            output
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|line| format!("echo {line}&"))
+                .collect::<String>()
+        );
+        argv[2] = command;
         argv
     }
 
@@ -2625,8 +2648,8 @@ mod tests {
                             ]
                         }
                         ("cancellation", _) => exit_fixture_argv(0),
-                        ("failure", _) | (_, true) => exit_fixture_argv(7),
-                        _ => exit_fixture_argv(0),
+                        ("failure", _) | (_, true) => test_exit_fixture_argv(7),
+                        _ => test_exit_fixture_argv(0),
                     };
                     let status = run_command_to_files_with_spawn_observer(
                         root, &fixture, env, timeout, stdout, stderr, observer,
@@ -2803,7 +2826,7 @@ mod tests {
                 ensure!(timeout == 3);
                 let base = stdout.to_string_lossy().contains("base-plus-tests");
                 executed.push(if base { "base-plus-tests" } else { "head" });
-                fs::write(stdout, b"controlled semantic test")?;
+                fs::write(stdout, libtest_fixture_output(!base))?;
                 fs::write(stderr, b"")?;
                 Ok(CommandStatus {
                     success: !base,
@@ -3818,14 +3841,7 @@ mod tests {
                 test_commands.push(command_display_with_env(env, argv));
                 let is_base = stdout.to_string_lossy().contains("base-plus-tests");
                 ensure!(timeout == 60);
-                fs::write(
-                    stdout,
-                    if is_base {
-                        b"base failed\n".as_slice()
-                    } else {
-                        b"head ok\n".as_slice()
-                    },
-                )?;
+                fs::write(stdout, crate::libtest_fixture_output(!is_base))?;
                 fs::write(stderr, b"")?;
                 Ok(CommandStatus {
                     exit_code: Some(if is_base { 1 } else { 0 }),
@@ -5897,7 +5913,7 @@ mod tests {
                 |_, argv, env, timeout, stdout, stderr, _| {
                     assert_eq!(argv.join(" "), requests[1].command);
                     calls.push(timeout);
-                    fs::write(stdout, b"")?;
+                    fs::write(stdout, libtest_fixture_output(true))?;
                     fs::write(stderr, b"")?;
                     runner_clean(argv, env, timeout)
                 },
@@ -5986,7 +6002,7 @@ mod tests {
                 |_, argv, env, timeout, stdout, stderr, _| {
                     assert_eq!(argv.join(" "), command);
                     calls.push(timeout);
-                    fs::write(stdout, b"")?;
+                    fs::write(stdout, libtest_fixture_output(true))?;
                     fs::write(stderr, b"")?;
                     runner_clean(argv, env, timeout)
                 },

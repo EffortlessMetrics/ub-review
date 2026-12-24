@@ -198,6 +198,20 @@ pub(crate) fn render_missing_proof_receipt_summary(text: &mut String, receipt: &
         "base_patch_failed" => format!(
             "Base+tests proof was unavailable for `{command}` because the test-only patch did not apply cleanly."
         ),
+        "test_execution_unproven" => {
+            let side = if receipt
+                .commands
+                .iter()
+                .any(|command| command.side == "base-plus-tests")
+            {
+                "base+tests"
+            } else {
+                "HEAD"
+            };
+            format!(
+                "No matching completed Rust test on {side} for `{command}`. Check compilation and the test filter before claiming a repair."
+            )
+        }
         "terminated_without_exit_code" => {
             format!(
                 "Focused proof terminated without an exit code for `{command}`; no established test verdict."
