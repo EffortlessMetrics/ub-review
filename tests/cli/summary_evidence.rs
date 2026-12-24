@@ -418,6 +418,12 @@ fn plan_for_new_revision_does_not_relabel_an_old_run_gate_as_current() -> Result
     let current_head =
         super::run_capture_with_env(&fixture.repo, "git", &["rev-parse", "HEAD"], &[])?;
     let config = fixture.temp.path().join("replanned.toml");
+    write_file(
+        &config,
+        &format!(
+            "{CONFIG}\n[[lanes]]\nid = \"planned-test\"\nrole = \"Preflight review\"\nfocus = \"Review documentation\"\nreceives = []\n"
+        ),
+    )?;
     run(
         fixture.temp.path(),
         BIN,
@@ -446,10 +452,28 @@ fn plan_for_new_revision_does_not_relabel_an_old_run_gate_as_current() -> Result
             "outcomes": [{"tool":"ripr","required":true,"evaluated":false,"reason":"STALE_PLAN_TOOL"}]
         }))?,
     )?;
+    // Keep a packet for a lane ID also present in plan B, with a stale model.
+    let current_plan = read_json(&out.join("plan.json"))?;
+    let lane = &current_plan["lanes"][0];
+    let id = lane["id"].as_str().context("planned lane")?;
+    let model = lane["model_display"].as_str().context("planned model")?;
+    let old_lane = out.join("lanes").join(format!("{id}.md"));
+    assert!(!old_lane.exists());
+    fs::write(&old_lane, "Model: `STALE_MODEL_1554`\n")?;
     let planned_summary = fixture.summary(&out)?;
     assert!(!planned_summary.contains("STALE_PLAN_TOOL"));
     assert!(!planned_summary.contains("dry-run; sensor not executed"));
     assert!(planned_summary.contains("Plan only"));
+    assert!(!planned_summary.contains("STALE_MODEL_1554"));
+    assert!(planned_summary.contains(&format!("| `{id}` | `{model}` |")));
+    assert!(!planned_summary.contains(&format!("lanes/{id}.md")));
+    assert_eq!(
+        fs::read_to_string(&old_lane)?,
+        "Model: `STALE_MODEL_1554`\n"
+    );
+    // The next run must see its original directory again. Unknown lane
+    // files deliberately block replacement at the write boundary.
+    fs::remove_file(&old_lane)?;
     assert!(
         planned_summary.contains("- `docs/new-plan.md`"),
         "{planned_summary}"
@@ -910,11 +934,48 @@ fn draft_summary_leads_with_revision_bound_evidence_before_legacy_enforcement() 
         assert!(summary.contains("unavailable"), "{field}");
     }
 
+    let mut clean = gate.clone();
+    clean["gate_result"] = serde_json::json!("pass");
+    clean["analysis_result"] = serde_json::json!("clean");
+    for remaining in [
+        "reasons",
+        "sensor_coverage",
+        "evidence_gaps_advisory",
+        "evidence_gaps_blocking",
+    ] {
+        let mut contradiction = clean.clone();
+        contradiction["not_proven_reasons"] = if remaining == "reasons" {
+            serde_json::json!(["model-coverage: no usable lane"])
+        } else {
+            serde_json::json!([])
+        };
+        contradiction["sensor_coverage"] = serde_json::json!({
+            "required_total":1,"required_completed":u8::from(remaining != "sensor_coverage"),
+            "optional_total":0,"optional_completed":0,
+            "skipped":u8::from(remaining == "sensor_coverage"),"failed":0,"timed_out":0
+        });
+        for key in ["evidence_gaps_advisory", "evidence_gaps_blocking"] {
+            contradiction[key] = serde_json::json!(u8::from(remaining == key));
+        }
+        fs::write(&path, serde_json::to_vec(&contradiction)?)?;
+        let summary = fixture.summary(&out)?;
+        assert!(!summary.contains("Recorded evidence `PASS`"), "{remaining}");
+        assert!(summary.contains("Recorded evidence unavailable"));
+        assert_gate(&summary, "pass", 0);
+    }
     // The legacy v1 publication label is written when run prepares a payload.
     // No post transaction has occurred in this fixture.
     let terminal_path = out.join("review/terminal_state.json");
     let terminal_original = fs::read(&terminal_path)?;
     let mut terminal = read_json(&terminal_path)?;
+    for count in ["inline_comments", "substantive_summary_only_findings"] {
+        let mut material = terminal.clone();
+        material[count] = serde_json::json!(1);
+        fs::write(&terminal_path, serde_json::to_vec(&material)?)?;
+        fs::write(&path, &original)?;
+        let summary = fixture.summary(&out)?;
+        assert!(summary.contains("Recorded evidence unavailable"), "{count}");
+    }
     terminal["review_payload_status"] = serde_json::json!("prepared");
     fs::write(&terminal_path, serde_json::to_vec(&terminal)?)?;
     let mut prepared = gate.clone();

@@ -197,16 +197,25 @@ fn render_summary_for_phase(
     if phase == SummaryPhase::Complete {
         render_model_status_sections(&mut text, out);
     }
-    text.push_str("\n## Lane packets\n\n");
-    text.push_str("| Lane | Model | Packet |\n");
-    text.push_str("|---|---|---|\n");
-    for lane in lane_packet_summary_rows(out, plan) {
-        text.push_str(&format!(
-            "| `{}` | `{}` | `lanes/{}.md` |\n",
-            lane.id,
-            lane.model_display,
-            sanitize_artifact_name(&lane.id)
-        ));
+    if phase == SummaryPhase::Plan {
+        // A plan can reuse a directory without regenerating lane packets.
+        // Old packet text and links do not describe the newly planned lanes.
+        text.push_str("\n## Planned lanes\n\n| Lane | Model |\n|---|---|\n");
+        for lane in &plan.lanes {
+            text.push_str(&format!("| `{}` | `{}` |\n", lane.id, lane.model_display));
+        }
+    } else {
+        text.push_str("\n## Lane packets\n\n");
+        text.push_str("| Lane | Model | Packet |\n");
+        text.push_str("|---|---|---|\n");
+        for lane in lane_packet_summary_rows(out, plan) {
+            text.push_str(&format!(
+                "| `{}` | `{}` | `lanes/{}.md` |\n",
+                lane.id,
+                lane.model_display,
+                sanitize_artifact_name(&lane.id)
+            ));
+        }
     }
     text.push_str("\n## Diff flags\n\n");
     text.push_str(&format!(
@@ -736,6 +745,8 @@ struct RecordedModelCoverage {
 
 #[derive(Deserialize)]
 struct RecordedTerminal {
+    inline_comments: usize,
+    substantive_summary_only_findings: usize,
     model_mode: String,
     model_lanes: usize,
     usable_model_lanes: usize,
@@ -771,6 +782,10 @@ struct RecordedEvidence {
     analysis_result: Option<String>,
     publication_result: Option<String>,
     model_coverage: Option<RecordedModelCoverage>,
+    sensor_coverage: Option<crate::gate_truth::GateSensorCoverage>,
+    evidence_gaps_blocking: Option<usize>,
+    evidence_gaps_advisory: Option<usize>,
+    not_proven_reasons: Option<Vec<String>>,
 }
 
 impl RecordedEvidence {
@@ -819,20 +834,41 @@ impl RecordedEvidence {
         ) else {
             return false;
         };
-        if self.model_disposition().is_some() || publication == "posted" {
-            let Some(terminal) = fs::read(out.join("review/terminal_state.json"))
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<RecordedTerminal>(&bytes).ok())
-            else {
-                return false;
-            };
-            if (publication == "posted") != (terminal.review_payload_status == "prepared")
-                || self.model_coverage.as_ref().is_some_and(|model| {
-                    model.disposition.is_some() && !model.agrees_with(&terminal)
-                })
-            {
-                return false;
-            }
+        let Some(terminal) = fs::read(out.join("review/terminal_state.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<RecordedTerminal>(&bytes).ok())
+        else {
+            return false;
+        };
+        if (publication == "posted") != (terminal.review_payload_status == "prepared")
+            || self
+                .model_coverage
+                .as_ref()
+                .is_some_and(|model| model.disposition.is_some() && !model.agrees_with(&terminal))
+            || ((terminal.inline_comments > 0 || terminal.substantive_summary_only_findings > 0)
+                && (analysis != "findings" || publication == "not_needed"))
+        {
+            return false;
+        }
+        let (Some(reasons), Some(coverage)) = (&self.not_proven_reasons, self.sensor_coverage)
+        else {
+            return false;
+        };
+        let unproven = result == "not_proven"
+            || analysis == "not_proven"
+            || matches!(publication, "failed" | "not_proven");
+        if (unproven && reasons.is_empty())
+            || reasons.iter().any(|reason| reason.trim().is_empty())
+            || coverage.required_completed > coverage.required_total
+            || coverage.optional_completed > coverage.optional_total
+            || coverage.total().saturating_sub(coverage.completed()) != coverage.lost()
+            || (analysis == "clean"
+                && ((result == "pass" && !reasons.is_empty())
+                    || coverage.lost() > 0
+                    || self.evidence_gaps_advisory != Some(0)
+                    || self.evidence_gaps_blocking != Some(0)))
+        {
+            return false;
         }
         match (publication, conclusion, analysis) {
             ("failed" | "not_proven", _, _) => result == "not_proven",
