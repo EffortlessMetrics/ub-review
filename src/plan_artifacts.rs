@@ -30,7 +30,11 @@ pub(crate) fn prepare_plan(
         let (diff, revision) = if let Some((diff, revision, _)) = trusted_admission {
             (diff, revision)
         } else {
-            let diff = DiffContext::from_git(&args.root, &args.base, &args.head)?;
+            let diff = if args.merge_group {
+                crate::revision_admission::merge_group_diff(&args.root, &args.base, &args.head)?
+            } else {
+                DiffContext::from_git(&args.root, &args.base, &args.head)?
+            };
             // A1.2 (#949): admit the exact reviewed revision next to the diff so the
             // digests bind to the same changed-file set and patch. Ambiguity here is
             // an explicit evidence failure, never a relabeled identity. Hosted
@@ -73,7 +77,11 @@ pub(crate) fn prepare_plan(
                 return Ok(presence);
             }
             reviewed_verifier_presence(&revision.reviewed_commit_oid, |query| {
-                git_text(&args.root, &query)
+                if args.merge_group {
+                    crate::revision_admission::group_git_text(&args.root, &query)
+                } else {
+                    git_text(&args.root, &query)
+                }
             })
         })?;
         Ok((diff, box_state, plan, revision))

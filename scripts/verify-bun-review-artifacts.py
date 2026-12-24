@@ -16494,6 +16494,11 @@ def self_test_revision_binding_enforcement() -> None:
     ):
         write_self_test_json(admission_path, {**admission, **change})
         expect_self_test_failure(label, "[semantics_mismatch]", lambda: load_revision_binding(group))
+    for separator in ("\r\n", "\r", "\u2028"):
+        noncanonical = group_canonical.replace("\nhead=", separator + "head=", 1)
+        write_self_test_json(admission_path, {**admission, "identity_canonical": noncanonical,
+                                             "identity_digest": _recompute_identity_digest(noncanonical)})
+        expect_self_test_failure("non-LF G canonical form", "[missing_strong_binding]", lambda: load_revision_binding(group))
     contradictory = group_canonical.replace("merge=" + "3" * 40, "merge=" + "5" * 40)
     write_self_test_json(admission_path, {**admission, "identity_canonical": contradictory,
                                         "identity_digest": _recompute_identity_digest(contradictory)})

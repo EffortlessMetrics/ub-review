@@ -476,6 +476,12 @@ exact-head run/attempt is considered; it must complete with `success` or
 `failure`, and a failed run cannot authorize a retained `pass`. Missing or
 malformed evidence can never serialize `pass`.**
 
+The artifact, any present coordinator marker and every required proof
+must each name the selected nonempty `sha`, positive `run_id` and positive
+`attempt`. Missing or mixed identities cannot support a verdict, even when
+the final trees are identical. A proof still running before its deadline
+keeps the result pending. Re-observe all markers for the same attempt.
+
 Multiple observations for that same head, run ID and attempt must agree on
 status and conclusion after the existing whitespace/case normalization.
 Conflicting lifecycle observations cannot authorize a conclusion in either
@@ -492,6 +498,8 @@ terminal      exact-head-terminal             exact-head run completed and its
                                               pass / fail / inconclusive)
 pending       in-progress-replacement         a newer run is still in progress
                                               before the deadline
+pending       awaiting-proof                  a matching required proof is
+                                              still running before the deadline
 pending       awaiting-run                    no run observed yet, within the
                                               deadline
 inconclusive  missing-run                     no completed run for the head

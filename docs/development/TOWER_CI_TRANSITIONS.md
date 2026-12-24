@@ -141,7 +141,12 @@ existing helper and evidence while joining the following actual gaps:
   explicit H admission/G qualification aggregate and coordinated protection.
 - `revision_admission.rs` now admits an explicit `merge_group` subject with exact
   B/G commits, actual B-to-G diff, a clean G checkout and no PR head. Canonical
-  artifact validation preserves that identity and PR delivery refuses it. This
+  artifact validation preserves that identity and PR delivery refuses it. Actual-G
+  reads and diff construction disable replacement objects and isolate inherited
+  Git repository/index/configuration variables. A fresh private index from G
+  checks working bytes without inheriting assume-unchanged, skip-worktree or sparse
+  flags, and leaves the caller index unchanged; canonical readers require exact LF
+  normalization, including when a forged digest is recomputed. This
   object proof does not itself establish native queue membership or authority.
 - The independent baseline obtains its fixed command authority from protected
   `pull_request_target` source. Moving its event to `merge_group` alone would make
@@ -159,10 +164,32 @@ existing helper and evidence while joining the following actual gaps:
   request reconciliation and M custody. Rollback restores full PR qualification
   before queue-only enforcement is removed.
 
-The quality-bootstrap contract has callable and queue entries instead of a PR event. That
-small preparation does not claim the two expensive protected routes have migrated.
-`xtask policy-check` rejects new development subscribers and permits only the two
-explicit legacy roots until the coordinated cutover retires them. The release-tag
+The staged final catalog has one native `merge_group: checks_requested` caller,
+`queue-qualification.yml`, and no ordinary PR/push/review/comment/label roots.
+It joins the complete contained model-off gate, the immutable seven-population
+baseline at `3412736067397acb34ed6388ff5ff8cae68ecd83`, and the bootstrap contract.
+The contained gate definition is also pinned to that reviewed preparation SHA:
+G code cannot move the telemetry OIDC permission into candidate execution before
+the publisher checks source generation. Its checkout and analysis still use G.
+The internal Actions `ub-review/gate` finalizer requires every family to succeed;
+missing, skipped, cancelled and failed results cannot pass. `xtask policy-check`
+rejects all reintroduced ordinary roots, including cheap or skipped wrappers.
+The literal preparation SHA is published on `ci/1465-merge-group-source-20261104`;
+its reviewed callable definition must remain reachable. An arbitrary mutable
+branch/tag or a caller-supplied SHA is not an independent definition.
+
+This is coordinated activation source, not installed enforcement. Before landing
+it, qualify the existing Hermes publisher's `CI Lifecycle Qualification` context
+with its actual accepted App ID on H and G, complete native run/attempt/job and
+producer-closure binding, and queue-only enforcement. The currently Actions-bound
+`ub-review/gate` cannot be fulfilled on H by another App copying that name. Leaving
+an obsolete H Actions requirement in place blocks intake; replacing it without
+full G qualification and queue-only enforcement permits underqualified landing.
+Reconcile effective rulesets, classic protection and any settings-app source as
+one controlled cutover. Preserve the old full protected route until that cutover
+is executable, and restore it before disabling queue-only enforcement on rollback.
+No required proof is removed by the new aggregate.
+The release-tag
 workflow and daily quality telemetry retain their named, separately measured work.
 Do not copy a second admission implementation, activate dormant templates, broaden
 permissions or substitute a source-only result for current enforcement.

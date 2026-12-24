@@ -7514,16 +7514,18 @@ mod tests {
 
     #[test]
     fn ub_review_gate_workflow_uses_contained_candidate_posture() {
-        // The candidate self gate still reports on every PR head, but #1240
-        // removed provider credentials and PR-write delivery from that
-        // candidate-controlled job. Posting policy remains declared for the
-        // eventual independent gate; this workflow stays model-off and
-        // artifact-only until that authority boundary exists.
+        // #1465 invokes the contained proof only after queue admission. Its
+        // reviewed immutable workflow definition retains #1240's model-off,
+        // artifact-only and separate-telemetry authority boundaries.
         let workflow = include_str!("../.github/workflows/ub-review-gate.yml");
         let profile = include_str!("../.ub-review.toml");
+        let queue = include_str!("../.github/workflows/queue-qualification.yml");
         assert!(
-            workflow.contains("types: [opened, reopened, ready_for_review, synchronize]"),
-            "self gate should run on every PR pass, including synchronize"
+            workflow.contains("\n  workflow_call:\n")
+                && !workflow.contains("\n  pull_request:\n")
+                && queue.contains("\n  merge_group:\n    types: [checks_requested]")
+                && queue.contains("uses: EffortlessMetrics/ub-review/.github/workflows/ub-review-gate.yml@3412736067397acb34ed6388ff5ff8cae68ecd83"),
+            "contained proof must use the reviewed definition through native queue admission"
         );
         assert!(
             profile.contains("post_review_on = [\"opened\", \"ready_for_review\"]"),
@@ -7535,7 +7537,7 @@ mod tests {
         );
         assert!(
             workflow.contains("run-pass: auto"),
-            "run-pass must preserve the exact pull-request event identity"
+            "automatic pass classification must remain separate from publication authority"
         );
         assert!(
             workflow.contains(
@@ -7545,7 +7547,8 @@ mod tests {
             "retain the declared PR base for stacked heads and the event B/G for integration"
         );
         assert!(
-            workflow.contains("cancel-in-progress: ${{ github.event_name != 'merge_group' }}"),
+            workflow.contains("cancel-in-progress: ${{ github.event_name != 'merge_group' }}")
+                && queue.contains("cancel-in-progress: false"),
             "superseded PR runs must cancel without cancelling the admitted group"
         );
         assert!(

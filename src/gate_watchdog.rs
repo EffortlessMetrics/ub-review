@@ -73,6 +73,8 @@ pub(crate) struct WatchdogGateArtifact {
     #[serde(default)]
     pub(crate) run_id: Option<u64>,
     #[serde(default)]
+    pub(crate) attempt: Option<u64>,
+    #[serde(default)]
     pub(crate) sha: Option<String>,
 }
 
@@ -86,6 +88,10 @@ pub(crate) struct WatchdogCoordinatorMarker {
     pub(crate) crashed: bool,
     #[serde(default)]
     pub(crate) sha: Option<String>,
+    #[serde(default)]
+    pub(crate) run_id: Option<u64>,
+    #[serde(default)]
+    pub(crate) attempt: Option<u64>,
 }
 
 /// A required-proof terminal marker. A proof bound to a different head, or one
@@ -98,6 +104,10 @@ pub(crate) struct WatchdogRequiredProof {
     pub(crate) terminal: bool,
     #[serde(default)]
     pub(crate) sha: Option<String>,
+    #[serde(default)]
+    pub(crate) run_id: Option<u64>,
+    #[serde(default)]
+    pub(crate) attempt: Option<u64>,
 }
 
 /// Frozen observation bundle consumed by the classifier. This is the on-disk
@@ -205,24 +215,41 @@ fn normalized_gate_conclusion(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
+/// A present marker belongs to exactly one selected native run attempt.
+/// Omitted metadata in older observations is insufficient for a verdict.
+fn marker_matches(
+    sha: Option<&str>,
+    run_id: Option<u64>,
+    attempt: Option<u64>,
+    selected: Option<&WatchdogRunObservation>,
+    expected_sha: &str,
+) -> bool {
+    !expected_sha.is_empty()
+        && sha == Some(expected_sha)
+        && selected.is_some_and(|run| {
+            run.run_id > 0
+                && run_id == Some(run.run_id)
+                && run.attempt > 0
+                && attempt == Some(run.attempt)
+        })
+}
+
 /// Whether the recorded gate artifact genuinely belongs to `selected` at the
-/// expected head. Fail-closed: the artifact must be present, its SHA must match
-/// the expected head, and when it names a run that run must be the selected one.
+/// expected head. Fail-closed: the artifact must identify the same head,
+/// positive run ID and positive attempt as the selected observation.
 fn gate_artifact_matches(
     artifact: &WatchdogGateArtifact,
     selected: &WatchdogRunObservation,
     expected_sha: &str,
 ) -> bool {
-    if !artifact.present {
-        return false;
-    }
-    if artifact.sha.as_deref() != Some(expected_sha) {
-        return false;
-    }
-    match artifact.run_id {
-        Some(run_id) => run_id == selected.run_id,
-        None => true,
-    }
+    artifact.present
+        && marker_matches(
+            artifact.sha.as_deref(),
+            artifact.run_id,
+            artifact.attempt,
+            Some(selected),
+            expected_sha,
+        )
 }
 
 /// A required proof is orphaned when it is bound to a different head SHA, or
@@ -231,11 +258,15 @@ fn required_proof_orphaned(
     proof: &WatchdogRequiredProof,
     expected_sha: &str,
     deadline_passed: bool,
+    selected: Option<&WatchdogRunObservation>,
 ) -> bool {
-    if proof.sha.as_deref().is_some_and(|sha| sha != expected_sha) {
-        return true;
-    }
-    !proof.terminal && deadline_passed
+    !marker_matches(
+        proof.sha.as_deref(),
+        proof.run_id,
+        proof.attempt,
+        selected,
+        expected_sha,
+    ) || (!proof.terminal && deadline_passed)
 }
 
 /// Classify the current head from frozen observations. Pure and deterministic:
@@ -284,15 +315,20 @@ pub(crate) fn build_gate_watchdog(obs: &WatchdogObservations) -> GateWatchdog {
     //    head — makes the verdict substrate untrustworthy. A stale-SHA marker
     //    cannot vouch for the current head any more than a crashed one can.
     if obs.coordinator.present {
-        let stale_marker = obs
-            .coordinator
-            .sha
-            .as_deref()
-            .is_some_and(|marker_sha| marker_sha.trim() != sha);
-        if obs.coordinator.crashed || stale_marker {
+        let marker = &obs.coordinator;
+        let stale_marker = !marker_matches(
+            marker.sha.as_deref(),
+            marker.run_id,
+            marker.attempt,
+            selected,
+            sha,
+        );
+        if marker.crashed || stale_marker {
             let detail = if stale_marker {
-                let marker_sha = obs.coordinator.sha.as_deref().unwrap_or_default().trim();
-                format!("coordinator marker is bound to head {marker_sha}, not {sha}")
+                format!(
+                    "coordinator marker {:?} is missing the exact run or attempt for head {sha}",
+                    marker.sha
+                )
             } else {
                 format!("coordinator terminated without a terminal marker at head {sha}")
             };
@@ -310,7 +346,7 @@ pub(crate) fn build_gate_watchdog(obs: &WatchdogObservations) -> GateWatchdog {
     if let Some(proof) = obs
         .required_proofs
         .iter()
-        .find(|p| required_proof_orphaned(p, sha, obs.deadline_passed))
+        .find(|p| required_proof_orphaned(p, sha, obs.deadline_passed, selected))
     {
         let name = if proof.name.trim().is_empty() {
             "<unnamed>"
@@ -323,6 +359,16 @@ pub(crate) fn build_gate_watchdog(obs: &WatchdogObservations) -> GateWatchdog {
             format!("required proof `{name}` is orphaned relative to head {sha}"),
             format!("proof:{name}"),
             "re-request the required proof for the head and re-observe",
+        );
+    }
+
+    if obs.required_proofs.iter().any(|proof| !proof.terminal) {
+        return GateWatchdog::pending(
+            sha,
+            "awaiting-proof",
+            format!("a required proof is still running at head {sha} before its deadline"),
+            format!("sha:{sha}"),
+            "await required proof completion before the observation deadline",
         );
     }
 
@@ -414,7 +460,10 @@ pub(crate) fn build_gate_watchdog(obs: &WatchdogObservations) -> GateWatchdog {
                 "exact-head run {} completed with gate conclusion {conclusion}",
                 selected.run_id
             ),
-            format!("review/gate_outcome.json@run={}", selected.run_id),
+            format!(
+                "review/gate_outcome.json@run={}/attempt={}",
+                selected.run_id, selected.attempt
+            ),
         );
     }
 
@@ -521,6 +570,7 @@ mod tests {
                 present: true,
                 conclusion: Some(conclusion.to_owned()),
                 run_id: Some(10),
+                attempt: Some(1),
                 sha: Some("head1".to_owned()),
             };
             let w = build_gate_watchdog(&obs);
@@ -546,6 +596,7 @@ mod tests {
                     present: true,
                     conclusion: Some("pass".to_owned()),
                     run_id: Some(10),
+                    attempt: Some(1),
                     sha: Some("head1".to_owned()),
                 };
                 let w = build_gate_watchdog(&obs);
@@ -592,6 +643,7 @@ mod tests {
                 present: true,
                 conclusion: Some("pass".to_owned()),
                 run_id: Some(10),
+                attempt: Some(1),
                 sha: Some("head1".to_owned()),
             };
             let w = build_gate_watchdog(&obs);
@@ -621,6 +673,7 @@ mod tests {
                 present: true,
                 conclusion: Some(gate_conclusion.to_owned()),
                 run_id: Some(10),
+                attempt: Some(1),
                 sha: Some("head1".to_owned()),
             };
             let w = build_gate_watchdog(&obs);
@@ -644,6 +697,7 @@ mod tests {
                 present: true,
                 conclusion: Some("pass".to_owned()),
                 run_id: Some(10),
+                attempt: Some(1),
                 sha: Some("head1".to_owned()),
             };
             let w = build_gate_watchdog(&obs);
@@ -689,6 +743,7 @@ mod tests {
                         present: true,
                         conclusion: Some("pass".to_owned()),
                         run_id: Some(10),
+                        attempt: Some(1),
                         sha: Some("head1".to_owned()),
                     };
                     let outcome = serde_json::to_value(build_gate_watchdog(&obs))?;
@@ -732,6 +787,7 @@ mod tests {
                 present: true,
                 conclusion: Some(gate_conclusion.to_owned()),
                 run_id: Some(10),
+                attempt: Some(1),
                 sha: Some("head1".to_owned()),
             };
             let outcome = build_gate_watchdog(&obs);
@@ -770,6 +826,7 @@ mod tests {
                 present: true,
                 conclusion: Some("pass".to_owned()),
                 run_id: Some(run_id),
+                attempt: Some(attempt),
                 sha: Some("head1".to_owned()),
             };
             let outcome = build_gate_watchdog(&obs);
@@ -786,6 +843,7 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(10),
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         let w = build_gate_watchdog(&obs);
@@ -802,6 +860,7 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(10),
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         assert_eq!(
@@ -876,6 +935,7 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(9),
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         let w = build_gate_watchdog(&obs);
@@ -906,6 +966,7 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(7), // wrong run
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         let w = build_gate_watchdog(&obs);
@@ -921,6 +982,7 @@ mod tests {
             present: true,
             conclusion: Some("green".to_owned()), // malformed
             run_id: Some(10),
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         let w = build_gate_watchdog(&obs);
@@ -937,9 +999,12 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(10),
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         obs.required_proofs = vec![WatchdogRequiredProof {
+            run_id: Some(10),
+            attempt: Some(1),
             name: "sanitizer".to_owned(),
             terminal: true,
             sha: Some("otherhead".to_owned()), // bound to the wrong head
@@ -961,9 +1026,12 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(10),
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         obs.coordinator = WatchdogCoordinatorMarker {
+            run_id: Some(10),
+            attempt: Some(1),
             present: true,
             crashed: true,
             sha: Some("head1".to_owned()),
@@ -982,9 +1050,12 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(10),
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         obs.coordinator = WatchdogCoordinatorMarker {
+            run_id: Some(10),
+            attempt: Some(1),
             present: true,
             crashed: false,
             sha: Some("otherhead".to_owned()),
@@ -1023,6 +1094,7 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(10),
+            attempt: Some(1),
             sha: Some("head1".to_owned()),
         };
         let first = build_gate_watchdog(&obs);
@@ -1046,6 +1118,7 @@ mod tests {
             present: true,
             conclusion: Some("pass".to_owned()),
             run_id: Some(10),
+            attempt: Some(2),
             sha: Some("head1".to_owned()),
         };
         let w = build_gate_watchdog(&obs);
