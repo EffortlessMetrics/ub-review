@@ -223,8 +223,8 @@ The copies immediately under `proof/` describe only the last selection.
 Before executing a run, the CLI checks that the checkout is at the admitted
 reviewed commit, including the reviewed merge when applicable. Use
 `--dry-run` to inspect an earlier diff without executing its proof plan.
-For a changed, explicitly named Cargo integration target the broker
-refuses a dirty admission. It checks again before granting a lease for
+For an explicitly named Cargo integration target the broker refuses a
+dirty admission, including a package-qualified head-only task. It checks again before granting a lease for
 a moved ref, another checkout, tracked changes or hidden index entries.
 The broker selects the patch and creates the temporary worktree from
 the admitted base and reviewed commit IDs. A fetch during the head

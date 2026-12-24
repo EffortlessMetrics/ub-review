@@ -83,6 +83,16 @@ impl CargoWitness {
     }
 }
 
+// The impact planner can qualify the target with --package. Its HEAD-only
+// command requires the same checkout as a configured red/green comparison.
+// A named invocation alone never grants test-tree-only patch selection.
+fn names_cargo_integration(spec: &ProofCommandSpec) -> bool {
+    matches!(spec.argv.as_slice(), [cargo, test, args @ ..]
+        if cargo == "cargo" && test == "test"
+            && args.iter().take_while(|arg| arg.as_str() != "--")
+                .any(|arg| arg == "--test" || arg.starts_with("--test=")))
+}
+
 fn changed_integration_target<'a>(
     spec: &ProofCommandSpec,
     diff: &'a DiffContext,
@@ -319,10 +329,17 @@ where
             )?);
             continue;
         }
+        // A run admission covers impact tasks as well as comparisons.
+        // A standalone caller still needs the checkout check to narrow
+        // the transplant to a changed integration target.
+        let head_spec = proof_task_command_spec(&task, "head");
         let refusal = if profile.limits.tests == 0 {
             Some("profile allows zero focused test leases".to_owned())
-        } else if changed_integration_target(&proof_task_command_spec(&task, "head"), diff)
-            .is_some()
+        } else if changed_integration_target(&head_spec, diff).is_some()
+            || (task_ledger
+                .and_then(ProofTaskLedger::admitted_base)
+                .is_some()
+                && names_cargo_integration(&head_spec))
         {
             inputs::require_reviewed_inputs(root, &diff.head, task_ledger)
                 .err()
@@ -406,7 +423,6 @@ where
         );
         let receipt = match task.mode {
             FocusedProofMode::HeadOnly => {
-                let head_spec = proof_task_command_spec(&task, "head");
                 let head = run_proof_command_receipt_for_task(
                     root,
                     out,
@@ -557,11 +573,7 @@ where
     H: FnMut(&Path, &Path) -> Result<()>,
 {
     let head_spec = proof_task_command_spec(task, "head");
-    let head_tree = if head_spec
-        .argv
-        .iter()
-        .any(|arg| arg == "--test" || arg.starts_with("--test="))
-    {
+    let head_tree = if names_cargo_integration(&head_spec) {
         let reviewed = task_ledger.map_or(diff.head.as_str(), ProofTaskLedger::reviewed_commit);
         inputs::snapshot(root, Some(reviewed))
     } else {
@@ -954,6 +966,12 @@ mod tests {
         let mut cases = BTreeSet::from([(harness.to_owned(), "checks".to_owned())]);
         let witness = CargoWitness::Cases(cases.clone());
         let valid = spec("cargo test --locked --offline --test lib checks");
+        assert!(names_cargo_integration(&spec(
+            "cargo test --package example --test lib"
+        )));
+        assert!(names_cargo_integration(&spec("cargo test --test=lib")));
+        assert!(!names_cargo_integration(&spec("cargo test -- --test lib")));
+        assert!(!names_cargo_integration(&spec("other test --test lib")));
         for cmd in [
             valid.clone(),
             spec("cargo test --test=lib checks -- --exact"),
@@ -1134,10 +1152,26 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
             base_plus_tests: spec,
         });
         task.file = "cargo-test:boundary".to_owned();
+        // Pin the admitted baseline even if its display ref advances all
+        // the way to the fixed commit before the broker runs the comparison.
+        run_test_command(root, "git", &["branch", "baseline", &diff.base])?;
+        let admitted_diff = DiffContext::from_git(root, "baseline", "HEAD")?;
+        let admission = crate::admit_revision(
+            root,
+            "baseline",
+            "HEAD",
+            None,
+            &admitted_diff.changed_files,
+            &admitted_diff.patch,
+        )?;
+        let recorder =
+            TaskLedgerRecorder::new(&RevisionRef::from_admission(&admission), &Instant::now())?;
+        let ledger = ProofTaskLedger::for_run(recorder, &admission)?;
+        run_test_command(root, "git", &["branch", "-f", "baseline", &diff.head])?;
         let result = run_focused_red_green_proof_tasks_with_runner(
             root,
             out.path(),
-            &diff,
+            &admitted_diff,
             &Profile::default(),
             &test_run_args(out.path().to_owned()),
             ProofBudget {
@@ -1147,7 +1181,7 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
                 max_total_seconds: 120,
             },
             vec![task],
-            None,
+            Some(&ledger),
             ProofExecutionPhase::ModelRequest,
             run_command_to_files_with_spawn_observer,
             prepare_base_plus_tests_worktree,
@@ -1160,6 +1194,13 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
         assert_eq!(receipt.commands[0].exit_code, Some(0));
         assert_eq!(receipt.commands[1].exit_code, Some(101));
         assert!(!out.path().join("proof-worktrees/base-plus-tests").exists());
+        let selection: serde_json::Value = serde_json::from_slice(&fs::read(
+            out.path()
+                .join(&receipt.commands[1].stderr)
+                .with_file_name("base-plus-tests-selection.json"),
+        )?)?;
+        assert_eq!(selection["base"], diff.base);
+        assert_eq!(selection["head"], diff.head);
         let mut inputs = Vec::new();
         for command in &receipt.commands {
             let bytes = fs::read(
