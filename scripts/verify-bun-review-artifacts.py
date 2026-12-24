@@ -8074,6 +8074,17 @@ def require_code_result(outcome: dict, terminal: dict) -> str:
     pending = planner["unproven"]
     if planner["total"] != planner["proven"] + pending:
         fail("gate outcome planner_required_proofs counts do not add up")
+    if "planner_required_proofs" in outcome:
+        if (type(planner.get("gate_required_requests")) is not int
+                or planner["gate_required_requests"] != proof["matched"]):
+            fail("gate outcome planner_required_proofs.gate_required_requests disagrees with required_proof")
+        rows = planner.get("unproven_tasks")
+        if (not isinstance(rows, list) or len(rows) != pending or any(
+            not isinstance(row, dict) or row.get("receipts_present") is not False
+            or not isinstance(row.get("task_id"), str) or not row["task_id"].strip()
+            for row in rows
+        ) or len({row["task_id"] for row in rows}) != pending):
+            fail("gate outcome planner_required_proofs.unproven_tasks disagrees with pending count or task identity")
 
     # The coverage buckets combine required and optional sensors. Only a
     # required loss without a demonstrated failure is an unreported sensor.
@@ -14840,6 +14851,31 @@ def self_test_gate_result_separation_contract() -> None:
         not_proven_reasons=[missing],
     )
     require_gate_outcome(write_root(posted, state))
+    pending = dict(
+        posted,
+        planner_required_proofs={
+            "total": 1, "proven": 0, "unproven": 1, "gate_required_requests": 1,
+            "unproven_tasks": [{"task_id": "focused-test", "receipts_present": False}],
+        },
+        not_proven_reasons=[missing, "required-planner-proof: 1 of 1 required planner proof tasks ended without a satisfying receipt; inspect task status"],
+    )
+    require_gate_outcome(write_root(pending, state))
+    for updates, field in [
+        ({"gate_required_requests": 0}, "gate_required_requests"),
+        ({"gate_required_requests": True}, "gate_required_requests"),
+        ({"unproven_tasks": []}, "unproven_tasks"),
+        ({"unproven_tasks": None}, "unproven_tasks"),
+        ({"unproven_tasks": [None]}, "unproven_tasks"),
+        ({"unproven_tasks": [{"task_id": "focused-test", "receipts_present": True}]}, "unproven_tasks"),
+        ({"proven": 1, "unproven": 0}, "unproven_tasks"),
+        ({"total": 2, "unproven": 2, "unproven_tasks": pending["planner_required_proofs"]["unproven_tasks"] * 2},
+         "unproven_tasks"),
+    ]:
+        changed = dict(pending, planner_required_proofs=dict(pending["planner_required_proofs"], **updates))
+        expect_self_test_failure(
+            f"inconsistent planner {field}", f"planner_required_proofs.{field}",
+            lambda: require_gate_outcome(write_root(changed, state)),
+        )
     require_gate_outcome(write_root(dict(
         posted, code_gate_result="finding", gate_result="finding",
         required_proof={"matched": 2, "passed": 0, "failed": 1, "skipped": 1},
