@@ -16,7 +16,9 @@ Use the `changed_files` array in `input/diff-context.json` or `plan.json`
 for native Git paths. A rename contributes its destination. Ordinary Git
 reviews read paths and patch bytes together and require UTF-8.
 `input/changed-files.txt` preserves single-line filenames literally,
-including tabs and backticks, for automation and trusted-diff replay.
+including tabs and backticks, for automation. Trusted-diff replay accepts
+only paths admitted by its own Git comparison. For example, a backtick
+round-trips, while Git may quote a tab in that comparison.
 Filenames containing CR or LF cannot round-trip through the line format.
 Their rows are escaped to prevent extra entries. Read JSON for lossless
 paths in that case. Markdown also escapes other controls, Unicode line

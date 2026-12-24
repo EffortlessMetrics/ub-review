@@ -362,14 +362,21 @@ mod tests {
     #[test]
     fn path_lists_preserve_one_item_per_name_and_exact_json() -> anyhow::Result<()> {
         let mut diff = crate::tests::test_diff();
-        diff.changed_files = ["a.rs", "trailing ", "new\n- row", "tab\tfile", "code`span"]
-            .map(str::to_owned)
-            .to_vec();
+        diff.changed_files = [
+            "a.rs",
+            "trailing ",
+            "new\n- row",
+            "carriage\rreturn",
+            "tab\tfile",
+            "code`span",
+        ]
+        .map(str::to_owned)
+        .to_vec();
         let json = serde_json::to_value(&diff)?;
         assert_eq!(json["changed_files"], serde_json::json!(diff.changed_files));
         assert_eq!(
             diff.changed_files_text(),
-            "a.rs\ntrailing \n\"new\\n- row\"\ntab\tfile\ncode`span"
+            "a.rs\ntrailing \n\"new\\n- row\"\n\"carriage\\rreturn\"\ntab\tfile\ncode`span"
         );
         assert_eq!(super::display_path("plain 雪.rs"), "plain 雪.rs");
         for name in ["a\rb", "a\u{2028}b", "a\u{2029}b", "a\u{0b}b"] {
