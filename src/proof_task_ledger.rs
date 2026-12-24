@@ -29,7 +29,8 @@ use crate::{
 /// The phase is carried explicitly because follow-up proof requests and the
 /// primary model wave can have identical requester and claim metadata while
 /// remaining distinct execution sources.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub(crate) enum ProofExecutionPhase {
     SeededRequired,
     InitialImpact,

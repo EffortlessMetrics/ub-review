@@ -40,6 +40,7 @@ pub(crate) struct ProofCommandInvocation<'a, 'cleanup> {
 
 #[derive(Default)]
 pub(crate) struct ProofBrokerResult {
+    pub(crate) portfolio_rounds: Vec<PortfolioRound>,
     pub(crate) proof_receipts: Vec<ProofReceipt>,
     pub(crate) resource_leases: Vec<ResourceLease>,
 }

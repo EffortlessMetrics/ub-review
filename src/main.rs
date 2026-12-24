@@ -5696,12 +5696,7 @@ fn write_review_artifacts(
                     ProofExecutionPhase::ModelRequest,
                 )
             })?;
-        proof_result
-            .proof_receipts
-            .extend(request_proof_result.proof_receipts);
-        proof_result
-            .resource_leases
-            .extend(request_proof_result.resource_leases);
+        proof_result.extend(request_proof_result);
     }
     // Order 9 (#678): the live reporter — the same-model coordinator. Runs
     // after the primary wave + proof broker, reads lane digests, makes one
@@ -5763,6 +5758,7 @@ fn write_review_artifacts(
     shadow_claim_graph.revision = revision.cloned();
     write_claim_graph(out, &shadow_claim_graph)?;
     proof_result.stamp_revision(revision);
+    let mut portfolio_rounds = proof_result.portfolio_rounds;
     let proof_receipts = proof_result.proof_receipts;
     let resource_leases = proof_result.resource_leases;
     let compiler_loop = start_run_loop(
@@ -5945,6 +5941,7 @@ fn write_review_artifacts(
         proof_task_ledger,
     )?;
     follow_up_proof_result.stamp_revision(revision);
+    portfolio_rounds.extend(follow_up_proof_result.portfolio_rounds);
     let follow_up_proof_receipts = follow_up_proof_result.proof_receipts;
     review
         .resource_leases
@@ -6176,6 +6173,9 @@ fn write_review_artifacts(
     );
     write_witness_artifacts(out, &witnesses)?;
     write_proof_receipt_artifacts(out, &review.proof_receipts, revision)?;
+    if let Some(revision) = revision {
+        publish_terminal_portfolio(out, revision, &portfolio_rounds, &review.proof_receipts)?;
+    }
     write_resource_lease_artifacts(out, &review.resource_leases, revision)?;
     if let Some(task_ledger) = proof_task_ledger {
         task_ledger.reconcile_published_receipts(out)?;

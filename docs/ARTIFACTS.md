@@ -40,6 +40,26 @@ If the summary reports an unavailable gate, keep the original packet together
 and check its admission and gate receipt. Recomputing a digest cannot repair
 contradictory revision fields.
 
+## Trace a proof across broker passes
+
+Start with `review/proof_portfolio_terminal.json` for the admitted revision.
+Check its two SHA-256 digests against the original bytes of the plan history
+and the final proof receipts. A missing terminal file or a different digest
+leaves that history unverified.
+
+Each row in `receipts` points to a zero-based index in
+`review/proof_receipts.json`. When present, `round` points to the broker pass
+that produced the receipt in `review/proof_portfolio_plan.json`. A receipt
+can exist without a candidate. A candidate may have several consumers or
+refer to another proof through `shared_evidence_ids`. Count the receipt once
+and inspect its result and commands before giving it execution credit.
+For example, a skipped proof still has a receipt.
+
+The plan history keeps each phase's own candidate list, decisions and
+produced receipt IDs. A later model request cannot replace a prior impact
+round. `missing_receipt_ids` lists references without a final receipt.
+The compatibility portfolio, scheduler and gate keep their existing roles.
+
 ## Packet layout
 
 ```text
@@ -110,6 +130,9 @@ target/ub-review/
     witness_registry.json
     proof_requests.json
     proof_request_groups.json
+    proof_portfolio.json
+    proof_portfolio_plan.json
+    proof_portfolio_terminal.json
     proof_receipts.json
     proof_plan.md
     receipt_routes.json

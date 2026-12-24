@@ -202,7 +202,7 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         },
         &prior_files,
     );
-    let result = run_focused_red_green_proof_tasks_with_runner(
+    let mut result = run_focused_red_green_proof_tasks_with_runner(
         root,
         out,
         diff,
@@ -255,7 +255,7 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
             .filter(|row| row.status != "selected"),
     );
     final_selection.decisions.extend(covered);
-    write_proof_portfolio_selection_artifact(
+    let snapshot = write_proof_portfolio_selection_artifact(
         out,
         diff,
         final_budget,
@@ -264,6 +264,7 @@ pub(crate) fn run_initial_diff_proof_broker_v0(
         seeded_requests,
         final_selection,
     )?;
+    result.record_round(ProofExecutionPhase::InitialImpact, snapshot);
     Ok(result)
 }
 
@@ -432,12 +433,7 @@ pub(crate) fn run_seeded_proof_stream_v0(
         initial_result,
         &mut phases,
     )?;
-    proof_result
-        .proof_receipts
-        .extend(initial_result.proof_receipts);
-    proof_result
-        .resource_leases
-        .extend(initial_result.resource_leases);
+    proof_result.extend(initial_result);
 
     // Auto mode gives the next round to the combined model and policy
     // portfolio. Model-off has no later model pass. Settle each configured
@@ -477,12 +473,7 @@ pub(crate) fn run_seeded_proof_stream_v0(
             &mut phases,
         )?;
         let progress = !request_result.proof_receipts.is_empty();
-        proof_result
-            .proof_receipts
-            .extend(request_result.proof_receipts);
-        proof_result
-            .resource_leases
-            .extend(request_result.resource_leases);
+        proof_result.extend(request_result);
         if matches!(args.model_mode, ModelMode::Auto) || !progress {
             break;
         }
@@ -519,8 +510,7 @@ fn run_required_until_settled(
     while has_unreceipted_proof_request_tasks(required, &accumulated.proof_receipts, head) {
         let next = run(&accumulated)?;
         let progress = !next.proof_receipts.is_empty();
-        accumulated.proof_receipts.extend(next.proof_receipts);
-        accumulated.resource_leases.extend(next.resource_leases);
+        accumulated.extend(next);
         if !progress {
             break;
         }
@@ -1373,7 +1363,7 @@ where
         },
         &final_files,
     );
-    write_proof_portfolio_selection_artifact(
+    let snapshot = write_proof_portfolio_selection_artifact(
         out,
         diff,
         final_budget,
@@ -1382,6 +1372,7 @@ where
         proof_requests,
         final_selection,
     )?;
+    result.record_round(execution_phase, snapshot);
     Ok(result)
 }
 
@@ -1537,7 +1528,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         &final_files,
     );
     if replan_portfolio || !result.proof_receipts.is_empty() {
-        write_proof_portfolio_selection_artifact(
+        let snapshot = write_proof_portfolio_selection_artifact(
             out,
             diff,
             final_budget,
@@ -1546,6 +1537,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
             proof_requests,
             final_selection,
         )?;
+        result.record_round(ProofExecutionPhase::FollowUp, snapshot);
     }
     Ok(result)
 }
@@ -1809,7 +1801,7 @@ fn write_proof_portfolio_selection_artifact(
     build_candidates: &[FocusedBuildTask],
     proof_requests: &[ProofRequest],
     selection: ProofPortfolioSelection,
-) -> Result<()> {
+) -> Result<PortfolioSnapshot> {
     let review_dir = out.join("review");
     fs::create_dir_all(&review_dir)?;
     let selected_task_ids = selection
@@ -1820,6 +1812,11 @@ fn write_proof_portfolio_selection_artifact(
         .collect::<Vec<_>>();
     let candidate_tasks =
         portfolio_candidate_tasks(test_candidates, build_candidates, budget, proof_requests);
+    // Capture this invocation before the compatibility artifact merges older decisions.
+    let snapshot = PortfolioSnapshot {
+        candidates: candidate_tasks.clone(),
+        decisions: selection.decisions.clone(),
+    };
     let (candidate_tasks, selected_task_ids, decisions) = merge_proof_portfolio_with_disk(
         &review_dir,
         &diff.head,
@@ -1843,7 +1840,7 @@ fn write_proof_portfolio_selection_artifact(
         review_dir.join("proof_portfolio.json"),
         serde_json::to_vec_pretty(&artifact)?,
     )?;
-    Ok(())
+    Ok(snapshot)
 }
 
 fn merge_focused_test_candidates(
@@ -4135,6 +4132,7 @@ mod tests {
                 &[],
                 selection,
             )
+            .map(|_| ())
         };
         let path = root.path().join("review/proof_portfolio.json");
         write(&tasks, &[])?;
@@ -4377,6 +4375,7 @@ mod tests {
                     requests,
                     selection,
                 )
+                .map(|_| ())
             };
         // A Required estimate wins in either order. Equally ranked writes
         // publish the latest estimate on both sides of the artifact.
@@ -5544,6 +5543,7 @@ mod tests {
                 &ProofBrokerResult {
                     proof_receipts: vec![receipt],
                     resource_leases: vec![lease],
+                    ..ProofBrokerResult::default()
                 },
                 &diff,
                 budget,
@@ -5574,6 +5574,7 @@ mod tests {
         let mut prior = ProofBrokerResult {
             proof_receipts: vec![receipt.clone()],
             resource_leases: vec![lease.clone()],
+            ..ProofBrokerResult::default()
         };
         assert!(
             required_receipt_covering_impact_head(impact, &[], &prior, &diff, budget).is_none()
@@ -5626,6 +5627,7 @@ mod tests {
             let ambiguous = ProofBrokerResult {
                 proof_receipts: vec![receipt.clone()],
                 resource_leases: vec![lease.clone(), duplicate],
+                ..ProofBrokerResult::default()
             };
             assert!(
                 required_receipt_covering_impact_head(impact, &catalog, &ambiguous, &diff, budget)

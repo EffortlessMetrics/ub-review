@@ -6080,6 +6080,20 @@ required = {policy_required}
     let count = 2 + usize::from(new_build);
     assert_eq!(receipts.len(), count);
     assert_eq!(leases.len(), count);
+    let history = read_json(&review.join("proof_portfolio_plan.json"))?;
+    let terminal = read_json(&review.join("proof_portfolio_terminal.json"))?;
+    assert_eq!(terminal["revision"], gate["revision"]);
+    assert_eq!(terminal["missing_receipt_ids"], serde_json::json!([]));
+    let links = json_array_field(&terminal, "receipts")?;
+    assert_eq!(links.len(), receipts.len());
+    for (index, receipt) in receipts.iter().enumerate() {
+        assert_eq!(links[index]["source_index"], index);
+        assert_eq!(links[index]["id"], receipt["id"]);
+        assert_eq!(links[index]["request_ids"], receipt["request_ids"]);
+        let round = links[index]["round"].as_u64().context("proof round")? as usize;
+        let origin = &history["rounds"][round];
+        assert!(json_array_field(origin, "produced_receipt_ids")?.contains(&receipt["id"]));
+    }
     let tasks = json_array_field(&planner, "proof_tasks")?;
     let published = fs::read_to_string(out.join("proof_tasks.ndjson"))?;
     let rows = published
@@ -7077,6 +7091,20 @@ fn configured_builds_keep_their_capacity_before_cargo_impact() -> Result<()> {
         let receipts: Vec<serde_json::Value> =
             serde_json::from_slice(&fs::read(review.join("proof_receipts.json"))?)?;
         assert_eq!(receipts.len(), required + executed);
+        let history = read_json(&review.join("proof_portfolio_plan.json"))?;
+        let terminal = read_json(&review.join("proof_portfolio_terminal.json"))?;
+        let links = json_array_field(&terminal, "receipts")?;
+        assert_eq!(links.len(), receipts.len());
+        for (receipt, link) in receipts.iter().zip(links) {
+            assert_eq!(link["id"], receipt["id"]);
+            let round = link["round"].as_u64().context("dispatch round")? as usize;
+            let expected = if receipt["kind"] == "focused-head" {
+                "initial-impact"
+            } else {
+                "seeded-required"
+            };
+            assert_eq!(history["rounds"][round]["phase"], expected);
+        }
         for &(_, command, _) in &commands[..required] {
             assert!(
                 receipts[..required]
@@ -7225,6 +7253,39 @@ fn reused_symbolic_head_starts_a_new_proof_portfolio() -> Result<()> {
         .context("missing original Required decision")?;
     let id = json_str_field(old_task, "task_id")?;
     assert_eq!(old_task["receipt_ids"][0], id);
+    let terminal_path = review.join("proof_portfolio_terminal.json");
+    let plan_path = review.join("proof_portfolio_plan.json");
+    let first = read_json(&terminal_path)?;
+    assert_eq!(first["revision"], gate["revision"]);
+    let planned = read_json(&plan_path)?;
+    assert_eq!(planned["revision"], first["revision"]);
+    let rounds = json_array_field(&planned, "rounds")?;
+    assert!(
+        rounds
+            .iter()
+            .any(|round| round["phase"] == "initial-impact")
+    );
+    let receipts = json_array_field(&first, "receipts")?;
+    let on_disk = read_json(&review.join("proof_receipts.json"))?;
+    assert_eq!(
+        receipts.len(),
+        on_disk.as_array().context("proof receipts")?.len()
+    );
+    for row in receipts {
+        let index = row["source_index"].as_u64().context("receipt index")? as usize;
+        assert_eq!(row["id"], on_disk[index]["id"]);
+        assert_eq!(row["result"], on_disk[index]["result"]);
+        assert_eq!(row["kind"], on_disk[index]["kind"]);
+    }
+    let required = receipts
+        .iter()
+        .find(|r| r["id"] == id)
+        .context("Required proof")?;
+    assert_eq!(required["candidate_id"], id);
+    let round = required["round"]
+        .as_u64()
+        .context("Required broker round")? as usize;
+    assert_eq!(rounds[round]["phase"], "seeded-required");
 
     write_file(
         &repo.join("src/lib.rs"),
@@ -7241,6 +7302,10 @@ fn reused_symbolic_head_starts_a_new_proof_portfolio() -> Result<()> {
     assert_eq!(next["planner_required_proofs"]["total"], 0);
     assert!(!fs::read_to_string(review.join("proof_portfolio.json"))?.contains(id));
     assert!(!fs::read_to_string(review.join("proof_receipts.json"))?.contains(id));
+    assert_eq!(read_json(&terminal_path)?["revision"], next["revision"]);
+    for path in [terminal_path, plan_path] {
+        assert!(!fs::read_to_string(path)?.contains(id));
+    }
 
     // The same command under optional policy is configured work, even though
     // the previous run of that command was Required.

@@ -224,7 +224,9 @@ fn publish_terminal_work_queue_artifacts(
     Ok(())
 }
 
-fn validate_proof_receipts(receipts: &[ProofReceipt]) -> Result<BTreeMap<String, Vec<String>>> {
+pub(super) fn validate_proof_receipts(
+    receipts: &[ProofReceipt],
+) -> Result<BTreeMap<String, Vec<String>>> {
     let mut result = BTreeMap::new();
     for receipt in receipts {
         anyhow::ensure!(

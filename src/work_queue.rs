@@ -6,7 +6,9 @@ use crate::test_parse::push_unique;
 use crate::*;
 
 mod planner_publication;
+mod portfolio;
 mod terminal;
+pub(crate) use portfolio::*;
 
 pub(crate) fn proof_task_artifact(
     plan: FocusedProofPlan,
@@ -107,6 +109,7 @@ pub(crate) fn write_work_queue_artifacts(
 ) -> Result<()> {
     // A reused output directory must not expose the previous run's terminal
     // projection while any new planner artifact is being published.
+    clear_terminal_portfolio(out)?;
     terminal::remove_terminal_work_queue_artifacts(out)?;
 
     let mut tasks = plan
@@ -345,6 +348,7 @@ pub(crate) fn write_proof_receipt_artifacts(
     proof_receipts: &[ProofReceipt],
     revision: Option<&crate::RevisionRef>,
 ) -> Result<()> {
+    clear_terminal_portfolio(out)?;
     let terminal_projection = out.join("work_queue_plan.json").is_file();
     if terminal_projection {
         invalidate_terminal_queue_commit_marker(out)?;

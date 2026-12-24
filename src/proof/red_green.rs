@@ -197,6 +197,7 @@ where
     Ok(ProofBrokerResult {
         proof_receipts: receipts,
         resource_leases: leases,
+        ..ProofBrokerResult::default()
     })
 }
 

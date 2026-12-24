@@ -140,6 +140,7 @@ pub(crate) fn write_plan_artifacts(
     revision: Option<&RevisionAdmission>,
     selectors: PlanArtifactSelectors<'_>,
 ) -> Result<()> {
+    clear_terminal_portfolio(out)?;
     fs::create_dir_all(out.join("input"))?;
     let profile = config.selected_profile()?;
     fs::write(out.join("plan.json"), serde_json::to_vec_pretty(plan)?)?;
