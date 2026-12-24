@@ -1500,26 +1500,8 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         .collect::<Vec<_>>();
     let (final_budget, final_files) =
         prior_file_capacity(total_budget, final_budget, &all_leases, &catalog);
-    // Even without new requests, settlement may have made room to run
-    // another diff test. Refresh just those receipts, so freed time cannot
-    // mark an undispatched candidate as selected after the final pass.
-    let replan_portfolio = should_replan_follow_up_portfolio(out, new_requests);
-    // The legacy writer may only refresh completed diff tasks. Keep the
-    // original follow-up selection separately, even when every answer was
-    // already known and the compatibility file must stay byte-identical.
-    let considered = PortfolioSnapshot {
-        candidates: portfolio_candidate_tasks(
-            &test_candidates,
-            &build_candidates,
-            budget,
-            proof_requests,
-        ),
-        decisions: selection.decisions,
-    };
-    if !replan_portfolio {
-        let completed = current_head_receipt_ids(&result.proof_receipts, &diff.head);
-        test_candidates.retain(|task| completed.contains(&task.id));
-    }
+    // A build may have gained a slot after test settlement. Record the
+    // settled result for the complete catalog, before compatibility filtering.
     bind_settled_timeouts(
         &mut test_candidates,
         &mut build_candidates,
@@ -1527,7 +1509,7 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         existing_receipts,
         &diff.head,
     );
-    let final_selection = final_proof_portfolio(
+    let mut final_selection = final_proof_portfolio(
         ProofPortfolioInput {
             test_tasks: &test_candidates,
             build_tasks: &build_candidates,
@@ -1539,6 +1521,25 @@ pub(crate) fn run_follow_up_proof_broker_v0(
         },
         &final_files,
     );
+    let considered = PortfolioSnapshot {
+        candidates: portfolio_candidate_tasks(
+            &test_candidates,
+            &build_candidates,
+            final_budget,
+            proof_requests,
+        ),
+        decisions: final_selection.decisions.clone(),
+    };
+    // Without fresh requests the legacy file may only refresh completed
+    // diff tests. Do not replace prior decisions for unexecuted tasks.
+    let replan_portfolio = should_replan_follow_up_portfolio(out, new_requests);
+    if !replan_portfolio {
+        let completed = current_head_receipt_ids(&result.proof_receipts, &diff.head);
+        test_candidates.retain(|task| completed.contains(&task.id));
+        final_selection
+            .decisions
+            .retain(|decision| completed.contains(&decision.task_id));
+    }
     if replan_portfolio || !result.proof_receipts.is_empty() {
         write_proof_portfolio_selection_artifact(
             out,
@@ -4259,6 +4260,50 @@ mod tests {
         assert_eq!(result.proof_receipts.len(), 1);
         assert_eq!(result.proof_receipts[0].request_ids, ["fresh"]);
         assert_eq!(result.resource_leases[0].timeout_sec, 60);
+
+        // No granted lease survives a dry run. The initially declined build
+        // has a slot after test settlement and gets a real skipped receipt.
+        let test = proof_request("fresh", false);
+        let mut build = proof_request("build", false);
+        build.command = "cargo check --workspace --all-targets --locked".to_owned();
+        build.cost = "focused-build".to_owned();
+        let replanned = run_follow_up_proof_broker_v0(
+            temp.path(),
+            &out,
+            &diff,
+            &profile,
+            &[test, build],
+            0,
+            &[],
+            &[],
+            &args,
+            &box_state,
+            &Instant::now(),
+            &[],
+            None,
+        )?;
+        assert_eq!(replanned.proof_receipts.len(), 2);
+        let rounds = serde_json::to_value(&replanned.portfolio_rounds)?;
+        let decisions = rounds[0]["decisions"]
+            .as_array()
+            .context("missing follow-up decisions")?;
+        assert_eq!(decisions.len(), 2);
+        for receipt in &replanned.proof_receipts {
+            assert!(
+                rounds[0]["produced_receipt_ids"]
+                    .as_array()
+                    .context("produced")?
+                    .iter()
+                    .any(|id| *id == receipt.id)
+            );
+            assert!(
+                decisions.iter().any(|decision| decision["status"]
+                    == "answered_by_existing_receipt"
+                    && decision["receipt_ids"] == serde_json::json!([receipt.id])),
+                "missing settled decision for {}: {decisions:?}",
+                receipt.id
+            );
+        }
         Ok(())
     }
 
