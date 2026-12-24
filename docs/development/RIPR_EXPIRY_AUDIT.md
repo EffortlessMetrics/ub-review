@@ -103,10 +103,30 @@ suppression in each case. Unmatched and expired warnings rose from
 | #1708 | absolute | 0 → 1 | `src_revision_admission.rs:return_value:6907d721` |
 | #1708 | relative | 0 → 1 | `src_revision_admission.rs:return_value:6907d721` |
 
-The normal no-diff command at a clean checkout analyzes zero changes.
-Use an explicit parent diff alongside that command. Keep badge and
-raw reports, roots, patches and the precise source identities together.
+The default comparison depends on checkout state. With no explicit
+diff, the earlier ledger-only checkout gave zero findings. At the clean
+archive implementation `f4308c0570a22a0cf1952b5c368b94110da128a3`,
+the same command found 15 probes. The badge matched the explicit
+five-file comparison with seven exposed, eight unknown and zero gaps.
+Use this explicit patch to reproduce the policy change even after a
+documentation follow-up. Keep both kinds of reports and both roots.
 An old replay cannot authorize a new merge group.
+
+```sh
+git diff --binary "$before" "$after" -- > "$out/archive.patch"
+ripr check --root . --mode ready --format badge-json > "$out/default.badge"
+ripr check --root . --mode ready --format json > "$out/default.json"
+for root in . "$PWD"
+do
+  spelling=relative
+  if test "$root" != .; then spelling=absolute; fi
+  for format in json badge-json
+  do
+    ripr check --root "$root" --mode ready --diff "$out/archive.patch" \
+      --format "$format" > "$out/$spelling.$format"
+  done
+done
+```
 
 ## Retention and change policy
 
