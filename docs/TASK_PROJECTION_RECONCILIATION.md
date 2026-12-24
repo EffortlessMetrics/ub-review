@@ -127,7 +127,9 @@ A configured request and a required planner comparison have different
 denominators. A head-only success can meet a configured request. The
 planner comparison needs a discriminating pair bound to the same request
 and revision. A completed head with an unbuildable test patch cannot
-receive credit for the pair.
+receive credit for the pair. A verified discriminating base failure remains a
+failed process in the ledger. The report labels it `discriminating_base_failure`
+once both command sides have credit on the same admitted revision.
 
 The compatibility queue, last portfolio and optional investment ledger
 remain available for observations. Their symbolic labels, planner states
@@ -137,21 +139,33 @@ incidents. Those inputs cannot qualify a current run.
 
 Current review packets require the receipt-route artifact. Every proof receipt
 must have exactly one route, and its lease IDs must name every owned lease once,
-including refused leases. Ordering is not authority. Standalone worker and
-legacy packets may omit this artifact; any published route inventory is checked.
+including refused leases. Lease ID order has no authority. Rebuilding routes
+from receipts and leases catches inconsistent request IDs, status, consumer
+or evidence links even when both route copies agree with each other.
+Standalone worker and legacy packets may omit this artifact. The checker
+compares any published route inventory.
 
 ## Compared surfaces and limits
 
 The checker validates receipt ownership, proof side identity, terminal state,
-resource release, lease quantities, queue/portfolio inventory, source-request
-presence, Required-proof counts and links, physical execution accounting, receipt routes,
-and duplicated scheduler/metric values. It distinguishes setup failure from a
-spawned process cancellation, and worker preflight from the requested proof.
+resource release, lease quantities, queue and portfolio inventories, Required
+proof counts and links, execution accounting, receipt routes and scheduler
+metrics. It compares each source request's consumers, authority, timeout and
+disposition with its replayed proposal and derives terminal status from the
+linked receipts. It distinguishes setup failure from process cancellation and
+worker preflight from the requested proof.
+
+A current packet requires both ledger files for replay. An empty run can omit
+both by design. The comparison then reports unavailable evidence, even if it
+sees no work. Absence alone cannot establish that nothing ran.
 
 Some current fields have narrower meanings than their names suggest:
 
 - `calibration.v0.counts.proof_requests_executed` counts proof receipts, including
   skipped receipts. It is not the number of physical commands or source requests.
+- A sensor's configured timeout applies to each command. The ledger ceiling
+  covers up to six subprocesses for tokmd, two for RIPR and one for other
+  sensors. Unselected sensors have zero queue deadlines.
 - Command receipt duration and TaskLedger process span have different timing
   boundaries. Differences are observations, not invented clock equality.
 - Similar commands are candidate groups with `equivalence: unproven`. No tasks

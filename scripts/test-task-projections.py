@@ -104,9 +104,12 @@ def coherent(root: Path, *, model_on: bool = False, worker: bool = False,
     else:
         executed("proof-command-proof-a-head", source, head_ref, head_reservations,
                  not model_on, 1)
+        lane = "model" if model_on else "intelligent-ci-policy"
         events.extend([
             ("proof-request-request-a", {"Proposed": {"revision": binding, "source": source, "limits": {"timeout_ceiling_ms": 60000}}}),
-            ("proof-request-request-a", {"ConsumerAttached": {"consumer": {"id": "gate", "requirement": "Required" if not model_on else "Optional", "value": "GateCritical" if not model_on else "Advisory"}}}),
+            ("proof-request-request-a", {"ConsumerAttached": {"consumer": {
+                "id": lane, "requirement": "Required" if not model_on else "Optional",
+                "value": "GateCritical" if not model_on else "ClaimDirected"}}}),
             ("proof-request-request-a", {"TerminallyDeclined": {"at": 30, "disposition": "Superseded", "reason": "grouped into proof-a", "existing_receipt": None}}),
         ])
         sensor_path = "sensors/check/ub-review-sensor-status.json"
@@ -121,17 +124,41 @@ def coherent(root: Path, *, model_on: bool = False, worker: bool = False,
                    "budget_seconds": 60, "candidate_count": 1,
                    "candidate_tasks": [{"id": "proof-a", "kind": "focused-head", "required": not model_on}],
                    "decisions": [{"task_id": "proof-a", "status": "selected"}], "selected_task_ids": ["proof-a"]})
-        write_json(root, "review/proof_requests.json", [{"schema": "ub-review.proof_request.v1", "id": "request-a", "lane": "model" if model_on else "intelligent-ci-policy", "required": not model_on}])
+        write_json(root, "review/proof_requests.json", [{
+            "schema": "ub-review.proof_request.v1", "id": "request-a", "lane": lane,
+            "requested_by": [lane], "command": head_command["command"], "cost": "focused-test",
+            "timeout_sec": 60, "reason": "covered", "status": "satisfied", "required": not model_on}])
         write_json(root, "review/gate_outcome.json", {"schema": "ub-review.gate_outcome.v1", "revision": binding,
                    "conclusion": "pass", "gate_result": "pass",
                    "required_proof": {"matched": int(not model_on), "passed": int(not model_on), "failed": 0, "skipped": 0}})
         write_json(root, "review/receipt_routes.json", {"schema": "ub-review.receipt_routes.v1", "revision": binding,
                    "source_artifacts": ["review/proof_receipts.json", "review/resource_leases.json"],
-                   "routes": [{"id": "route-a", "receipt_id": "proof-a", "result": "head_passed", "lease_ids": ["lease-proof-a"]}]})
+                   "routes": [{"schema": "ub-review.receipt_route.v1", "id": "receipt-route-proof-a",
+                               "receipt_id": "proof-a", "phase": "model-request-receipt",
+                               "receipt_kind": "focused-head", "result": "head_passed",
+                               "requested_by": proof["requested_by"], "request_ids": ["request-a"],
+                               "consumers": [*proof["requested_by"], "compiler"], "reason": "completed",
+                               "lease_ids": ["lease-proof-a"]}]})
         write_json(root, "review/calibration.json", {"schema": "ub-review.calibration.v0", "counts": {"proof_requests_executed": 1}})
         write_json(root, "review/fill-ledger.json", {"schema": "ub-review.fill_ledger.v1", "entries": [{"check_id": "check", "kind": "sensor", "selected": True}]})
-        write_json(root, "review/metrics.json", {"schema_version": 1, "run": {"proof_command_duration_ms_sum": 10, "elapsed_wall_ms": 47}})
-        write_json(root, "review/scheduler.json", {"schema": "ub-review.scheduler.v1", "elapsed_wall_ms": 47})
+        span = {"started_at_offset_ms": 0, "finished_at_offset_ms": 47}
+        timing = {**span, "wall_ms": 0}
+        overlap = {"investigation_proof_overlap_ms": 0, "model_proof_overlap_ms": 0, "proof_overlap_ms": 0}
+        stages = [("evidence", "investigation", "sensors-and-packet"),
+                  ("proof", "proof", "initial-diff-broker"), ("compiler", "coordination", "final")]
+        clocks = {"concurrency_model": "profiled-stream-scheduler-v0",
+                  "scheduler_profile": "default-three-stream-v0",
+                  "local_proof_wall_excludes_model_wait": True, "elapsed_wall_ms": 47,
+                  "streams": dict.fromkeys(["coordination", "investigation", "proof"], timing),
+                  "scheduler_roles": dict.fromkeys(["evidence", "model", "proof"], timing),
+                  "loops": dict.fromkeys(["evidence", "model", "proof", "compiler"], timing),
+                  "phases": [{**span, "loop_id": loop, "stream_id": stream, "stage": stage,
+                              "status": "completed", "duration_ms": 0} for loop, stream, stage in stages]}
+        run = {**clocks, **overlap, "proof_command_duration_ms_sum": 10, "model_call_duration_ms_sum": 0,
+               "coordination_wall_ms": 0, "investigation_wall_ms": 0, "proof_wall_ms": 0, "evidence_wall_ms": 0,
+               "model_wall_ms": 0, "local_proof_wall_ms": 0, "compiler_wall_ms": 0}
+        write_json(root, "review/metrics.json", {"schema_version": 1, "run": run})
+        write_json(root, "review/scheduler.json", {"schema": "ub-review.scheduler.v1", **clocks, "overlaps": overlap})
     seal(root, binding, events)
     if not worker:
         terminal_packet(root)
@@ -159,7 +186,8 @@ def terminal_packet(root: Path) -> None:
     sensor = read_json(root, sensor_path)
     sensor.update(reason="completed", timed_out=False)
     write_json(root, "plan.json", {"base": "HEAD~1", "head": "HEAD",
-                                  "sensors": [{"id": "check", "run": True, "required": True}]})
+                                  "sensors": [{"id": "check", "run": True, "required": True,
+                                               "timeout_sec": 60, "artifact_budget_mb": 8}]})
     write_json(root, sensor_path, sensor)
     request = read_json(root, "review/proof_requests.json")[0]
     required = request["required"]
@@ -180,10 +208,13 @@ def terminal_packet(root: Path) -> None:
          "lease": {"cpu": 1, "memory_mb": 0, "disk_mb": 8, "timeout_sec": 60}},
         {"id": "proof-a", "kind": "focused-test", "source": "proof-planner",
          "schema": "ub-review.work_queue_task.v1", "status": "planned",
+         "priority": "high", "lease": {"cpu": 1, "memory_mb": 8, "disk_mb": 8, "timeout_sec": 60},
          "receipt_path": receipt_path, "task_path": "proof_tasks.ndjson"}]
     for task in tasks:
         task.update(packet_policy="include-if-ready", deadline_sec=60, consumers=["compiler"],
                     gate_policy="review-context", initial_packet_status="ready_for_initial_packet")
+    tasks[0].update(consumers=["gate"], gate_policy="gate-required")
+    tasks[0]["lease"]["network"] = False
     write_json(root, "work_queue_plan.json", {"schema": "ub-review.work_queue.v1", "tasks": tasks})
     (root / "work_events_plan.ndjson").write_bytes(b"".join(
         subject.canonical({"schema": "ub-review.work_event.v1", "kind": "task_planned",
@@ -191,6 +222,16 @@ def terminal_packet(root: Path) -> None:
                            **{k: task[k] for k in ("source", "packet_policy", "deadline_sec", "consumers",
                                                    "gate_policy", "status", "initial_packet_status", "receipt_path")}})
         for task in tasks))
+    request.update(status={"head_passed": "satisfied", "head_failed": "failed",
+                           "skipped_profile": "deferred", "test_execution_unproven": "executed"}[status])
+    write_json(root, "review/proof_requests.json", [request])
+    leases_path = "review/resource_leases.json"
+    routes = read_json(root, "review/receipt_routes.json")
+    route = routes["routes"][0]
+    route.update(status="missing-evidence" if status in ("skipped_profile", "test_execution_unproven") else "tool-confirmed",
+                 source_artifacts=[receipt_path, receipt_path + "#proof-a", leases_path,
+                                   *(leases_path + "#" + lease["id"] for lease in read_json(root, leases_path))])
+    write_json(root, "review/receipt_routes.json", routes)
     if (root / "review/review.json").exists():
         review = read_json(root, "review/review.json")
         for field in ("proof_requests", "proof_receipts", "resource_leases"):
@@ -200,8 +241,9 @@ def terminal_packet(root: Path) -> None:
         data = read_json(root, f"review/{name}.json")
         rows = data["routes"] if name == "receipt_routes" else data
         (root / f"{name}.ndjson").write_bytes(b"".join(subject.canonical(row) for row in rows))
-    catalog = {"schema": "ub-review.proof_task.v1", "id": "proof-a",
-               "request_ids": ["request-a"], "status": "planned", "kind": "focused-test"}
+    catalog = {k: tasks[1][k] for k in ("id", "kind", "source", "priority", "packet_policy", "deadline_sec",
+                                        "consumers", "gate_policy", "lease", "status")}
+    catalog.update(schema="ub-review.proof_task.v1", request_ids=["request-a"])
     write_json(root, "proof_tasks.ndjson", catalog)
     projected = [
         {**{k: row[k] for k in ["id", "kind", "source", "receipt_path", "task_path"]},
@@ -266,7 +308,8 @@ def terminal_packet(root: Path) -> None:
                 observed["proof"] = {"receipt_id": "proof-a", "kind": proof["kind"],
                                      "side": "head", "result": status}
         entries.append({"task_id": task["id"], "revision_digest": revision["digest"], "source": task["source"],
-                        "authority": "Required" if task["consumers"][0]["requirement"] == "Required" else "Advisory",
+                        "authority": {"GateCritical": "Required", "ClaimDirected": "Detective",
+                                      "Advisory": "Advisory"}[task["consumers"][0]["value"]],
                         "state": task["state"], "process_started": task["timing"]["process_started_at"] is not None,
                         "process_ms": task["timing"]["process_ms"], "terminal_reason": task["terminal_reason"],
                         "existing_receipt": task["existing_receipt"], "receipt_reference": reference,
@@ -350,11 +393,91 @@ class Projections(unittest.TestCase):
                                  2 if worker else 1)
                 self.assertEqual(report["authority"], "shadow-only")
 
+    def test_sensor_plan_limits_must_match_both_queue_and_ledger(self):
+        original = read_json(self.root, "plan.json")
+        for field, value in (("timeout_sec", 1), ("timeout_sec", False), ("artifact_budget_mb", 800)):
+            with self.subTest(field=field, value=value):
+                plan = copy.deepcopy(original)
+                plan["sensors"][0][field] = value
+                write_json(self.root, "plan.json", plan)
+                self.assertIn("sensor_limit_mismatch", self.codes())
+                if field == "timeout_sec":
+                    self.assertIn("sensor_ledger_limit_mismatch", self.codes())
+
+    def test_planner_fields_must_match_the_immutable_queue(self):
+        name = "proof_tasks.ndjson"
+        original = read_json(self.root, name)
+        for key, value in (("status", "deferred_by_budget"), ("gate_policy", "trust-affecting"),
+                           ("priority", "low"), ("deadline_sec", True), ("consumers", ["opposition"]),
+                           ("lease", dict(original["lease"], cpu=400)), ("lease", dict(original["lease"], cpu=True))):
+            with self.subTest(key=key, value=value):
+                write_json(self.root, name, {**original, key: value})
+                self.assertIn("planner_task_mismatch", self.codes())
+
+    def test_route_copies_cannot_overrule_their_sources(self):
+        name = "review/receipt_routes.json"
+        original = read_json(self.root, name)
+        for key, value in (("status", "missing-evidence"), ("request_ids", ["other"]), ("phase", "other"),
+                           ("consumers", ["wrong"]), ("source_artifacts", []), ("reason", "invented")):
+            with self.subTest(key=key):
+                doc = copy.deepcopy(original)
+                doc["routes"][0][key] = value
+                write_json(self.root, name, doc)
+                (self.root / "receipt_routes.ndjson").write_bytes(subject.canonical(doc["routes"][0]))
+                self.assertEqual(self.codes(), {"route_projection_mismatch"})
+
+    def test_request_copies_cannot_overrule_the_ledger_or_receipt(self):
+        name = "review/proof_requests.json"
+        request = read_json(self.root, name)[0]
+        for code, fields in (
+                ("request_terminal_mismatch", {"status": "failed"}),
+                ("request_terminal_mismatch", {"status": "deduplicated"}),
+                ("request_consumer_mismatch", {"requested_by": [request["lane"], "unexpected"]}),
+                ("request_consumer_mismatch", {"required": False}),
+                ("request_limits_mismatch", {"timeout_sec": 42}),
+                ("invalid_source_request_fields", {"timeout_sec": True}),
+                ("request_disposition_mismatch", {"status": "unsupported"}),
+                ("declined_request_has_receipt", {"status": "invalid"}),
+                ("source_request_inventory_mismatch", {"id": "replacement"})):
+            with self.subTest(fields=fields):
+                altered = dict(request, **fields)
+                write_json(self.root, name, [altered])
+                (self.root / "proof_requests.ndjson").write_bytes(subject.canonical(altered))
+                self.change("review/review.json", lambda row: row.update(proof_requests=[altered]))
+                self.assertIn(code, self.codes())
+
+    def test_request_terminalization_preserves_deduplication_and_deferred_proof(self):
+        self.assertEqual(subject.request_status("a", []), "deferred")
+        for result, status in (("discriminating", "satisfied"), ("head_passed", "satisfied"),
+                               ("base_patch_failed", "failed"), ("timed_out", "failed"),
+                               ("skipped_profile", "deferred"), ("skipped_budget", "deferred"),
+                               ("test_execution_unproven", "executed"), ("non_discriminating", "executed")):
+            with self.subTest(result=result):
+                receipts = [{"result": result, "request_ids": ["a", "b"]}]
+                self.assertEqual(subject.request_status("a", receipts), status)
+                self.assertEqual(subject.request_status("b", receipts), "deduplicated")
+
+    def test_required_clock_projections_and_scalar_types(self):
+        for name, code, mutate in [
+                ("scheduler", "scheduler_metric_mismatch", lambda s: s["loops"]["model"].update(wall_ms=False)),
+                ("scheduler", "scheduler_metric_mismatch", lambda s: s["overlaps"].update(proof_overlap_ms=123)),
+                ("scheduler", "scheduler_metric_mismatch", lambda s: s.pop("loops")),
+                ("scheduler", "scheduler_missing_phase", lambda s: s["phases"].pop()),
+                ("metrics", "invalid_metric_duration", lambda m: m["run"].update(proof_command_duration_ms_sum=None)),
+                ("metrics", "invalid_run_timing", lambda m: m["run"]["loops"]["model"].update(wall_ms=False)),
+                ("metrics", "invalid_run_timing", lambda m: m["run"]["loops"]["compiler"].update(finished_at_offset_ms=-1))]:
+            with self.subTest(name=name, code=code):
+                path = f"review/{name}.json"
+                before = (self.root / path).read_bytes()
+                self.change(path, mutate)
+                self.assertIn(code, self.codes())
+                (self.root / path).write_bytes(before)
+
     def test_current_terminal_surfaces_are_mandatory(self):
         for path in ["work_queue_plan.json", "work_queue_terminal.json", "work_events_terminal.ndjson",
                      "review/proof_portfolio_plan.json", "review/proof_portfolio_terminal.json",
                      "review/execution_accounting.json", "review/terminal_state.json",
-                     "review/review.json", "review/github-review-skip.json"]:
+                     "review/review.json", "review/github-review-skip.json", "review/scheduler.json"]:
             with self.subTest(path=path):
                 target = self.root / path
                 original = target.read_bytes()
@@ -837,7 +960,11 @@ class Projections(unittest.TestCase):
         self.assertNotEqual(read_json(self.root, subject.REPORT_PATH)["status"], "coherent")
 
     def test_model_requiredness_never_becomes_gate_policy(self):
-        self.change("review/proof_requests.json", lambda x: x[0].update(lane="model", required=True))
+        self.change("review/proof_requests.json", lambda x: x[0].update(lane="model", requested_by=["model"], required=True))
+        for name, event in self.events:
+            if name == "proof-request-request-a" and "ConsumerAttached" in event:
+                event["ConsumerAttached"]["consumer"]["id"] = "model"
+        seal(self.root, self.binding, self.events)
         self.change("review/gate_outcome.json", lambda x: x.update(required_proof={"matched": 0, "passed": 0, "failed": 0, "skipped": 0}))
         terminal_packet(self.root)
         self.assertEqual(self.report()["status"], "coherent", self.report()["issues"])

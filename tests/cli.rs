@@ -10185,6 +10185,17 @@ fn cli_reconciles_real_proof_and_rejects_changed_delivery() -> Result<()> {
     assert_eq!(report["authority"], "shadow-only");
     assert_eq!(report["revision"]["digest"], admission["identity_digest"]);
     assert_eq!(report["counts"]["executed_proof_command_tasks"], 2);
+    let observations = json_array_field(&report, "observations")?;
+    assert!(
+        observations
+            .iter()
+            .any(|row| row["code"] == "discriminating_base_failure")
+    );
+    assert!(
+        observations
+            .iter()
+            .all(|row| row["code"] != "required_consumer_unsatisfied")
+    );
     assert_eq!(report["reported_outcome"]["model_disposition"], "disabled");
     assert_eq!(report["reported_outcome"]["gate_result"], "not_proven");
     assert_eq!(recompute()?.1, report);

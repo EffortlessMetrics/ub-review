@@ -442,6 +442,11 @@ def terminal_queue(packet: Packet, plan: dict, document: dict, queue: dict,
         ids = packet.strings(row, catalog, "request_ids")
         if row.get("schema") != "ub-review.proof_task.v1" or any(not r.strip() for r in ids):
             packet.issue("invalid_planner_task", catalog, identity)
+        task = planned.get(identity, {})
+        for key in ("id", "kind", "source", "priority", "packet_policy", "deadline_sec", "consumers",
+                    "gate_policy", "lease", "status"):
+            if key not in row or not same(row[key], task.get(key)):
+                packet.issue("planner_task_mismatch", catalog, f"{identity}:{key}")
         requests[identity] = sorted(set(ids))
     if set(requests) != proof_tasks:
         packet.issue("planner_task_inventory", catalog)
@@ -747,6 +752,29 @@ def accounting(packet: Packet, binding: dict | None, verifier: Any, ledger: dict
         if (type(owner.get("run")) is not bool or owner["run"] != (row.get("status") == "planned")
                 or type(sensor.get("required")) is not bool or owner.get("required") is not sensor.get("required")):
             packet.issue("sensor_plan_mismatch", path, identity)
+        timeout, disk = owner.get("timeout_sec"), owner.get("artifact_budget_mb")
+        selected = owner.get("run") is True
+        deadline = timeout if selected else 0
+        expected_lease = {"cpu": int(selected), "memory_mb": 0, "disk_mb": disk,
+                          "timeout_sec": deadline, "network": False}
+        if (not integer(timeout) or not integer(disk) or not same(sensor.get("timeout_sec"), timeout)
+                or not same(row.get("deadline_sec"), deadline) or not same(row.get("lease"), expected_lease)):
+            packet.issue("sensor_limit_mismatch", path, identity)
+        # SensorPlan and work_queue.rs use a per-command timeout. The ledger
+        # accounts for the adapter's maximum subprocess count, even on skips.
+        task = ledger.get(identity)
+        if task is not None:
+            multiplier = {"tokmd": 6, "ripr": 2}.get(name, 1)
+            if not integer(timeout) or not same(task.get("limits"), {"timeout_ceiling_ms": timeout * 1000 * multiplier}):
+                packet.issue("sensor_ledger_limit_mismatch", path, identity)
+            required, gated = owner.get("required") is True, owner.get("gate") is not None
+            policy = ("gate-required" if required else "trust-affecting" if gated else
+                      "review-context" if selected else "artifact-only")
+            value = "GateCritical" if required else "ClaimDirected" if gated else "Telemetry"
+            consumers = [{"id": c, "requirement": "Required" if required else "Optional", "value": value}
+                         for c in packet.strings(row, QUEUE_PLAN, "consumers")]
+            if row.get("gate_policy") != policy or not same(task.get("consumers"), consumers):
+                packet.issue("sensor_consumer_mismatch", path, identity)
         observation(identity, path, sensor)
     for path, (proof, command) in commands.items():
         identity = ("proof-command-" + verifier.sanitize_artifact_name(proof["id"])
@@ -1088,6 +1116,103 @@ def compatibility(packet: Packet, queue: dict, candidates: dict, ledger: dict) -
             packet.observe("compatibility_unavailable", path)
 
 
+def request_status(identity: str, matches: list[dict]) -> str:
+    """Match proof/planner.rs terminalization after checking receipt revision."""
+    if not matches:
+        return "deferred"
+    if any(ids and ids[0] != identity for ids in (row["request_ids"] for row in matches)):
+        return "deduplicated"
+    result = matches[0]["result"]
+    if result in ("discriminating", "head_passed", "sanitizer_clean"):
+        return "satisfied"
+    if result in ("skipped_budget", "skipped_profile", "skipped_nightly", "skipped_unresolved"):
+        return "deferred"
+    if result in ("head_failed", "base_patch_failed", "sanitizer_ub_detected", "timed_out", "failed"):
+        return "failed"
+    return "executed"
+
+
+def source_requests(packet: Packet, verifier: Any, requests: list[dict], proofs: list[dict],
+                    ledger: dict, binding: dict | None) -> None:
+    """Source proposals never receive execution credit, even when deduplicated."""
+    path = "review/proof_requests.json"
+    prefix = "proof-request-"
+    expected = set()
+    receipts: dict[str, list[dict]] = {}
+    for proof in proofs:
+        for identity in proof.get("request_ids", []):
+            receipts.setdefault(identity, []).append(proof)
+    for request in requests:
+        identity = request.get("id")
+        if not isinstance(identity, str) or not identity.strip():
+            continue  # packet.index already diagnosed the identity
+        task_id = prefix + verifier.sanitize_artifact_name(identity)
+        if task_id in expected:
+            packet.issue("duplicate_request_task", path, identity)
+        expected.add(task_id)
+        ok = capture_validation(packet, path,
+                                lambda: (verifier.require_proof_request_schema(request), True)[1],
+                                "invalid_source_request")
+        if not ok or not integer(request.get("timeout_sec")):
+            packet.input_unavailable = True
+            packet.issue("invalid_source_request_fields", path, identity)
+            continue
+        matching = receipts.get(identity, [])
+        current = [row for row in matching if binding and row.get("revision") == binding]
+        status = request["status"]
+        if status in ("unsupported", "invalid"):
+            disposition = "Unsupported" if status == "unsupported" else "Refused"
+            if matching:
+                packet.issue("declined_request_has_receipt", path, identity)
+        else:
+            if status != request_status(identity, current):
+                packet.issue("request_terminal_mismatch", path, identity)
+            disposition = "Superseded" if matching else "BudgetDeferred"
+        task = ledger.get(task_id)
+        if task is None:
+            continue  # missing ledger or source_request_missing_from_ledger
+        required = request["required"]
+        consumers = set([request["lane"], *request["requested_by"]])
+        configured = any(c == "intelligent-ci-policy" or c.startswith("proof-policy:") for c in consumers)
+        source = "Required" if required else "Configured" if configured else {"ReviewerTurn": {"model_on": True}}
+        attached = [{"id": c, "requirement": "Required" if required else "Optional",
+                     "value": "GateCritical" if required else "ClaimDirected"} for c in sorted(consumers)]
+        if not same(task.get("source"), source) or not same(task.get("consumers"), attached):
+            packet.issue("request_consumer_mismatch", path, identity)
+        if not same(task.get("limits"), {"timeout_ceiling_ms": 1000 * request["timeout_sec"]}):
+            packet.issue("request_limits_mismatch", path, identity)
+        if (task.get("state") != {"TerminallyDeclined": disposition}
+                or task.get("non_execution_disposition") != disposition
+                or task.get("existing_receipt") is not None):
+            packet.issue("request_disposition_mismatch", path, identity)
+    if packet.coverage.get("task_ledger") == "replay_verified":
+        actual = {t for t in ledger if t.startswith(prefix)}
+        if actual != expected:
+            packet.issue("source_request_inventory_mismatch", path)
+
+
+def run_clocks(packet: Packet, verifier: Any, metrics: dict, scheduler: dict | None) -> None:
+    """Compare duplicated clocks. Phase spans cannot reconstruct command time."""
+    path = "review/scheduler.json"
+    capture_validation(packet, "review/metrics.json", lambda: verifier.require_run_loop_metrics(metrics),
+                       "invalid_run_timing")
+    if scheduler is None:
+        return
+    run = packet.mapping(metrics, "review/metrics.json", "run")
+    for key in ("concurrency_model", "scheduler_profile", "local_proof_wall_excludes_model_wait",
+                "elapsed_wall_ms", "scheduler_roles", "streams", "loops", "phases"):
+        if key not in scheduler or not same(scheduler[key], run.get(key)):
+            packet.issue("scheduler_metric_mismatch", path, key)
+    overlap = {key: run.get(key) for key in (
+        "investigation_proof_overlap_ms", "model_proof_overlap_ms", "proof_overlap_ms")}
+    if not same(scheduler.get("overlaps"), overlap):
+        packet.issue("scheduler_metric_mismatch", path, "overlaps")
+    phases = packet.rows(scheduler, path, "phases")
+    for loop, stage in (("evidence", "sensors-and-packet"), ("proof", "initial-diff-broker"), ("compiler", "final")):
+        if not any(p.get("loop_id") == loop and p.get("stage") == stage for p in phases):
+            packet.issue("scheduler_missing_phase", path, stage)
+
+
 def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict:
     packet = Packet(root)
     verifier = verifier_module()
@@ -1280,6 +1405,7 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                     packet.issue("ambiguous_queue_receipt", QUEUE, pid)
                 proof_owners[pid] = task_id
     credited = {}
+    unsatisfied = {}
     executed_proofs = 0
     executed_sensors = 0
     proof_ms = 0
@@ -1338,7 +1464,17 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                 # Source proposals do not own execution credit. Required request
                 # satisfaction is checked below through exact request_ids.
                 if not task_id.startswith("proof-request-"):
-                    packet.observe("required_consumer_unsatisfied", snapshot_path, task_id)
+                    unsatisfied[task_id] = reference
+
+    for task_id, ref in unsatisfied.items():
+        proof, row = commands.get(ref, ({}, {}))
+        expected_red = (current and row.get("side") == "base-plus-tests" and row.get("status") == "failed"
+                        and proof.get("result") == "discriminating" and proof.get("id") in verified_proofs
+                        and binding and proof.get("revision") == binding and credited.get(ref) is ledger[task_id]
+                        and ledger[task_id].get("execution_disposition") == "DeterministicFailure"
+                        and all(key in credited for key, (owner, _) in commands.items() if owner is proof))
+        packet.observe("discriminating_base_failure" if expected_red else "required_consumer_unsatisfied",
+                       snapshot_path, task_id)
 
     for ref, (proof, command) in commands.items():
         ran = command.get("status") in {"passed", "failed", "timed_out"}
@@ -1486,6 +1622,8 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
     request_path = "review/proof_requests.json"
     requests = packet.rows(packet.load(request_path, list, required=kind == "review" and not legacy), request_path)
     packet.index(requests, request_path)
+    if current:
+        source_requests(packet, verifier, requests, proofs, ledger, binding)
     for request in requests:
         identity = request.get("id")
         if request.get("required") is True:
@@ -1629,10 +1767,8 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
         packet.coverage["fill_proof_identity"] = "not_equivalent_to_command_task_identity"
 
     scheduler_path = "review/scheduler.json"
-    scheduler = packet.load(scheduler_path, dict, "ub-review.scheduler.v1")
+    scheduler = packet.load(scheduler_path, dict, "ub-review.scheduler.v1", required=current)
     if scheduler is not None:
-        # Phase time and command time have different origins and may overlap.
-        # Compare only the duplicate projection when both fields are exposed.
         packet.coverage["scheduler_task_counts"] = "not_exposed_by_v1"
 
     routes_path = "review/receipt_routes.json"
@@ -1668,6 +1804,19 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                     packet.issue("route_lease_mismatch", routes_path, route.get("id", ""))
         for receipt_id in receipt_index.keys() - routed_receipts:
             packet.issue("receipt_without_route", routes_path, receipt_id)
+        if current:
+            # Two consistent route copies can still lie about the same receipt.
+            expected = capture_validation(packet, routes_path,
+                                          lambda: verifier.expected_receipt_routes(proofs, leases),
+                                          "invalid_route_source")
+            if expected is not None:
+                def by_receipt(rows: list[dict]) -> list[dict]:
+                    normalized = [dict(row, lease_ids=sorted(packet.strings(row, routes_path, "lease_ids")))
+                                  for row in rows]
+                    return sorted(normalized, key=lambda row: label(row.get("receipt_id")))
+
+                if not same(by_receipt(routes), by_receipt(expected)):
+                    packet.issue("route_projection_mismatch", routes_path)
 
     calibration_path = "review/calibration.json"
     calibration = packet.load(calibration_path, dict, "ub-review.calibration.v0")
@@ -1692,14 +1841,16 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
         compare_rows(packet, "receipt_routes.ndjson", routes if routes_doc is not None else [])
         compatibility(packet, queue, candidates, ledger)
     metrics_run = packet.mapping(metrics, metrics_path, "run") if metrics is not None else {}
-    if metrics is not None and ledger:
+    if metrics is not None and (current or ledger):
         measured = metrics_run.get("proof_command_duration_ms_sum")
-        if measured is not None and not integer(measured, 128):
+        if (current or measured is not None) and not integer(measured, 128):
             packet.input_unavailable = True
             packet.issue("invalid_metric_duration", metrics_path)
         elif measured is not None and receipt_ms is not None and measured != receipt_ms:
             packet.issue("proof_duration_projection_mismatch", metrics_path)
-    if scheduler is not None and metrics is not None:
+    if current and metrics is not None:
+        run_clocks(packet, verifier, metrics, scheduler)
+    elif scheduler is not None and metrics is not None:
         for key in ("elapsed_wall_ms", "scheduler_roles", "streams", "loops", "phases"):
             if key in scheduler and key in metrics_run and scheduler[key] != metrics_run[key]:
                 packet.issue("scheduler_metric_mismatch", scheduler_path, key)
