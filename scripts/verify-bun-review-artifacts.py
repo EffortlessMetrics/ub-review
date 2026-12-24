@@ -2010,7 +2010,7 @@ _REVISION_DIGEST_DOMAIN = b"ub-review.revision-identity.digest.v1"
 _REVISION_SEMANTICS = {"candidate_head", "merge_result", "merge_group"}
 
 
-def _canonical_revision_sides(canonical: str) -> tuple[str, str, str]:
+def _canonical_revision_sides(canonical: str) -> tuple[str, str, str, str]:
     """Validate the fixed v1 wire form before using any mirrored field."""
     fields = ("semantics", "base", "head", "reviewed", "merge", "changed_paths", "diff")
     lines = canonical.split("\n") if isinstance(canonical, str) else []
@@ -2056,10 +2056,11 @@ def _canonical_revision_sides(canonical: str) -> tuple[str, str, str]:
         or values["base"].partition(" ")[0] == values["reviewed"].partition(" ")[0]
     ):
         fail("[semantics_mismatch] merge group must bind distinct B and exact G")
-    return semantics, values["head"].partition(" ")[0], values["reviewed"].partition(" ")[0]
+    return (semantics, values["base"].partition(" ")[0], values["head"].partition(" ")[0],
+            values["reviewed"].partition(" ")[0])
 
 
-def load_revision_binding(root: pathlib.Path) -> "dict | None":
+def load_revision_binding(root: pathlib.Path, *, expected_merge_group=None) -> "dict | None":
     """A1.4 enforcement anchor.
 
     Every current run admits its revision into input/revision-admission.json
@@ -2069,6 +2070,8 @@ def load_revision_binding(root: pathlib.Path) -> "dict | None":
     """
     path = root / "input/revision-admission.json"
     if not path.exists() and not path.is_symlink():
+        if expected_merge_group is not None:
+            fail("[missing_strong_binding] native merge-group verification requires revision admission")
         print(
             "[legacy_symbolic_only] no revision-admission.json; packet is "
             "verified as legacy compatibility evidence only"
@@ -2078,7 +2081,7 @@ def load_revision_binding(root: pathlib.Path) -> "dict | None":
     if not isinstance(admission, dict) or admission.get("schema") != REVISION_ADMISSION_SCHEMA:
         fail("[missing_strong_binding] revision-admission.json schema invalid")
     canonical = admission.get("identity_canonical")
-    semantics, head, reviewed = _canonical_revision_sides(canonical)
+    semantics, base, head, reviewed = _canonical_revision_sides(canonical)
     recomputed = hashlib.sha256(
         _REVISION_DIGEST_DOMAIN + b"\x00" + canonical.encode("utf-8")
     ).hexdigest()
@@ -2101,6 +2104,13 @@ def load_revision_binding(root: pathlib.Path) -> "dict | None":
         fail("[semantics_mismatch] merge group cannot substitute a PR head or dirty revision")
     if pr_head != head and (pr_head is not None or semantics == "merge_result"):
         fail("[stale_revision] revision-admission pr_head_commit differs from canonical head")
+    if expected_merge_group is not None:
+        # The event supplies B/G independently. An internally coherent packet
+        # from another group cannot establish this subject.
+        if semantics != "merge_group":
+            fail("[semantics_mismatch] expected an admitted native merge group")
+        if (base, reviewed) != tuple(expected_merge_group):
+            fail("[stale_revision] admitted B/G does not match the expected native merge group")
     return {"digest": claimed, "semantics": semantics, "reviewed_commit": reviewed}
 
 
@@ -2746,10 +2756,10 @@ def require_task_ledger_artifacts(root: pathlib.Path) -> dict | None:
     return snapshot
 
 
-def require_revision_coherence(root: pathlib.Path) -> None:
+def require_revision_coherence(root: pathlib.Path, *, expected_merge_group=None) -> None:
     """A1.4: when the packet admits a revision, every remaining stamped
     surface (model stages, review.json embedded rows) must join it too."""
-    binding = load_revision_binding(root)
+    binding = load_revision_binding(root, expected_merge_group=expected_merge_group)
     if binding is None:
         return
     stages = load_json(root / "review/model_stages.json")
@@ -16459,6 +16469,23 @@ def self_test_revision_binding_enforcement() -> None:
     if binding["semantics"] != "merge_group" or binding["reviewed_commit"] != commit:
         fail("merge-group binding lost the actual G semantics")
     require_joined_revision(binding, "native group", binding)
+    expected = ("1" * 40, commit)
+    if load_revision_binding(group, expected_merge_group=expected) != binding:
+        fail("expected identity check changed the revision binding")
+    for label, pair in (
+        ("stale group", (expected[0], "5" * 40)),
+        ("stale base", ("5" * 40, commit)),
+        ("symbolic group", (expected[0], "HEAD")),
+        ("missing expected base", ("", commit)),
+        ("inverted subject", expected[::-1]),
+    ):
+        expect_self_test_failure(label, "[stale_revision]",
+                                 lambda: load_revision_binding(group, expected_merge_group=pair))
+    expect_self_test_failure("legacy as current G", "[missing_strong_binding]",
+                             lambda: load_revision_binding(base_root(), expected_merge_group=expected))
+    expect_self_test_failure("candidate head as current G", "[semantics_mismatch]",
+                             lambda: load_revision_binding(base_root(claimed=_recompute_identity_digest(canonical())),
+                                                           expected_merge_group=expected))
     for label, change in (
         ("invented PR head", {"pr_head_commit": "5" * 40}),
         ("G mislabeled as PR head", {"pr_head_commit": commit}),
@@ -18325,12 +18352,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--require-no-model-evidence-failures", action="store_true")
     parser.add_argument("--expected-review-profile", default="bun-ub-v0")
     parser.add_argument("--expected-repo-kind", default="bun")
+    parser.add_argument("--expected-merge-group", nargs=2, metavar=("BASE", "GROUP"),
+                        help="require native merge-group semantics and these exact external B and G commits")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--ci-audit-only", action="store_true")
     modes.add_argument("--ripr-source-comparison", action="store_true",
                        help="check source badge0.8/raw0.2 compatibility only; not installed-tool qualification")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv[1:])
+    if args.expected_merge_group is not None and (
+        args.ci_audit_only or args.ripr_source_comparison or args.self_test
+    ):
+        parser.error("--expected-merge-group requires full packet verification")
     if args.ripr_source_comparison:
         if any(arg.startswith("-") and arg not in {"--ripr-source-comparison", "--"}
                for arg in argv[1:]):
@@ -18376,7 +18409,7 @@ def main(argv: list[str]) -> int:
     require_claim_graph(root)
     metrics = require_metrics(root, review)
     require_cost_receipt(root, metrics)
-    require_revision_coherence(root)
+    require_revision_coherence(root, expected_merge_group=args.expected_merge_group)
     require_floor_trend(root)
     require_fill_ledger(root)
     require_quality_receipt(root, metrics, review)

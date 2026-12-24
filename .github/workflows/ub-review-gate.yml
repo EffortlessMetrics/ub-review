@@ -118,10 +118,19 @@ jobs:
 
       - name: Verify ub-review artifacts
         if: always()
-        run: >
-          python scripts/verify-bun-review-artifacts.py target/ub-review
-          --expected-review-profile ub-review-self
-          --expected-repo-kind ub-review
+        env:
+          SUBJECT_EVENT: ${{ github.event_name }}
+          EXPECTED_BASE: ${{ github.event.merge_group.base_sha }}
+          EXPECTED_GROUP: ${{ github.event.merge_group.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          subject=()
+          if [[ "$SUBJECT_EVENT" == merge_group ]]; then
+            subject=(--expected-merge-group "$EXPECTED_BASE" "$EXPECTED_GROUP")
+          fi
+          python scripts/verify-bun-review-artifacts.py target/ub-review \
+            --expected-review-profile ub-review-self --expected-repo-kind ub-review "${subject[@]}"
 
       # #957 observes contradictions without changing the existing product
       # gate. The regression suite above is enforced; live accounting remains

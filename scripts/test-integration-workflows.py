@@ -101,6 +101,27 @@ class BaselineReceipt(unittest.TestCase):
             completed = subprocess.run(['bash', '-c', code], env=dict(os.environ, EVIDENCE_RESULT=result, CANDIDATE_SHA=G), capture_output=True)
             self.assertEqual(completed.returncode == 0, result == 'success', result)
 
+    def test_verifier_receives_the_external_native_subject_only_for_groups(self):
+        workflow = (ROOT / ".github/workflows/ub-review-gate.yml").read_text()
+        step = workflow.split("- name: Verify ub-review artifacts", 1)[1].split("\n      # #957", 1)[0]
+        self.assertIn("EXPECTED_BASE: ${{ github.event.merge_group.base_sha }}", step)
+        self.assertIn("EXPECTED_GROUP: ${{ github.event.merge_group.head_sha }}", step)
+        self.assertIn("SUBJECT_EVENT: ${{ github.event_name }}", step)
+        script = textwrap.dedent(step.split("run: |\n", 1)[1])
+        # Execute the actual Bash argument construction without running any candidate code.
+        probe = "python() { printf '%s\\n' \"$@\"; }\n" + script
+        for event in ["merge_group", "pull_request", "workflow_dispatch"]:
+            options = ["--expected-merge-group", B, G] if event == "merge_group" else []
+            run = subprocess.run(
+                ["bash", "-c", probe], text=True, check=True, capture_output=True,
+                env=dict(SUBJECT_EVENT=event, EXPECTED_BASE=B, EXPECTED_GROUP=G),
+            )
+            self.assertEqual(run.stdout.splitlines(), [
+                "scripts/verify-bun-review-artifacts.py", "target/ub-review",
+                "--expected-review-profile", "ub-review-self", "--expected-repo-kind", "ub-review",
+                *options,
+            ])
+
     def test_preparation_cancels_superseded_pr_runs_only(self):
         for name in ["independent-baseline", "ub-review-gate"]:
             workflow = (ROOT / f".github/workflows/{name}.yml").read_text()
