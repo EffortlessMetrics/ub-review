@@ -379,6 +379,9 @@ pub(crate) fn classify_post_error(
         };
         return (kind.to_owned(), operation.to_owned());
     }
+    if write.is_some() {
+        return ("post_failed".to_owned(), operation.to_owned());
+    }
     ("failed".to_owned(), "unknown".to_owned())
 }
 

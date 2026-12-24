@@ -389,12 +389,7 @@ pub(crate) fn render_pull_request_review_body(
         return String::new();
     }
 
-    if let Some(decision_sentence) = decision_sentence {
-        push_pr_section_heading(&mut text, "## Decision");
-        text.push_str("- ");
-        text.push_str(decision_sentence);
-        text.push('\n');
-    }
+    push_pr_decision(&mut text, decision_sentence);
 
     let summary_concerns = summary_concerns
         .into_iter()
@@ -420,10 +415,10 @@ pub(crate) fn render_pull_request_review_body(
         || !summary_concerns.is_empty()
         || !concern_observations.is_empty()
     {
-        push_pr_section_heading(&mut text, "## Confirmed findings");
-        for comment in inline_comments {
-            render_pr_model_signal(&mut text, &comment.body);
-        }
+        push_confirmed_findings(
+            &mut text,
+            inline_comments.iter().map(|comment| comment.body.as_str()),
+        );
         for observation in &concern_observations {
             render_review_observation(&mut text, observation, PrObservationTone::Signal);
         }
@@ -494,6 +489,47 @@ pub(crate) fn render_pull_request_review_body(
     }
 
     cap_review_body(text, review_body_max_bytes)
+}
+
+fn push_pr_decision(text: &mut String, decision: Option<&str>) {
+    if let Some(sentence) = decision {
+        push_pr_section_heading(text, "## Decision");
+        text.push_str("- ");
+        text.push_str(sentence);
+        text.push('\n');
+    }
+}
+
+fn push_confirmed_findings<'a>(text: &mut String, comments: impl Iterator<Item = &'a str>) {
+    push_pr_section_heading(text, "## Confirmed findings");
+    for body in comments {
+        render_pr_model_signal(text, body);
+    }
+}
+
+/// The compiler emits a decision and a Markdown rendering of the same
+/// findings sent inline. Reply-only delivery has no review container.
+/// Recognize the complete renderer output, never a free-form decision or
+/// an additional body-only item. Suggestions are fenced on the wire only.
+pub(crate) fn repeats_inline_findings(body: &str, comments: &[GitHubReviewComment]) -> bool {
+    if comments.is_empty() {
+        return false;
+    }
+    let mut rendered = String::new();
+    push_pr_decision(
+        &mut rendered,
+        pr_decision_sentence(PrDecisionContext {
+            finding_count: comments.len(),
+            verification_count: 0,
+            has_test_proof_verification: false,
+            current_proof_failure: false,
+        }),
+    );
+    push_confirmed_findings(
+        &mut rendered,
+        comments.iter().map(|comment| comment.body.as_str()),
+    );
+    body == rendered
 }
 
 /// Open a PR-body section, separated from the previous one by exactly one

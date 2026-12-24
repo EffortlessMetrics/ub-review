@@ -244,10 +244,11 @@ fn execute_pending_review_delivery_with_transport(
         let decisions_sha256 = write_retry_decisions(args, &all_planned, &confirmed)?;
         let residual =
             body_after_confirmed_delivery(review, &api_payload.body, &all_planned, &all_planned)?;
-        if residual
-            .lines()
-            .map(str::trim)
-            .any(|line| !matches!(line, "" | "## Findings" | "## Confirmed findings"))
+        if !repeats_inline_findings(&api_payload.body, &review.comments)
+            && residual
+                .lines()
+                .map(str::trim)
+                .any(|line| !matches!(line, "" | "## Findings" | "## Confirmed findings"))
         {
             // The reply endpoint cannot submit an independent review body.
             // Do not invent a second remote write or claim full delivery.
@@ -305,6 +306,7 @@ fn execute_pending_review_delivery_with_transport(
 
     reserve_delivery_attempt(args, api, repo, pull_number, &expected_head, api_payload)?;
     let mut review_id = None;
+    let mut post_submit_failure = DeliveryFailureStage::ReceiptPersistence;
     let result = (|| -> Result<PendingReviewPostOutcome> {
         let pending = transport.send_json(
             "POST",
@@ -317,6 +319,9 @@ fn execute_pending_review_delivery_with_transport(
                 "X-GitHub-Api-Version: 2022-11-28",
             ],
         )?;
+        // Preserve the returned ID even when the response contradicts the
+        // requested subject. Cleanup needs a validated pending identity.
+        let pending_diagnostic = write_response_artifacts(&args.out, "pending-review", &pending);
         let pending_json = parse_success_json(&pending, "pending review creation")?;
         let created_review_id = json_identifier(&pending_json, "id", "pending review")?;
         if pending_json
@@ -333,8 +338,8 @@ fn execute_pending_review_delivery_with_transport(
         }
         review_id = Some(created_review_id.clone());
         transaction.transition(DeliveryTransactionState::PendingReviewCreated)?;
+        pending_diagnostic?;
         write_transaction(&args.out, &transaction)?;
-        write_response_artifacts(&args.out, "pending-review", &pending)?;
 
         transaction.transition(DeliveryTransactionState::CommentsCreated)?;
         let comments_url = format!("{review_url}/{created_review_id}/comments");
@@ -458,6 +463,7 @@ fn execute_pending_review_delivery_with_transport(
             transaction.transition(DeliveryTransactionState::Submitted)?;
         }
         write_response_artifacts(&args.out, "post", &submitted)?;
+        post_submit_failure = DeliveryFailureStage::Submission;
         let mut response = parse_success_json(&submitted, "pending review submission")?;
         let submitted_review_id = json_identifier(&response, "id", "submitted review")?;
         if submitted_review_id != created_review_id {
@@ -482,6 +488,7 @@ fn execute_pending_review_delivery_with_transport(
         if !matches!(response["state"].as_str(), Some("COMMENTED" | "commented")) {
             return Err(PublicationFailure("remote_outcome_unknown", "network_post").into());
         }
+        post_submit_failure = DeliveryFailureStage::ReceiptPersistence;
         let decisions_sha256 = write_retry_decisions(args, &all_planned, &confirmed)?;
         response
             .as_object_mut()
@@ -534,7 +541,7 @@ fn execute_pending_review_delivery_with_transport(
                 DeliveryTransactionState::Submitted | DeliveryTransactionState::ReceiptsPersisted
             ) {
                 transaction.record_post_submission_failure(
-                    DeliveryFailureStage::ReceiptPersistence,
+                    post_submit_failure,
                     sanitize_reason(&format!("{error:#}")),
                 )
             } else if review_is_pending && review_id.is_some() {
@@ -1131,7 +1138,20 @@ fn prior_confirmed_deliveries(
             return Err(anyhow::Error::new(PublicationFailure("previous_attempt_unresolved", "reconciliation"))
                 .context(format!("multiple current GitHub comments match planned delivery {}; reconcile the previous delivery attempt", item.claim_id())));
         }
+        // A live comment already matches the intended content and target.
+        // Bad or contradictory IDs must stop reconciliation before a retry
+        // can issue a duplicate write, even without a local reservation.
         let comment_id = json_identifier(current, "id", "confirmed current review comment")?;
+        if current.get("pull_request_review_id").is_some() {
+            json_identifier(
+                current,
+                "pull_request_review_id",
+                "confirmed current review comment",
+            )?;
+        }
+        if item.source_thread_id() == Some(comment_id.as_str()) {
+            return Err(PublicationFailure("invalid_delivery_id", "reconciliation").into());
+        }
         let receipt_match = receipts.iter().any(|receipt| {
             receipt.get("exact_head_sha") == identity.get("exact_head_sha")
                 && receipt.get("claim_id") == identity.get("claim_id")
@@ -1179,6 +1199,19 @@ fn prior_confirmed_deliveries(
             );
         }
     }
+    // A second row with this ID and different content is also ambiguous.
+    for id in confirmed_comment_ids {
+        if items
+            .iter()
+            .filter(|row| {
+                positive_delivery_id(&row["id"]).is_some_and(|value| value.to_string() == id)
+            })
+            .count()
+            != 1
+        {
+            return Err(PublicationFailure("invalid_delivery_id", "reconciliation").into());
+        }
+    }
     Ok(confirmed)
 }
 
@@ -1187,7 +1220,6 @@ fn comment_matches_delivery(
     planned: &PlannedDelivery,
     exact_head_sha: &str,
 ) -> Result<bool> {
-    let id = json_identifier(comment, "id", "current review comment").ok();
     let path = comment
         .get("path")
         .and_then(serde_json::Value::as_str)
@@ -1200,8 +1232,7 @@ fn comment_matches_delivery(
     let head = comment.get("commit_id").and_then(serde_json::Value::as_str);
     let body = comment.get("body").and_then(serde_json::Value::as_str);
     let (planned_path, planned_line, planned_side) = planned.location();
-    let shape_matches = id.is_some()
-        && path.as_deref() == Some(planned_path)
+    let shape_matches = path.as_deref() == Some(planned_path)
         && line == Some(planned_line)
         && side == Some(planned_side)
         && head == Some(exact_head_sha)
@@ -1478,6 +1509,12 @@ fn fetch_pull_head(
     token: &str,
 ) -> Result<String> {
     let value = transport.fetch_json(&format!("{api}/repos/{repo}/pulls/{pull_number}"), token)?;
+    if value
+        .get("number")
+        .is_some_and(|number| number.as_u64() != Some(pull_number))
+    {
+        return Err(PublicationFailure("invalid_delivery_id", "network_post").into());
+    }
     value
         .get("head")
         .and_then(|head| head.get("sha"))
@@ -3530,25 +3567,24 @@ mod tests {
                 &payload,
                 &mut transport,
             );
-            let outcome = result?;
-            confirm_native_publication(&args, &publication, &review, &outcome)?;
-            assert_eq!(
-                outcome.response["state"],
-                if reused {
-                    "already_delivered"
-                } else {
-                    "commented"
-                }
-            );
-            assert_eq!(
-                outcome.response["id"],
-                if reused {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::json!("457")
-                }
-            );
-            assert!(transport.gets.is_empty() && transport.sends.is_empty());
+            assert_eq!(transport.send_attempts, 0);
+            if reused {
+                let outcome = result?;
+                confirm_native_publication(&args, &publication, &review, &outcome)?;
+                assert_eq!(outcome.response["state"], "already_delivered");
+                assert!(outcome.response["id"].is_null());
+                assert!(transport.gets.is_empty() && transport.sends.is_empty());
+            } else {
+                let invalid = result.err().context("invalid current reply was accepted")?;
+                assert_eq!(
+                    invalid
+                        .downcast_ref::<PublicationFailure>()
+                        .map(|error| error.0),
+                    Some("invalid_delivery_id")
+                );
+                assert_eq!(transport.sends.len(), 1);
+                assert!(!args.out.join("delivery-attempt.json").exists());
+            }
         }
         Ok(())
     }

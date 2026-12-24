@@ -66,15 +66,19 @@ using a fresh output directory is a safe automatic retry strategy.
    require exact source threads and matching coordinates when supplied.
    A single physical comment ID cannot satisfy multiple planned comments.
    Two matches for the same delivery require reconciliation. A reply-only
-   request cannot confirm a separate summary. The result is
-   `body_unconfirmed` even if the reply itself succeeded.
+   request can account for the exact compiler rendering of the confirmed
+   inline findings and its standard decision. Any independent summary returns
+   `body_unconfirmed` even if the reply itself succeeded. An invalid matching
+   live comment or parent review ID blocks both confirmation and resending.
 4. Reuse requires current remote reconciliation. A retained receipt must name
    the same physical comment. A reserved retry must match the API, repository,
    PR, head and payload digest before looking up comments. A missing receipt,
    corrupt reservation or unresolved attempt cannot authorize another write.
    Only a send during the current attempt counts as a write. A reserved
-   inline submission also needs the
-   completed transaction. A reply observed without an earlier local attempt
+   inline submission also needs the completed transaction. Contradictory
+   creation responses remain in `pending-review-stdout.json` for diagnosis.
+   A conflicting identifier never authorizes cleanup. Submit validation
+   failures keep their submission stage even if saving the response worked. A reply observed without an earlier local attempt
    keeps the existing exact live-comment path.
 5. Save the ordered plan identities and their distinct physical comment IDs
    in `delivery-retry-decisions.json`. Each observation comes from either a
