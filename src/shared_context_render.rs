@@ -88,6 +88,7 @@ pub(crate) fn render_shared_context(
     pr_thread_context: &PrThreadContext,
     profile: &Profile,
     proof_requests: &[ProofRequest],
+    late_pool_started: bool,
 ) -> Result<(String, Vec<PrefixSection>)> {
     let mut text = String::new();
     let mut section_starts = Vec::new();
@@ -139,11 +140,14 @@ pub(crate) fn render_shared_context(
         // pool got), keeping the shared prefix a function of the plan rather
         // than of scheduler timing. Late is not missing: the receipts land
         // before the reporter/compile/gate and are routed to lanes then.
-        if sensor.run && matches!(sensor.phase, SensorPhase::Late) {
-            text.push_str(&format!(
-                "- `{}`: `scheduled-late` - runs during the model wave; receipt lands before the gate (late is not missing)\n",
-                sensor.id
-            ));
+        if late_pool_started && sensor.run && matches!(sensor.phase, SensorPhase::Late) {
+            let timing = match args.model_mode {
+                ModelMode::Auto => {
+                    "runs during the model wave; receipt lands before the gate (late is not missing)"
+                }
+                ModelMode::Off => "the late pool joins before the gate (late is not missing)",
+            };
+            text.push_str(&format!("- `{}`: `scheduled-late` - {timing}\n", sensor.id));
             continue;
         }
         let status_path = out
@@ -183,7 +187,9 @@ pub(crate) fn render_shared_context(
         // #325: an unsafe-review sensor deferred to the late phase has no
         // stable evidence at prefix time; render it as scheduled work
         // deterministically instead of reading a racing receipt.
-        let sensor_status = if unsafe_review.run && matches!(unsafe_review.phase, SensorPhase::Late)
+        let sensor_status = if late_pool_started
+            && unsafe_review.run
+            && matches!(unsafe_review.phase, SensorPhase::Late)
         {
             "scheduled-late".to_owned()
         } else {
@@ -827,6 +833,7 @@ mod tests {
             &context,
             config.selected_profile()?,
             &[],
+            true,
         )
     }
 

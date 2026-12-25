@@ -418,6 +418,12 @@ fn plan_for_new_revision_does_not_relabel_an_old_run_gate_as_current() -> Result
     let current_head =
         super::run_capture_with_env(&fixture.repo, "git", &["rev-parse", "HEAD"], &[])?;
     let config = fixture.temp.path().join("replanned.toml");
+    write_file(
+        &config,
+        &format!(
+            "{CONFIG}\n[[lanes]]\nid = \"planned-test\"\nrole = \"Preflight review\"\nfocus = \"Review documentation\"\nreceives = []\n"
+        ),
+    )?;
     run(
         fixture.temp.path(),
         BIN,
@@ -440,7 +446,34 @@ fn plan_for_new_revision_does_not_relabel_an_old_run_gate_as_current() -> Result
     // Legacy gate-check validates the supplied old receipt, not the plan's
     // revision. Its unchanged pass cannot establish evidence for revision B.
     fixture.gate_check(&out, true)?;
+    fs::write(
+        out.join("tool-gate-outcomes.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "outcomes": [{"tool":"ripr","required":true,"evaluated":false,"reason":"STALE_PLAN_TOOL"}]
+        }))?,
+    )?;
+    // Keep a packet for a lane ID also present in plan B, with a stale model.
+    let current_plan = read_json(&out.join("plan.json"))?;
+    let lane = &current_plan["lanes"][0];
+    let id = lane["id"].as_str().context("planned lane")?;
+    let model = lane["model_display"].as_str().context("planned model")?;
+    let old_lane = out.join("lanes").join(format!("{id}.md"));
+    assert!(!old_lane.exists());
+    fs::write(&old_lane, "Model: `STALE_MODEL_1554`\n")?;
     let planned_summary = fixture.summary(&out)?;
+    assert!(!planned_summary.contains("STALE_PLAN_TOOL"));
+    assert!(!planned_summary.contains("dry-run; sensor not executed"));
+    assert!(planned_summary.contains("Plan only"));
+    assert!(!planned_summary.contains("STALE_MODEL_1554"));
+    assert!(planned_summary.contains(&format!("| `{id}` | `{model}` |")));
+    assert!(!planned_summary.contains(&format!("lanes/{id}.md")));
+    assert_eq!(
+        fs::read_to_string(&old_lane)?,
+        "Model: `STALE_MODEL_1554`\n"
+    );
+    // The next run must see its original directory again. Unknown lane
+    // files deliberately block replacement at the write boundary.
+    fs::remove_file(&old_lane)?;
     assert!(
         planned_summary.contains("- `docs/new-plan.md`"),
         "{planned_summary}"
@@ -664,7 +697,14 @@ fn fresh_and_reused_runs_keep_terminal_evidence_out_of_preliminary_model_context
         "STALE_METRICS_1554",
         "STALE_CALIBRATION_1554",
         "STALE_REVIEW_1554",
+        "STALE_TOOL_THRESHOLD_1554",
     ];
+    fs::write(
+        out.join("tool-gate-outcomes.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "outcomes": [{"tool":"ripr","required":true,"evaluated":false,"reason":markers[4]}]
+        }))?,
+    )?;
     let gate_path = out.join("review/gate_outcome.json");
     let mut gate = read_json(&gate_path)?;
     gate["conclusion"] = Value::String("fail".to_owned());
@@ -826,5 +866,390 @@ fn summary_rejects_gate_receipt_from_another_revision() -> Result<()> {
     assert!(!summary.contains("Gate: `pass`"), "{summary}");
     fs::write(&gate_path, original)?;
     assert_gate(&fixture.summary(&second)?, "pass", 0);
+    Ok(())
+}
+
+#[test]
+fn draft_summary_leads_with_revision_bound_evidence_before_legacy_enforcement() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("draft-evidence", "", false)?;
+    let path = out.join("review/gate_outcome.json");
+    let original = fs::read(&path)?;
+    let gate = read_json(&path)?;
+    assert_eq!(gate["conclusion"], "pass");
+    assert_eq!(gate["gate_result"], "not_proven");
+    assert_eq!(gate["model_coverage"]["disposition"], "disabled");
+    let reviewed = gate["revision"]["reviewed_commit"]
+        .as_str()
+        .context("reviewed commit")?;
+    for summary in [
+        fs::read_to_string(out.join("running-summary.md"))?,
+        fixture.summary(&out)?,
+    ] {
+        let evidence = summary
+            .find("Recorded evidence `NOT_PROVEN`")
+            .context("missing evidence verdict")?;
+        let compatibility = summary
+            .find("Compatibility Gate: `pass`")
+            .context("missing legacy enforcement")?;
+        assert!(evidence < compatibility);
+        assert!(summary.contains("model review `disabled`"));
+        assert!(summary.contains(&format!("`candidate_head` `{reviewed}`")));
+        assert!(!summary.contains("- Gate: `pass`"));
+    }
+    fixture.gate_check(&out, true)?;
+    assert_eq!(fs::read(&path)?, original);
+    let rest = std::str::from_utf8(&original)?
+        .strip_prefix('{')
+        .context("object")?;
+    for duplicate in [
+        r#""gate_result":"pass","#,
+        r#""analysis_result":"clean","#,
+        r#""publication_result":"posted","#,
+        r#""model_coverage":{"disposition":"available"},"#,
+    ] {
+        fs::write(&path, format!("{{{duplicate}{rest}"))?;
+        let summary = fixture.summary(&out)?;
+        assert!(summary.contains("Gate: unavailable"), "{summary}");
+        assert!(!summary.contains("Recorded evidence `"));
+    }
+    for (field, value) in [
+        ("/gate_result", "pass"),
+        ("/model_coverage/disposition", "available"),
+        ("/model_coverage/disposition", "unavailable"),
+    ] {
+        let mut invalid = gate.clone();
+        *invalid
+            .pointer_mut(field)
+            .context("generated outcome field")? = serde_json::json!(value);
+        fs::write(&path, serde_json::to_vec(&invalid)?)?;
+        let summary = fixture.summary(&out)?;
+        assert!(!summary.contains("Recorded evidence `PASS`"), "{field}");
+        assert!(
+            !summary.contains("model review `available`")
+                && !summary.contains("model review `unavailable`"),
+            "{field}"
+        );
+        assert!(summary.contains("unavailable"), "{field}");
+    }
+
+    let mut clean = gate.clone();
+    clean["gate_result"] = serde_json::json!("pass");
+    clean["analysis_result"] = serde_json::json!("clean");
+    for remaining in [
+        "reasons",
+        "sensor_coverage",
+        "evidence_gaps_advisory",
+        "evidence_gaps_blocking",
+    ] {
+        let mut contradiction = clean.clone();
+        contradiction["not_proven_reasons"] = if remaining == "reasons" {
+            serde_json::json!(["model-coverage: no usable lane"])
+        } else {
+            serde_json::json!([])
+        };
+        contradiction["sensor_coverage"] = serde_json::json!({
+            "required_total":1,"required_completed":u8::from(remaining != "sensor_coverage"),
+            "optional_total":0,"optional_completed":0,
+            "skipped":u8::from(remaining == "sensor_coverage"),"failed":0,"timed_out":0
+        });
+        for key in ["evidence_gaps_advisory", "evidence_gaps_blocking"] {
+            contradiction[key] = serde_json::json!(u8::from(remaining == key));
+        }
+        fs::write(&path, serde_json::to_vec(&contradiction)?)?;
+        let summary = fixture.summary(&out)?;
+        assert!(!summary.contains("Recorded evidence `PASS`"), "{remaining}");
+        assert!(summary.contains("Recorded evidence unavailable"));
+        assert_gate(&summary, "pass", 0);
+    }
+    // The legacy v1 publication label is written when run prepares a payload.
+    // No post transaction has occurred in this fixture.
+    let terminal_path = out.join("review/terminal_state.json");
+    let terminal_original = fs::read(&terminal_path)?;
+    let mut terminal = read_json(&terminal_path)?;
+    for count in ["inline_comments", "substantive_summary_only_findings"] {
+        let mut material = terminal.clone();
+        material[count] = serde_json::json!(1);
+        fs::write(&terminal_path, serde_json::to_vec(&material)?)?;
+        fs::write(&path, &original)?;
+        let summary = fixture.summary(&out)?;
+        assert!(summary.contains("Recorded evidence unavailable"), "{count}");
+    }
+    terminal["review_payload_status"] = serde_json::json!("prepared");
+    fs::write(&terminal_path, serde_json::to_vec(&terminal)?)?;
+    let mut prepared = gate.clone();
+    prepared["analysis_result"] = serde_json::json!("findings");
+    prepared["publication_result"] = serde_json::json!("posted");
+    prepared["gate_result"] = serde_json::json!("pass");
+    fs::write(&path, serde_json::to_vec(&prepared)?)?;
+    let summary = fixture.summary(&out)?;
+    assert!(
+        summary.contains("Recorded evidence `PASS`"),
+        "advisory findings may coexist with a pass"
+    );
+    assert!(!summary.contains("publication `posted`"));
+    assert!(summary.contains("prepared, delivery unconfirmed"));
+    prepared["publication_result"] = serde_json::json!("failed");
+    fs::write(&path, serde_json::to_vec(&prepared)?)?;
+    assert!(!fixture.summary(&out)?.contains("Recorded evidence `PASS`"));
+    fs::write(&terminal_path, terminal_original)?;
+    let mut legacy = gate.clone();
+    let map = legacy.as_object_mut().context("gate object")?;
+    for key in [
+        "gate_result",
+        "analysis_result",
+        "publication_result",
+        "model_coverage",
+    ] {
+        map.remove(key);
+    }
+    fs::write(&path, serde_json::to_vec(&legacy)?)?;
+    let summary = fixture.summary(&out)?;
+    assert!(summary.contains("Recorded evidence unavailable"));
+    assert_gate(&summary, "pass", 0);
+    fs::write(&path, original)?;
+    Ok(())
+}
+
+#[test]
+fn interrupted_same_commit_retry_does_not_borrow_the_previous_run() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("retry", "", false)?;
+    let gate_path = out.join("review/gate_outcome.json");
+    let previous_gate = fs::read(&gate_path)?;
+    let portfolio = out.join("review/proof_portfolio.json");
+    if portfolio.is_file() {
+        fs::rename(
+            &portfolio,
+            fixture.temp.path().join("original-portfolio.json"),
+        )?;
+    }
+    fs::create_dir(&portfolio)?;
+    let config = fixture.temp.path().join("retry.toml");
+    write_file(
+        &config,
+        &format!("{CONFIG}\n[gate]\nreview_forward = true\n"),
+    )?;
+    let failure = run_expect_failure(
+        fixture.temp.path(),
+        BIN,
+        &[
+            "run",
+            "--root",
+            path_str(&fixture.repo)?,
+            "--config",
+            path_str(&config)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&out)?,
+            "--dry-run",
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--mode",
+            "intelligent-ci",
+            "--no-github-summary",
+        ],
+    )?;
+    assert!(
+        failure.contains("clear previous proof portfolio"),
+        "{failure}"
+    );
+    let summary_path = out.join("running-summary.md");
+    let preliminary = fs::read_to_string(&summary_path)?;
+    assert!(!preliminary.contains("Compatibility Gate"));
+    let error = run_expect_failure(
+        fixture.temp.path(),
+        BIN,
+        &["summary", "--run-dir", path_str(&out)?],
+    )?;
+    assert!(error.contains("incomplete run"), "{error}");
+    assert_eq!(fs::read_to_string(&summary_path)?, preliminary);
+    assert_eq!(fs::read(&gate_path)?, previous_gate);
+    fs::remove_dir(&portfolio)?;
+    let completed = fixture.packet("retry", "", false)?;
+    assert!(fixture.summary(&completed)?.contains("Compatibility Gate"));
+    Ok(())
+}
+
+#[test]
+fn recorded_sensor_counts_and_dry_run_are_visible_before_compatibility() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("coverage-headline", "", false)?;
+    let gate_path = out.join("review/gate_outcome.json");
+    let gate = read_json(&gate_path)?;
+    let required = &gate["sensor_coverage"]["required_total"];
+    for summary in [
+        fs::read_to_string(out.join("running-summary.md"))?,
+        fixture.summary(&out)?,
+    ] {
+        let line = summary
+            .find(&format!("Required sensors completed `0/{required}`"))
+            .context("missing coverage at verdict")?;
+        assert!(
+            line < summary
+                .find("Compatibility Gate")
+                .context("missing compatibility")?
+        );
+        assert!(
+            summary.contains(
+                "Dry run. Run the checks on this revision before relying on this review."
+            )
+        );
+    }
+    let events = out.join("events.ndjson");
+    let original = fs::read_to_string(&events)?;
+    let active = original.replace(r#""dry_run":true"#, r#""dry_run":false"#);
+    assert_ne!(active, original);
+    fs::write(&events, active)?;
+    let mut partial = gate;
+    partial["sensor_coverage"] = serde_json::json!({
+        "required_total":4,"required_completed":2, "optional_total":0, "optional_completed":0,
+        "skipped":1,"failed":1,"timed_out":0
+    });
+    fs::write(&gate_path, serde_json::to_vec(&partial)?)?;
+    let summary = fixture.summary(&out)?;
+    assert!(
+        summary.contains("Required sensors completed `2/4`"),
+        "{summary}"
+    );
+    assert!(!summary.contains("Dry run. Run the checks"));
+    for key in [
+        "gate_result",
+        "analysis_result",
+        "publication_result",
+        "model_coverage",
+        "sensor_coverage",
+    ] {
+        partial.as_object_mut().context("gate object")?.remove(key);
+    }
+    fs::write(&gate_path, serde_json::to_vec(&partial)?)?;
+    let legacy = fixture.summary(&out)?;
+    assert!(!legacy.contains("Required sensors completed"));
+    Ok(())
+}
+
+#[test]
+fn unresolved_latest_run_cannot_overwrite_the_retained_summary() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("run-boundary", "", false)?;
+    let events = out.join("events.ndjson");
+    let original = fs::read_to_string(&events)?;
+    let summary = out.join("running-summary.md");
+    let before = fs::read(&summary)?;
+    let original_pass = read_json(&out.join("resolved-plan.json"))?["run_pass"].clone();
+    let start = serde_json::json!({"kind":"run_started", "payload":{"run_pass":original_pass,"dry_run":true}});
+    let finish = serde_json::json!({"kind":"run_finished", "payload":{}});
+    for broken in [
+        String::new(),
+        format!("{finish}\n"),
+        format!("{original}{start}\n"),
+        format!("{original}{finish}\n"),
+        format!("{original}{{\"kind\":"),
+        format!(
+            "{original}{{\"kind\":\"run_started\",\"payload\":{{\"dry_run\":false,\"run_pass\":\"wrong\"}}}}\n{finish}\n"
+        ),
+    ] {
+        fs::write(&events, broken)?;
+        let error = run_expect_failure(
+            fixture.temp.path(),
+            BIN,
+            &["summary", "--run-dir", path_str(&out)?],
+        )?;
+        assert!(
+            error.contains("events.ndjson") && error.contains("recover"),
+            "{error}"
+        );
+        assert_eq!(fs::read(&summary)?, before);
+    }
+    fs::write(&events, original)?;
+    assert_eq!(fixture.summary(&out)?.as_bytes(), before);
+    Ok(())
+}
+
+#[test]
+fn interrupted_plan_write_cannot_mix_a_new_header_with_an_old_gate() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("interrupted-plan", "", false)?;
+    let gate = out.join("review/gate_outcome.json");
+    let before = fs::read(&gate)?;
+    let cfg = fixture.temp.path().join("interrupted-plan.toml");
+    write_file(&fixture.repo.join("B.md"), "New revision\n")?;
+    run(&fixture.repo, "git", &["add", "."])?;
+    run(&fixture.repo, "git", &["commit", "-m", "new revision"])?;
+    let head = super::run_capture_with_env(&fixture.repo, "git", &["rev-parse", "HEAD"], &[])?;
+    let args = [
+        "plan",
+        "--write",
+        "--root",
+        path_str(&fixture.repo)?,
+        "--config",
+        path_str(&cfg)?,
+        "--base",
+        "HEAD~1",
+        "--head",
+        head.trim(),
+        "--out",
+        path_str(&out)?,
+    ];
+    let broken = out.join("effective-config.json");
+    fs::rename(&broken, fixture.temp.path().join("saved-config.json"))?;
+    fs::create_dir(&broken)?;
+    run_expect_failure(fixture.temp.path(), BIN, &args)?;
+    assert!(fs::read_to_string(out.join("plan.json"))?.contains(head.trim()));
+    let error = run_expect_failure(
+        fixture.temp.path(),
+        BIN,
+        &["summary", "--run-dir", path_str(&out)?],
+    )?;
+    assert!(
+        error.contains("resolved-plan.json") && error.contains("recover"),
+        "{error}"
+    );
+    assert!(!fs::read_to_string(out.join("running-summary.md"))?.contains("Compatibility Gate"));
+    fs::remove_dir(&broken)?;
+    run(fixture.temp.path(), BIN, &args)?;
+    let saved = fs::read_to_string(out.join("running-summary.md"))?;
+    assert!(
+        saved.contains(head.trim()) && !saved.contains("Compatibility Gate"),
+        "{saved}"
+    );
+    assert_eq!(fixture.summary(&out)?, saved);
+    assert_eq!(fs::read(gate)?, before);
+    Ok(())
+}
+
+#[test]
+fn failed_task_ledger_write_keeps_the_run_incomplete() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("unfinished", "", false)?;
+    let ledger = out.join("review/task_ledger_snapshot.json");
+    fs::rename(&ledger, fixture.temp.path().join("original-ledger.json"))?;
+    fs::create_dir(&ledger)?;
+    let error = fixture
+        .packet("unfinished", "", false)
+        .err()
+        .context("retry unexpectedly completed")?;
+    assert!(
+        format!("{error:#}").contains("task_ledger_snapshot.json"),
+        "{error:#}"
+    );
+    let summary = run_expect_failure(
+        fixture.temp.path(),
+        BIN,
+        &["summary", "--run-dir", path_str(&out)?],
+    )?;
+    assert!(summary.contains("incomplete run"), "{summary}");
+    assert!(!fs::read_to_string(out.join("running-summary.md"))?.contains("Compatibility Gate"));
     Ok(())
 }

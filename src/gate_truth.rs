@@ -33,7 +33,7 @@ use crate::{ModelEvidenceIssue, Plan, ReviewTerminalState, SensorEvidenceIssue};
 /// Invariant, checked by the packet verifier:
 /// `required_total - required_completed + optional_total - optional_completed
 /// == failed + timed_out + skipped`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub(crate) struct GateSensorCoverage {
     pub(crate) required_total: usize,
     pub(crate) required_completed: usize,

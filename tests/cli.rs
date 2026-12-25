@@ -7400,6 +7400,18 @@ fn model_off_required_red_green_covers_only_the_optional_impact_head() -> Result
         "focused-test",
     )?;
     let review = temp.path().join("packet/review");
+    let metrics = read_json(&review.join("metrics.json"))?;
+    let wall = metrics["wall_clock_ms"]
+        .as_u64()
+        .context("run wall clock")?;
+    let span = metrics["run"]["elapsed_wall_ms"]
+        .as_u64()
+        .context("stream span")?;
+    assert!(
+        wall >= span,
+        "reported {wall} ms excludes part of the {span} ms stream span"
+    );
+    assert_eq!(metrics["wall_clock_seconds"], wall / 1_000);
     assert_eq!(
         fs::read_to_string(temp.path().join("test-processes"))?,
         "42\n41\n"

@@ -145,6 +145,16 @@ pub(crate) fn write_plan_artifacts(
     crate::finalized_outcome::shadow::invalidate_reporter(out);
     fs::create_dir_all(out.join("input"))?;
     let profile = config.selected_profile()?;
+    // The phase record admits a saved summary. Invalidate the old phase
+    // before changing the header, then publish it last. A failed plan must
+    // never mix the new header with an earlier run's terminal verdict.
+    remove_stale_file(&out.join("resolved-plan.json"))?;
+    if selectors.run_args.is_none() && out.join("running-summary.md").try_exists()? {
+        fs::write(
+            out.join("running-summary.md"),
+            "# UB Review Packet\n\nPlanning in progress or interrupted. No current verdict is available.\n",
+        )?;
+    }
     fs::write(out.join("plan.json"), serde_json::to_vec_pretty(plan)?)?;
     fs::write(
         out.join("effective-config.json"),
@@ -153,17 +163,6 @@ pub(crate) fn write_plan_artifacts(
     fs::write(
         out.join("resolved-profile.json"),
         serde_json::to_vec_pretty(&resolved_profile_artifact(config, profile))?,
-    )?;
-    fs::write(
-        out.join("resolved-plan.json"),
-        serde_json::to_vec_pretty(&resolved_plan_artifact(
-            config,
-            profile,
-            diff,
-            plan,
-            selectors.run_args,
-            selectors.selectors,
-        ))?,
     )?;
     write_resolved_tools_artifacts(out, config, profile, plan)?;
     fs::write(
@@ -187,6 +186,23 @@ pub(crate) fn write_plan_artifacts(
     fs::write(out.join("input/diff.patch"), &diff.patch)?;
     fs::write(out.join("input/pr.md"), render_pr_packet(diff))?;
     fs::write(out.join("input/claims.md"), render_claim_prompt(diff))?;
+    if selectors.run_args.is_none() && out.join("running-summary.md").try_exists()? {
+        fs::write(
+            out.join("running-summary.md"),
+            render_plan_summary(out, plan, diff)?,
+        )?;
+    }
+    fs::write(
+        out.join("resolved-plan.json"),
+        serde_json::to_vec_pretty(&resolved_plan_artifact(
+            config,
+            profile,
+            diff,
+            plan,
+            selectors.run_args,
+            selectors.selectors,
+        ))?,
+    )?;
     Ok(())
 }
 

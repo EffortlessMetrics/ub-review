@@ -86,23 +86,91 @@ pub(crate) fn plan_lane_model_display(plan: &Plan, lane_id: &str) -> Option<Stri
         .map(|lane| lane.model_display.clone())
 }
 
+#[derive(Deserialize)]
+pub(crate) struct SummaryRun {
+    pub(crate) run_pass: String,
+    dry_run: bool,
+}
+
+/// Events append across retries. Only a finish after the latest start can
+/// make its terminal files eligible for reconstruction. A later successful
+/// retry supersedes an interrupted one, even on an unchanged revision.
+pub(crate) fn latest_completed_summary_run(out: &Path) -> Result<SummaryRun> {
+    #[derive(Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Boundary {
+        RunStarted {
+            payload: SummaryRun,
+        },
+        RunFinished,
+        #[serde(other)]
+        Other,
+    }
+
+    let events = std::io::BufReader::new(File::open(out.join("events.ndjson"))?);
+    let mut active = None;
+    let mut finished = None;
+    for event in serde_json::Deserializer::from_reader(events).into_iter::<Boundary>() {
+        match event? {
+            Boundary::RunStarted { payload } => {
+                active = Some(payload);
+                finished = None;
+            }
+            Boundary::RunFinished => {
+                finished = Some(active.take().context("run_finished without run_started")?);
+            }
+            Boundary::Other => {}
+        }
+    }
+    finished.context("no run_finished for the latest run_started")
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SummaryPhase {
+    Plan,
+    Preliminary { late_pool_started: bool },
+    Complete,
+}
+
+impl SummaryPhase {
+    fn pending(self, sensor: &SensorPlan) -> bool {
+        matches!(
+            self,
+            Self::Preliminary {
+                late_pool_started: true
+            }
+        ) && sensor.run
+            && matches!(sensor.phase, SensorPhase::Late)
+    }
+}
+
 pub(crate) fn render_summary(out: &Path, plan: &Plan, diff: &DiffContext) -> Result<String> {
-    render_summary_for_phase(out, plan, diff, true)
+    render_summary_for_phase(out, plan, diff, SummaryPhase::Complete)
+}
+
+pub(crate) fn render_plan_summary(out: &Path, plan: &Plan, diff: &DiffContext) -> Result<String> {
+    render_summary_for_phase(out, plan, diff, SummaryPhase::Plan)
 }
 
 pub(crate) fn render_preliminary_summary(
     out: &Path,
     plan: &Plan,
     diff: &DiffContext,
+    late_pool_started: bool,
 ) -> Result<String> {
-    render_summary_for_phase(out, plan, diff, false)
+    render_summary_for_phase(
+        out,
+        plan,
+        diff,
+        SummaryPhase::Preliminary { late_pool_started },
+    )
 }
 
 fn render_summary_for_phase(
     out: &Path,
     plan: &Plan,
     diff: &DiffContext,
-    review_evidence_expected: bool,
+    phase: SummaryPhase,
 ) -> Result<String> {
     let mut text = String::new();
     text.push_str("# UB Review Packet\n\n");
@@ -115,7 +183,7 @@ fn render_summary_for_phase(
         diff.changed_files.len()
     ));
     text.push_str(&format!("- Diff class: `{}`\n", diff.diff_class.key()));
-    if review_evidence_expected {
+    if phase == SummaryPhase::Complete {
         render_review_efficiency_section(&mut text, out);
     }
     text.push_str("\n## Sensors\n\n");
@@ -126,12 +194,20 @@ fn render_summary_for_phase(
             .join("sensors")
             .join(&sensor.id)
             .join("ub-review-sensor-status.json");
-        let receipt = read_sensor_receipt(&status_path);
+        let receipt = if phase == SummaryPhase::Plan || phase.pending(sensor) {
+            None
+        } else {
+            read_sensor_receipt(&status_path)
+        };
         let status = receipt
             .as_ref()
             .map(|receipt| receipt.status.clone())
             .unwrap_or_else(|| {
-                if sensor.run {
+                if phase.pending(sensor) {
+                    "scheduled-late".to_owned()
+                } else if sensor.run && phase == SummaryPhase::Plan {
+                    "planned".to_owned()
+                } else if sensor.run {
                     "receipt-absent".to_owned()
                 } else {
                     "skipped".to_owned()
@@ -152,20 +228,33 @@ fn render_summary_for_phase(
             receipt
         ));
     }
-    render_evidence_sections(&mut text, out, plan);
-    if review_evidence_expected {
+    if phase == SummaryPhase::Plan {
+        text.push_str("\nPlan only. No execution evidence was evaluated.\n");
+    } else {
+        render_evidence_for_phase(&mut text, out, plan, phase);
+    }
+    if phase == SummaryPhase::Complete {
         render_model_status_sections(&mut text, out);
     }
-    text.push_str("\n## Lane packets\n\n");
-    text.push_str("| Lane | Model | Packet |\n");
-    text.push_str("|---|---|---|\n");
-    for lane in lane_packet_summary_rows(out, plan) {
-        text.push_str(&format!(
-            "| `{}` | `{}` | `lanes/{}.md` |\n",
-            lane.id,
-            lane.model_display,
-            sanitize_artifact_name(&lane.id)
-        ));
+    if phase == SummaryPhase::Plan {
+        // A plan can reuse a directory without regenerating lane packets.
+        // Old packet text and links do not describe the newly planned lanes.
+        text.push_str("\n## Planned lanes\n\n| Lane | Model |\n|---|---|\n");
+        for lane in &plan.lanes {
+            text.push_str(&format!("| `{}` | `{}` |\n", lane.id, lane.model_display));
+        }
+    } else {
+        text.push_str("\n## Lane packets\n\n");
+        text.push_str("| Lane | Model | Packet |\n");
+        text.push_str("|---|---|---|\n");
+        for lane in lane_packet_summary_rows(out, plan) {
+            text.push_str(&format!(
+                "| `{}` | `{}` | `lanes/{}.md` |\n",
+                lane.id,
+                lane.model_display,
+                sanitize_artifact_name(&lane.id)
+            ));
+        }
     }
     text.push_str("\n## Diff flags\n\n");
     text.push_str(&format!(
@@ -219,13 +308,14 @@ pub(crate) fn render_review_efficiency_section(text: &mut String, out: &Path) {
 
     text.push_str("\n## Review efficiency\n\n");
     match read_gate_outcome(out) {
-        Ok((gate, admitted)) => {
+        Ok((gate, admitted, evidence)) => {
+            evidence.render(text, out, &admitted);
             // Admission below restricts the conclusion to the gate-check
             // vocabulary; calibration is never a substitute for this input.
             let conclusion = admitted.conclusion.as_deref().unwrap_or("unknown");
             let blocking_reasons = admitted.reasons.len();
             text.push_str(&format!(
-                "- Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`)\n"
+                "- Compatibility Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`)\n"
             ));
             render_planner_required_proofs(text, &gate);
             render_configured_required_proofs(text, &gate);
@@ -247,9 +337,15 @@ pub(crate) fn render_review_efficiency_section(text: &mut String, out: &Path) {
 
 fn render_available_review_metrics(text: &mut String, metrics: &serde_json::Value) {
     let runtime = metrics
-        .get("wall_clock_seconds")
+        .get("wall_clock_ms")
         .and_then(serde_json::Value::as_u64)
-        .map(format_seconds)
+        .map(format_millis)
+        .or_else(|| {
+            metrics
+                .get("wall_clock_seconds")
+                .and_then(serde_json::Value::as_u64)
+                .map(format_seconds)
+        })
         .unwrap_or_else(|| "unknown".to_owned());
     let total_lanes = metrics
         .pointer("/models/model_lanes")
@@ -387,10 +483,14 @@ fn render_calibration_summary(text: &mut String, out: &Path) {
     // review/calibration.json — NOT from model prose.
     if let Some(cal) = read_calibration_summary(out) {
         text.push_str("\n## Calibration\n\n");
-        text.push_str(&format!(
-            "- Cohort: `{}`, cache-coherent: `{}`\n",
-            cal.cohort_model, !cal.cohort_broken
-        ));
+        if let Some(model) = cal.cohort_model {
+            text.push_str(&format!(
+                "- Cohort: `{}`, cache-coherent: `{}`\n",
+                model, !cal.cohort_broken
+            ));
+        } else {
+            text.push_str("- Model cohort unavailable. Cache coherence is unknown.\n");
+        }
         text.push_str(&format!(
             "- Lanes: `{}` executed, `{}` continued (turn-001)\n",
             cal.lanes_executed, cal.lane_continuations
@@ -416,7 +516,7 @@ fn render_calibration_summary(text: &mut String, out: &Path) {
 
 /// Compact calibration summary extracted from review/calibration.json.
 struct CalibrationSummary {
-    cohort_model: String,
+    cohort_model: Option<String>,
     cohort_broken: bool,
     lanes_executed: usize,
     lane_continuations: usize,
@@ -439,8 +539,17 @@ fn read_calibration_summary(out: &Path) -> Option<CalibrationSummary> {
         cohort_model: cohort
             .get("model")
             .and_then(|v| v.as_str())
-            .unwrap_or("unknown")
-            .to_owned(),
+            .filter(|model| {
+                !model.trim().is_empty()
+                    && ["cohort_id", "shared_prefix_hash"].iter().all(|key| {
+                        cohort
+                            .get(key)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+                    && cohort.get("cohort_broken").is_some_and(|v| v.is_boolean())
+            })
+            .map(str::to_owned),
         cohort_broken: cohort
             .get("cohort_broken")
             .and_then(|v| v.as_bool())
@@ -461,6 +570,7 @@ fn read_calibration_summary(out: &Path) -> Option<CalibrationSummary> {
             .get("proof_requests_model_selected")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize,
+        // Historical v0 names count receipt rows and lane-answer messages.
         proof_receipts: counts
             .get("proof_requests_executed")
             .and_then(|v| v.as_u64())
@@ -660,9 +770,211 @@ fn render_planner_required_proofs(text: &mut String, gate: &serde_json::Value) {
     }
 }
 
-pub(crate) fn read_gate_outcome(
+// Parse from the original gate bytes, just like the compatibility verdict.
+// A Value round-trip would collapse duplicate keys and let an ambiguous
+// packet display an apparently definitive result.
+#[derive(Deserialize)]
+struct RecordedModelCoverage {
+    disposition: Option<String>,
+    lanes_total: Option<usize>,
+    lanes_usable: Option<usize>,
+    budget_exhausted: Option<bool>,
+    budget_exhausted_lanes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct RecordedTerminal {
+    inline_comments: usize,
+    substantive_summary_only_findings: usize,
+    model_mode: String,
+    model_lanes: usize,
+    usable_model_lanes: usize,
+    review_payload_status: String,
+}
+
+impl RecordedModelCoverage {
+    fn agrees_with(&self, terminal: &RecordedTerminal) -> bool {
+        let total = terminal.model_lanes;
+        let usable = terminal.usable_model_lanes;
+        let expected = match terminal.model_mode.as_str() {
+            "off" if usable == 0 && self.budget_exhausted == Some(false) => "disabled",
+            "auto" if total == 0 => "unscheduled",
+            "auto" if usable == 0 => "unavailable",
+            "auto" if usable < total => "partial",
+            "auto" => "available",
+            _ => return false,
+        };
+        usable <= total
+            && self.lanes_total == Some(total)
+            && self.lanes_usable == Some(usable)
+            && self.disposition.as_deref() == Some(expected)
+            && self
+                .budget_exhausted_lanes
+                .is_some_and(|count| self.budget_exhausted == Some(count > 0))
+    }
+}
+
+#[derive(Deserialize)]
+struct RecordedEvidence {
+    revision: crate::RevisionRef,
+    gate_result: Option<String>,
+    analysis_result: Option<String>,
+    publication_result: Option<String>,
+    model_coverage: Option<RecordedModelCoverage>,
+    sensor_coverage: Option<crate::gate_truth::GateSensorCoverage>,
+    evidence_gaps_blocking: Option<usize>,
+    evidence_gaps_advisory: Option<usize>,
+    not_proven_reasons: Option<Vec<String>>,
+}
+
+impl RecordedEvidence {
+    fn validate(&self, raw: &serde_json::Value) -> std::result::Result<(), &'static str> {
+        self.revision
+            .validate()
+            .map_err(|_| "has a missing or invalid revision")?;
+        if ["gate_result", "analysis_result", "publication_result"]
+            .iter()
+            .any(|field| raw.get(field).is_some())
+            && !(matches!(
+                self.gate_result.as_deref(),
+                Some("pass" | "finding" | "not_proven")
+            ) && matches!(
+                self.analysis_result.as_deref(),
+                Some("clean" | "findings" | "limited" | "not_proven")
+            ) && matches!(
+                self.publication_result.as_deref(),
+                Some("posted" | "not_needed" | "failed" | "not_proven")
+            ))
+        {
+            return Err("has missing or invalid recorded evidence");
+        }
+        if raw.pointer("/model_coverage/disposition").is_some()
+            && !matches!(
+                self.model_disposition(),
+                Some("disabled" | "unscheduled" | "unavailable" | "partial" | "available")
+            )
+        {
+            return Err("has an invalid model disposition");
+        }
+        Ok(())
+    }
+
+    fn model_disposition(&self) -> Option<&str> {
+        self.model_coverage.as_ref()?.disposition.as_deref()
+    }
+
+    // Only display combinations admitted by the v1 verifier. This is a
+    // consistency check on the saved fields, never a new gate calculation.
+    fn coherent(&self, out: &Path, conclusion: &str) -> bool {
+        let (Some(result), Some(analysis), Some(publication)) = (
+            self.gate_result.as_deref(),
+            self.analysis_result.as_deref(),
+            self.publication_result.as_deref(),
+        ) else {
+            return false;
+        };
+        let Some(terminal) = fs::read(out.join("review/terminal_state.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<RecordedTerminal>(&bytes).ok())
+        else {
+            return false;
+        };
+        if (publication == "posted") != (terminal.review_payload_status == "prepared")
+            || self
+                .model_coverage
+                .as_ref()
+                .is_some_and(|model| model.disposition.is_some() && !model.agrees_with(&terminal))
+            || ((terminal.inline_comments > 0 || terminal.substantive_summary_only_findings > 0)
+                && (analysis != "findings" || publication == "not_needed"))
+        {
+            return false;
+        }
+        let (Some(reasons), Some(coverage)) = (&self.not_proven_reasons, self.sensor_coverage)
+        else {
+            return false;
+        };
+        let unproven = result == "not_proven"
+            || analysis == "not_proven"
+            || matches!(publication, "failed" | "not_proven");
+        if (unproven && reasons.is_empty())
+            || reasons.iter().any(|reason| reason.trim().is_empty())
+            || coverage.required_completed > coverage.required_total
+            || coverage.optional_completed > coverage.optional_total
+            || coverage.total().saturating_sub(coverage.completed()) != coverage.lost()
+            || (analysis == "clean"
+                && ((result == "pass" && !reasons.is_empty())
+                    || coverage.lost() > 0
+                    || self.evidence_gaps_advisory != Some(0)
+                    || self.evidence_gaps_blocking != Some(0)))
+        {
+            return false;
+        }
+        match (publication, conclusion, analysis) {
+            ("failed" | "not_proven", _, _) => result == "not_proven",
+            (_, "fail", _) => result == "finding",
+            (_, "inconclusive", _) | (_, _, "not_proven") => result == "not_proven",
+            (_, _, "findings") => matches!(result, "pass" | "finding"),
+            _ => result == "pass",
+        }
+    }
+
+    fn render(&self, text: &mut String, out: &Path, admitted: &crate::gate::GateCheckOutcome) {
+        if self.coherent(out, admitted.conclusion.as_deref().unwrap_or_default())
+            && let (Some(result), Some(analysis), Some(publication)) = (
+                &self.gate_result,
+                &self.analysis_result,
+                self.publication_result.as_deref(),
+            )
+        {
+            // The v1 "posted" label only describes payload preparation in
+            // run. Submission and confirmation happen in a separate command.
+            let delivery = if publication == "posted" {
+                "prepared, delivery unconfirmed"
+            } else {
+                publication
+            };
+            text.push_str(&format!(
+                "- Recorded evidence `{}` · analysis `{analysis}` · publication `{delivery}` · model review `{}`\n",
+                result.to_ascii_uppercase(),
+                self.model_disposition().unwrap_or("unknown")
+            ));
+            if let Some(coverage) = self.sensor_coverage {
+                let action = if coverage.completed() == 0
+                    && latest_completed_summary_run(out).is_ok_and(|run| run.dry_run)
+                {
+                    " Dry run. Run the checks on this revision before relying on this review."
+                } else if coverage.required_completed < coverage.required_total {
+                    " Inspect missing or failed checks in the sensor table."
+                } else {
+                    ""
+                };
+                text.push_str(&format!(
+                    "- Required sensors completed `{}/{}`.{action}\n",
+                    coverage.required_completed, coverage.required_total
+                ));
+            }
+        } else if self.gate_result.is_some() {
+            text.push_str("- Recorded evidence unavailable. Check the gate and terminal records for conflicting or missing fields.\n");
+        } else {
+            text.push_str("- Recorded evidence unavailable in this legacy packet.\n");
+        }
+        text.push_str(&format!(
+            "- Reviewed `{}` `{}`. This packet applies only to its recorded revision.\n",
+            self.revision.semantics, self.revision.reviewed_commit
+        ));
+    }
+}
+
+fn read_gate_outcome(
     out: &Path,
-) -> std::result::Result<(serde_json::Value, crate::gate::GateCheckOutcome), &'static str> {
+) -> std::result::Result<
+    (
+        serde_json::Value,
+        crate::gate::GateCheckOutcome,
+        RecordedEvidence,
+    ),
+    &'static str,
+> {
     let bytes = read_summary_bytes(&out.join("review/gate_outcome.json"))?;
     let value = parse_summary_object(&bytes)?;
     // Deserialize the original bytes like gate-check: a Value round-trip
@@ -678,19 +990,9 @@ pub(crate) fn read_gate_outcome(
     ) {
         return Err("has a missing or unsupported gate conclusion");
     }
-    #[derive(Deserialize)]
-    struct GateRevision {
-        revision: crate::RevisionRef,
-    }
-    // Deserialize from the original bytes so duplicate revision fields cannot
-    // be hidden by the Value parser. A well-shaped gate is not current until
-    // its revision joins the packet's validated admission.
-    let gate_revision: GateRevision =
-        serde_json::from_slice(&bytes).map_err(|_| "has a missing or invalid revision")?;
-    gate_revision
-        .revision
-        .validate()
-        .map_err(|_| "has a missing or invalid revision")?;
+    let evidence: RecordedEvidence =
+        serde_json::from_slice(&bytes).map_err(|_| "has invalid recorded evidence or revision")?;
+    evidence.validate(&value)?;
     let admission_bytes = read_summary_bytes(&out.join("input/revision-admission.json"))
         .map_err(|_| "has no readable packet revision admission")?;
     let admission: crate::revision_admission::RevisionAdmission =
@@ -699,10 +1001,10 @@ pub(crate) fn read_gate_outcome(
     admission
         .validate()
         .map_err(|_| "has an invalid packet revision admission")?;
-    if gate_revision.revision != crate::RevisionRef::from_admission(&admission) {
+    if evidence.revision != crate::RevisionRef::from_admission(&admission) {
         return Err("does not match the packet revision admission");
     }
-    Ok((value, admitted))
+    Ok((value, admitted, evidence))
 }
 
 pub(crate) fn format_seconds(seconds: u64) -> String {
@@ -715,13 +1017,25 @@ pub(crate) fn format_seconds(seconds: u64) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn render_evidence_sections(text: &mut String, out: &Path, plan: &Plan) {
+    render_evidence_for_phase(text, out, plan, SummaryPhase::Complete);
+}
+
+fn render_evidence_for_phase(text: &mut String, out: &Path, plan: &Plan, phase: SummaryPhase) {
     let mut available = Vec::new();
     let mut missing = Vec::new();
     let mut failed = Vec::new();
     let mut scheduled_late = Vec::new();
 
     for sensor in &plan.sensors {
+        if phase.pending(sensor) {
+            scheduled_late.push(format!(
+                "{} is scheduled for the late phase. See the completed packet for its result.",
+                sensor.id
+            ));
+            continue;
+        }
         let status_path = out
             .join("sensors")
             .join(&sensor.id)
@@ -800,7 +1114,8 @@ pub(crate) fn render_evidence_sections(text: &mut String, out: &Path, plan: &Pla
     // from #316: the repo's policy text promised a threshold and the run
     // produced no verdict for it. Surface that beside missing sensor
     // evidence so the gap cannot idle quietly in artifacts again.
-    if let Ok(bytes) = fs::read(out.join("tool-gate-outcomes.json"))
+    if phase == SummaryPhase::Complete
+        && let Ok(bytes) = fs::read(out.join("tool-gate-outcomes.json"))
         && let Ok(artifact) = serde_json::from_slice::<serde_json::Value>(&bytes)
         && let Some(outcomes) = artifact.get("outcomes").and_then(|value| value.as_array())
     {
@@ -839,7 +1154,9 @@ pub(crate) fn render_evidence_sections(text: &mut String, out: &Path, plan: &Pla
     }
 
     text.push_str("\n## Missing evidence\n\n");
-    if missing.is_empty() && !scheduled_late.is_empty() {
+    if missing.is_empty() && !scheduled_late.is_empty() && phase != SummaryPhase::Complete {
+        text.push_str("- Late evidence is outside this initial snapshot.\n");
+    } else if missing.is_empty() && !scheduled_late.is_empty() {
         text.push_str("- Late-phase sensor receipts are still absent; scheduling does not establish completed evidence.\n");
     } else if missing.is_empty() {
         text.push_str("- No planned sensor evidence is currently missing.\n");
@@ -956,7 +1273,7 @@ mod tests {
             crate::RevisionRef::from_admission(&admission)
         );
         assert_eq!(digest, canonical.identity_digest());
-        let (_, gate) = read_gate_outcome(out).map_err(anyhow::Error::msg)?;
+        let (_, gate, _) = read_gate_outcome(out).map_err(anyhow::Error::msg)?;
         assert_eq!(gate.conclusion.as_deref(), Some("pass"));
 
         let path = out.join("review/gate_outcome.json");
@@ -1021,7 +1338,10 @@ mod tests {
             let mut summary = String::new();
             render_review_efficiency_section(&mut summary, out);
             assert!(summary.contains("Review metrics: unavailable"), "{summary}");
-            assert!(summary.contains("- Gate: `pass`"), "{summary}");
+            assert!(
+                summary.contains("- Compatibility Gate: `pass`"),
+                "{summary}"
+            );
             assert!(!summary.contains("Inline comments: `7"), "{summary}");
         }
         metrics
@@ -1147,7 +1467,7 @@ mod tests {
             let mut summary = String::new();
             render_review_efficiency_section(&mut summary, out);
             assert!(
-                summary.contains(&format!("- Gate: `{expected_gate}`")),
+                summary.contains(&format!("- Compatibility Gate: `{expected_gate}`")),
                 "{summary}"
             );
             assert!(

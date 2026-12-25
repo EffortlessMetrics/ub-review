@@ -4599,6 +4599,19 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     let plan = plan.with_run_lanes(&args)?;
     lane_packets::integrity::check_lane_output(&args.review.out)?;
     print_plan(&plan, &box_state);
+    // A retry may have the same revision as a complete packet. Mark the new
+    // attempt before changing its plan, even if publication later fails.
+    let event_log = Arc::new(EventLog::open(&args.review.out.join("events.ndjson"))?);
+    let mut run_loop_tracker = RunLoopTracker::new();
+    event_log.append(
+        "run_started",
+        serde_json::json!({"base": args.review.base, "head": args.review.head, "profile": plan.profile_name, "dry_run": args.dry_run, "run_pass": run_pass.key(), "sensor_phases": args.sensor_phases.key()}),
+    )?;
+
+    fs::write(
+        args.review.out.join("running-summary.md"),
+        "# UB Review Packet\n\nRun in progress or interrupted. No current verdict is available.\n",
+    )?;
     write_plan_artifacts(
         &args.review.out,
         &config,
@@ -4622,13 +4635,6 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     let sensor_task_ledger =
         SensorTaskLedger::initialize(&revision_ref, &plan, args.dry_run, &run_started)?;
     let proof_task_ledger = ProofTaskLedger::for_run(sensor_task_ledger.recorder(), &revision)?;
-
-    let event_log = Arc::new(EventLog::open(&args.review.out.join("events.ndjson"))?);
-    let mut run_loop_tracker = RunLoopTracker::new();
-    event_log.append(
-        "run_started",
-        serde_json::json!({"base": args.review.base, "head": args.review.head, "profile": plan.profile_name, "dry_run": args.dry_run, "run_pass": run_pass.key(), "sensor_phases": args.sensor_phases.key()}),
-    )?;
 
     let evidence_loop = start_run_loop(
         &event_log,
@@ -4704,6 +4710,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         &plan.lanes,
         &pr_thread_context,
         &event_log,
+        late_phase.is_some(),
     )?;
     finish_run_loop(
         &event_log,
@@ -4712,7 +4719,8 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         evidence_loop,
         "completed",
     )?;
-    let preliminary_summary = render_preliminary_summary(&args.review.out, &plan, &diff)?;
+    let preliminary_summary =
+        render_preliminary_summary(&args.review.out, &plan, &diff, late_phase.is_some())?;
     fs::write(
         args.review.out.join("running-summary.md"),
         &preliminary_summary,
@@ -4731,7 +4739,6 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         &event_log,
         &run_started,
         &mut run_loop_tracker,
-        run_started.elapsed(),
         late_phase,
         Some(&proof_task_ledger),
     ) {
@@ -4765,6 +4772,13 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
             accounting: &accounting,
         },
     );
+    // Summary reconstruction needs a complete attempt, including the
+    // physical execution ledger. A failed write leaves the attempt open.
+    event_log.append(
+        "run_finished",
+        serde_json::json!({"run_dir": args.review.out}),
+    )?;
+    event_log.sync()?;
     let summary = render_summary(&args.review.out, &plan, &diff)?;
     fs::write(args.review.out.join("running-summary.md"), &summary)?;
     if config.review.github_summary && !args.no_github_summary {
@@ -4799,9 +4813,16 @@ fn cmd_summary(args: SummaryArgs) -> Result<()> {
         bail!("unsupported schema in {}; {recovery}", phase_path.display());
     }
     let summary = match phase.run_pass.as_str() {
-        "plan-default" => render_preliminary_summary(&args.run_dir, &plan, &diff)?,
+        "plan-default" => render_plan_summary(&args.run_dir, &plan, &diff)?,
         "opened" | "reopened" | "ready_for_review" | "synchronize" | "pull_request_other"
-        | "manual" => render_summary(&args.run_dir, &plan, &diff)?,
+        | "manual" => {
+            let run = latest_completed_summary_run(&args.run_dir)
+                .with_context(|| format!("incomplete run in events.ndjson; {recovery}"))?;
+            if run.run_pass != phase.run_pass {
+                bail!("events.ndjson run_pass differs from resolved-plan.json; {recovery}");
+            }
+            render_summary(&args.run_dir, &plan, &diff)?
+        }
         _ => bail!(
             "unsupported or unresolved run_pass in {}; {recovery}",
             phase_path.display()
@@ -5307,7 +5328,6 @@ fn write_review_artifacts(
     event_log: &EventLog,
     run_started: &Instant,
     run_loop_tracker: &mut RunLoopTracker,
-    elapsed: Duration,
     late_phase: Option<LateSensorPhase>,
     proof_task_ledger: Option<&ProofTaskLedger>,
 ) -> Result<GateOutcome> {
@@ -5335,6 +5355,7 @@ fn write_review_artifacts(
         &pr_thread_context,
         profile,
         &proof_requests,
+        late_phase.is_some(),
     )?;
     fs::write(review_dir.join("shared_context.md"), &shared_context)?;
     // Shared-prefix manifest (Order 6 of #678): records the byte-stable
@@ -6328,7 +6349,9 @@ fn write_review_artifacts(
         follow_up_results: &follow_up_results,
         final_follow_up_tasks: final_orchestrator_plan.follow_up_tasks.len(),
         run: run_loop_metrics,
-        elapsed,
+        // Sample after joining late sensors, proofs and the compiler. The
+        // entry timestamp omitted most of the latency of a real review.
+        elapsed: run_started.elapsed(),
         args,
     });
 
@@ -6428,8 +6451,6 @@ fn write_review_artifacts(
             summary_only_policy_posted,
         )?;
     }
-    event_log.append("run_finished", serde_json::json!({"run_dir": out}))?;
-    event_log.sync()?;
     Ok(gate_outcome)
 }
 
@@ -7989,6 +8010,7 @@ mod tests {
             std::slice::from_ref(&lane),
             &test_pr_thread_context(),
             &event_log,
+            true,
         )?;
         let encoded_lane = sanitize_artifact_name(&lane.id);
         let packet_path = out.join("lanes").join(format!("{encoded_lane}.md"));
@@ -8063,6 +8085,7 @@ mod tests {
                 std::slice::from_ref(&lane),
                 &test_pr_thread_context(),
                 &event_log,
+                false,
             )?;
             let packet = fs::read_to_string(out.join("lanes/tests.md"))?;
             assert!(packet.contains(&format!("- `ast-grep`: `{status}`")));
@@ -8104,6 +8127,7 @@ mod tests {
                 lanes,
                 &test_pr_thread_context(),
                 &log,
+                false,
             )
         };
         let dir = out.join("lanes");
@@ -8147,6 +8171,7 @@ mod tests {
                 lanes,
                 &test_pr_thread_context(),
                 &log,
+                false,
             )
         };
         let role = super::lanes::model_lane("first", "Test", &[], "read");
@@ -8186,6 +8211,7 @@ mod tests {
                 &[lane],
                 &test_pr_thread_context(),
                 &log,
+                false,
             )
         };
         let lane_dir = out.join("lanes");
@@ -8222,6 +8248,7 @@ mod tests {
             &[],
             &test_pr_thread_context(),
             &event_log,
+            false,
         ) {
             Ok(()) => anyhow::bail!("a file at lanes/ must reject packet writes"),
             Err(err) => err,
@@ -16635,7 +16662,6 @@ required_proof_unprooven = true
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
             None,
             None,
         )?;
@@ -16873,6 +16899,7 @@ required_proof_unprooven = true
         let mut run_loop_tracker = super::RunLoopTracker::new();
         let profile = config.selected_profile()?;
 
+        let preliminary = super::render_preliminary_summary(&out, &plan, &diff, true)?;
         let late_phase = super::spawn_late_sensor_phase(
             temp.path(),
             &out,
@@ -16890,13 +16917,12 @@ required_proof_unprooven = true
             &test_box_state(),
             &plan,
             None,
-            "running summary",
+            &preliminary,
             test_pr_thread_context(),
             &args,
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
             Some(late_phase),
             None,
         )?;
@@ -16922,6 +16948,13 @@ required_proof_unprooven = true
             shared_context.contains("`slowtool`: `scheduled-late`"),
             "shared context must render late sensors as scheduled: {shared_context}"
         );
+        assert_eq!(
+            preliminary,
+            super::render_preliminary_summary(&out, &plan, &diff, true)?,
+            "a late receipt raced into the cached prefix"
+        );
+        assert!(shared_context.contains("| `slowtool` | yes | `scheduled-late`"));
+        assert!(!shared_context.contains("receipt-absent"));
         assert!(shared_context.contains("late is not missing"));
 
         // Join accounting: lifecycle events and the late-sensors scheduler
@@ -19580,7 +19613,9 @@ index 1111111..2222222 100644
         args.model_mode = ModelMode::Off;
         let plan = plan.with_run_lanes(&args)?;
         let event_log = EventLog::open(&out.join("events.ndjson"))?;
-        let run_started = Instant::now();
+        let run_started = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(73))
+            .context("simulate the earlier evidence stage")?;
         let mut run_loop_tracker = super::RunLoopTracker::new();
 
         write_review_artifacts(
@@ -19597,7 +19632,6 @@ index 1111111..2222222 100644
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(73),
             None,
             None,
         )?;
@@ -19617,8 +19651,9 @@ index 1111111..2222222 100644
         assert_eq!(skip["terminal_state"], "artifact-only");
         assert!(skip["github_review_json"].is_null());
         assert_eq!(skip["run_pass"], "manual");
-        assert_eq!(metrics["wall_clock_seconds"], 73);
-        assert_eq!(metrics["wall_clock_ms"], 73_000);
+        let measured = metrics["wall_clock_ms"].as_u64().context("wall clock")?;
+        assert!(measured >= 73_000);
+        assert_eq!(metrics["wall_clock_seconds"], measured / 1_000);
         assert_eq!(metrics["terminal_state"], "artifact-only");
         assert_eq!(metrics["review_payload_status"], "skipped_empty_smoke");
         assert_eq!(metrics["post_status"], "not_attempted_by_run");
@@ -19626,7 +19661,10 @@ index 1111111..2222222 100644
         assert_eq!(metrics["github_review_comments"], 0);
         assert_eq!(metrics["artifact_review_body_bytes"], artifact_body.len());
         assert!(summary.contains("## Review efficiency"));
-        assert!(summary.contains("Runtime: `1m13s`"));
+        assert!(summary.contains(&format!(
+            "Runtime: `{}`",
+            super::format_seconds(measured / 1_000)
+        )));
         assert!(summary.contains("Terminal state: `artifact-only`"));
         assert!(summary.contains("Follow-up results:"));
         assert!(summary.contains("attempted"));
@@ -19669,7 +19707,6 @@ index 1111111..2222222 100644
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
             None,
             None,
         )?;
@@ -19746,7 +19783,6 @@ index 1111111..2222222 100644
             &event_log,
             &run_started,
             &mut run_loop_tracker,
-            std::time::Duration::from_secs(5),
             None,
             None,
         )?;

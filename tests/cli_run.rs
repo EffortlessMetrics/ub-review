@@ -1224,3 +1224,131 @@ required = true
     assert_ne!(fs::read(&input)?, b"pub fn answer() -> usize { false }\n");
     Ok(())
 }
+
+#[test]
+fn dry_run_packets_do_not_promise_late_sensor_evidence() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"impact-fixture\"\nversion = \"0.1.0\"\n",
+    )?;
+    write_file(
+        &repo.join("tests/impact.rs"),
+        "#[test] fn impact() { assert_eq!(impact_fixture::answer(), 42); }\n",
+    )?;
+    init_minimal_repo(&repo)?;
+    let config = temp.path().join("config.toml");
+    write_file(
+        &config,
+        // Model a runnable plan even when a CI temp volume is small.
+        // The dry run cannot start a sensor or a provider.
+        r#"profile = "gh-runner"
+[profiles.gh-runner.guards]
+min_free_mem_mb = 0
+min_free_disk_mb = 0
+max_load_1m = 1e9
+[repo]
+kind = "rust"
+[[lanes]]
+id = "late-check"
+role = "Review late evidence"
+focus = "Verify recorded sensor status."
+receives = ["unsafe-review", "cargo-check"]
+[tools.unsafe-review]
+enabled = true
+default = "always"
+phase = "late"
+[tools.cargo-check]
+enabled = true
+default = "always"
+phase = "late"
+"#,
+    )?;
+    let out = temp.path().join("draft");
+    run(
+        temp.path(),
+        env!("CARGO_BIN_EXE_ub-review"),
+        &[
+            "run",
+            "--dry-run",
+            "--mode",
+            "intelligent-ci",
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--no-github-summary",
+            "--config",
+            path_str(&config)?,
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&out)?,
+            "--tools",
+            "unsafe-review,cargo-check",
+        ],
+    )?;
+    let shared = fs::read_to_string(out.join("review/shared_context.md"))?;
+    let resolved: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("resolved-plan.json"))?)?;
+    assert_eq!(resolved["sensors"][0]["phase"], "late");
+    assert_eq!(
+        resolved["sensors"][0]["run"], true,
+        "{}",
+        resolved["sensors"]
+    );
+    assert!(
+        !shared.contains("scheduled-late"),
+        "a dry run never dispatches a late pool"
+    );
+    for tool in ["cargo-check", "unsafe-review"] {
+        assert!(shared.contains(&format!("- `{tool}`: `skipped`")));
+    }
+    assert!(shared.contains("- Sensor status: `skipped`"));
+    let mut routed = false;
+    for entry in fs::read_dir(out.join("lanes"))? {
+        let body = fs::read_to_string(entry?.path())?;
+        assert!(!body.contains("scheduled-late"));
+        routed |= body.contains("- `unsafe-review`: `skipped`");
+    }
+    assert!(routed, "expected a lane with an explicit skipped receipt");
+    let calibration: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("review/calibration.json"))?)?;
+    let receipts: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(out.join("review/proof_receipts.json"))?)?;
+    assert!(!receipts.is_empty(), "expected skipped Rust proof receipts");
+    assert!(receipts.iter().all(|r| r["result"] == "skipped_profile"));
+    assert_eq!(calibration["counts"]["proof_requests_model_selected"], 0);
+    let original = fs::read_to_string(out.join("running-summary.md"))?;
+    run(
+        temp.path(),
+        env!("CARGO_BIN_EXE_ub-review"),
+        &["summary", "--run-dir", path_str(&out)?],
+    )?;
+    for summary in [
+        original,
+        fs::read_to_string(out.join("running-summary.md"))?,
+    ] {
+        assert!(
+            !summary.contains("Model-selected proof:"),
+            "skipped proof counted as a model execution"
+        );
+        assert!(!summary.contains("cache-coherent: `true`"));
+        assert!(summary.contains("Model selected `0` proof requests"));
+        assert!(summary.contains(&format!(
+            "Recorded `{}` proof receipts across all sources, including skips",
+            receipts.len()
+        )));
+    }
+    Ok(())
+}

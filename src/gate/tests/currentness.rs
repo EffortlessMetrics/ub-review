@@ -84,6 +84,12 @@ fn planner_currentness_requires_the_complete_admitted_revision() -> Result<()> {
                 "schema": crate::artifacts::RESOLVED_PLAN_SCHEMA, "run_pass": "manual"
             }))?,
         )?;
+        // This fixture reconstructs a completed packet, so provide the
+        // attempt boundaries that distinguish it from an interrupted retry.
+        let events = crate::EventLog::open(&out.join("events.ndjson"))?;
+        events.append("run_started", json!({"run_pass":"manual","dry_run":false}))?;
+        events.append("run_finished", json!({"run_dir":out}))?;
+        events.sync()?;
         let gate_path = out.join("review/gate_outcome.json");
         fs::write(&gate_path, serde_json::to_vec(&gate)?)?;
         crate::cmd_summary(crate::cli::SummaryArgs {
