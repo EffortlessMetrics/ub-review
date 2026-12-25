@@ -1118,6 +1118,100 @@ fn interrupted_same_commit_retry_does_not_borrow_the_previous_run() -> Result<()
 }
 
 #[test]
+fn saved_summary_checks_policy_and_admitted_diff_after_rehashing_sources() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("source-bound", "", false)?;
+    let manifest_path = out.join("review/finalization_sources.json");
+    let original = fs::read(&manifest_path)?;
+    let trusted = fixture.summary(&out)?;
+    assert!(trusted.contains("Shadow CI `NOT_PROVEN`"));
+    let reject = |case: &str, changes: &[(&str, &[u8])]| -> Result<()> {
+        let mut manifest = read_json(&manifest_path)?;
+        let mut previous = Vec::new();
+        for &(path, data) in changes {
+            let before = fs::read(out.join(path))?;
+            assert_ne!(data, before, "{case}");
+            previous.push((path, before));
+            fs::write(out.join(path), data)?;
+            if path != "events.ndjson" {
+                assert!(manifest["run_sources"][path].is_string(), "{path}");
+                manifest["run_sources"][path] = digest(data).into();
+            }
+        }
+        let edited = serde_json::to_vec_pretty(&manifest)?;
+        fs::write(&manifest_path, &edited)?;
+        let summary = fixture.summary(&out)?;
+        assert!(summary.contains("Recorded evidence unavailable"), "{case}");
+        assert!(!summary.contains("Shadow CI `"), "{case}");
+        assert_eq!(fs::read(&manifest_path)?, edited);
+        for (path, data) in previous {
+            fs::write(out.join(path), data)?;
+        }
+        fs::write(&manifest_path, &original)?;
+        Ok(())
+    };
+    let patch = "input/diff.patch";
+    let context = "input/diff-context.json";
+    let new_patch = fs::read_to_string(out.join(patch))?.replace("+# After", "+# Other");
+    let new_context = fs::read_to_string(out.join(context))?.replace("+# After", "+# Other");
+    reject(
+        "admitted diff",
+        &[
+            (patch, new_patch.as_bytes()),
+            (context, new_context.as_bytes()),
+        ],
+    )?;
+    reject("context alone", &[(context, new_context.as_bytes())])?;
+    reject("patch alone", &[(patch, new_patch.as_bytes())])?;
+    reject("runtime profile", &[("resolved-profile.json", b"{}")])?;
+    let mut plan = read_json(&out.join("plan.json"))?;
+    plan["profile_name"] = "changed-runtime".into();
+    reject(
+        "plan profile",
+        &[("plan.json", &serde_json::to_vec(&plan)?)],
+    )?;
+    let mut config = read_json(&out.join("effective-config.json"))?;
+    config["profile"] = "gh-runner-full".into();
+    reject(
+        "configuration",
+        &[("effective-config.json", &serde_json::to_vec(&config)?)],
+    )?;
+    let mut tools = read_json(&out.join("resolved-tools.json"))?;
+    tools["tools"][0]["command"] = "another command".into();
+    let tools = serde_json::to_vec(&tools)?;
+    reject(
+        "tool mirrors",
+        &[
+            ("resolved-tools.json", &tools),
+            ("review/resolved-tools.json", &tools),
+        ],
+    )?;
+    let mut status = read_json(&out.join("tool-status.json"))?;
+    let row = status["tools"]
+        .as_array_mut()
+        .context("tools")?
+        .iter_mut()
+        .find(|row| row["status"] != "not_planned")
+        .context("planned tool")?;
+    row["status"] = "failed".into();
+    row["exit_code"] = 1.into();
+    let status = serde_json::to_vec(&status)?;
+    reject(
+        "sensor mirrors",
+        &[
+            ("tool-status.json", &status),
+            ("review/tool-status.json", &status),
+        ],
+    )?;
+    let events = fs::read_to_string(out.join("events.ndjson"))?
+        .replace(r#""dry_run":true"#, r#""dry_run":false"#);
+    reject("execution mode", &[("events.ndjson", events.as_bytes())])?;
+    assert_eq!(fixture.summary(&out)?, trusted);
+    Ok(())
+}
+
+#[test]
 fn recorded_sensor_counts_and_dry_run_are_visible_before_compatibility() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let fixture = Fixture::new()?;

@@ -99,16 +99,27 @@ impl<'a> Sources<'a> {
 
     // Only the two fixed diff streams can exceed the decoded-record cap.
     // Both are charged against the same total input and file budgets. The run
-    // compares them with the original in-memory diff. A post compares their
-    // hashes with the immutable manifest from that run.
-    pub(super) fn diff_streams(&mut self, current: Option<&crate::DiffContext>) -> Result<()> {
+    // checks the original in-memory diff. Offline, reconstruct that same
+    // context using only the admitted patch and the saved plan. Never
+    // deserialize another copy of the (possibly large) context document.
+    pub(super) fn diff_streams(
+        &mut self,
+        identity: &crate::revision_identity::RevisionIdentity,
+        current: Option<&crate::DiffContext>,
+        planned: &mut crate::DiffContext,
+    ) -> Result<()> {
         const PATCH: &str = "input/diff.patch";
         const CONTEXT: &str = "input/diff-context.json";
         for path in [PATCH, CONTEXT] {
             let file = file(self.root, path)?.context("missing diff stream")?;
             let mut sha = Sha256::new();
             let mut input = File::open(file)?.take((MAX_BYTES - self.bytes) as u64 + 1);
-            self.bytes += std::io::copy(&mut input, &mut sha)? as usize;
+            if path == PATCH && current.is_none() {
+                self.bytes += input.read_to_string(&mut planned.patch)?;
+                sha.update(planned.patch.as_bytes());
+            } else {
+                self.bytes += std::io::copy(&mut input, &mut sha)? as usize;
+            }
             ensure!(
                 self.bytes <= MAX_BYTES && self.run.len() + self.publication.len() < MAX_FILES,
                 "diff exceeds finalization budget"
@@ -116,15 +127,21 @@ impl<'a> Sources<'a> {
             self.run
                 .insert(path.to_owned(), format!("{:x}", sha.finalize()));
         }
-        if let Some(diff) = current {
-            let mut sha = Sha256::new();
-            serde_json::to_writer_pretty(&mut sha, diff)?;
-            ensure!(
-                self.run[PATCH] == sha256_hex(diff.patch.as_bytes())
-                    && self.run[CONTEXT] == format!("{:x}", sha.finalize()),
-                "changed diff stream"
-            );
-        }
+        let diff = current.unwrap_or(planned);
+        let mut sha = Sha256::new();
+        serde_json::to_writer_pretty(&mut sha, diff)?;
+        ensure!(
+            identity.matches_diff_bytes(diff.patch.as_bytes())
+                && self.run[PATCH] == sha256_hex(diff.patch.as_bytes())
+                && self.run[CONTEXT] == format!("{:x}", sha.finalize())
+                && serde_json::to_value(&diff.flags)?
+                    == serde_json::to_value(crate::classify_diff(
+                        &diff.changed_files,
+                        &diff.patch
+                    ))?,
+            "changed diff stream or classification"
+        );
+        planned.patch = String::new();
         Ok(())
     }
 

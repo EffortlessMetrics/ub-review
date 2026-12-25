@@ -116,6 +116,7 @@ pub(crate) fn after_run(root: &Path, seal: Seal<'_>) {
 }
 
 struct PacketOutcome {
+    dry_run: bool,
     gate: Value,
     manifest: Vec<u8>,
     outcome: Vec<u8>,
@@ -160,8 +161,10 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
         return Ok(None);
     }
     let packet = reduce_packet(root, None, posted)?;
+    let event = crate::summary_render::latest_completed_summary_run(root)?;
     ensure!(
-        packet.gate == *gate
+        event.dry_run == packet.dry_run
+            && packet.gate == *gate
             && sources::read(root, MANIFEST)? == packet.manifest
             && sources::read(root, OUTCOME)? == packet.outcome,
         "saved finalization disagrees with its sources"
@@ -184,7 +187,6 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
     let gate = sources.publication(GATE)?;
     let resolved = sources.json(RESOLVED)?;
     let plan = sources.json("plan.json")?;
-    sources.diff_streams(seal.as_ref().map(|s| s.diff))?;
     let config = sources.json("effective-config.json")?;
     let accounting = sources.json(ACCOUNTING)?;
     let tools = sources.json("resolved-tools.json")?;
@@ -225,29 +227,11 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
                 "tracked checkout changed during execution"
             );
         }
-        let selected = current.config.selected_profile()?;
-        ensure!(
-            tools
-                == serde_json::to_value(crate::resolved_tools_artifact(
-                    current.config,
-                    selected,
-                    current.plan
-                ))?
-                && profile
-                    == crate::plan_artifacts::resolved_profile_artifact(current.config, selected),
-            "mismatched resolved policy"
-        );
         ensure!(
             current.accounting == sources.run[ACCOUNTING]
                 && current.admission.validate()? == identity
                 && current.admission.worktree_dirty == admission.worktree_dirty
                 && serde_json::to_value(current.plan)? == plan
-                && identity.matches_diff_bytes(current.diff.patch.as_bytes())
-                && json!(current.diff.flags)
-                    == json!(crate::classify_diff(
-                        &current.diff.changed_files,
-                        &current.diff.patch
-                    ))
                 && serde_json::to_value(current.config)? == config
                 && serde_json::to_value(current.gate)? == gate,
             "current run source mismatch"
@@ -263,9 +247,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         "unverified execution checkout"
     );
     let metrics = sources.json("review/metrics.json")?;
-    // The policy selectors need only the admitted paths, flags and class.
-    // Never allocate a second copy of the patch when joining a post.
-    let diff = DiffContext {
+    let mut diff = DiffContext {
         base: serde_json::from_value(plan["base"].clone())?,
         head: serde_json::from_value(plan["head"].clone())?,
         changed_files: serde_json::from_value(plan["changed_files"].clone())?,
@@ -273,6 +255,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         diff_class: serde_json::from_value(plan["diff_class"].clone())?,
         flags: serde_json::from_value(metrics["diff_flags"].clone())?,
     };
+    sources.diff_streams(&identity, seal.as_ref().map(|s| s.diff), &mut diff)?;
     ensure!(
         resolved["shadow_outcome"] == SCHEMA
             && seal
@@ -307,6 +290,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         "revision or plan mismatch"
     );
     let mut run = checks::Run::read(&mut sources, &revision, &plan, &accounting)?;
+    run.check_policy(&config, &resolved, &profile, &tools, &tool_status, &metrics)?;
     let (policy, required, health) = run.classify(
         &mut sources,
         &config,
@@ -395,6 +379,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         }
     }
     Ok(PacketOutcome {
+        dry_run,
         gate,
         manifest: serde_json::to_vec_pretty(&manifest)?,
         outcome: bytes,

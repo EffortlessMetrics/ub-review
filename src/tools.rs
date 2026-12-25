@@ -96,6 +96,23 @@ pub(crate) fn tool_status_artifact(
     profile: &Profile,
     plan: &Plan,
 ) -> ToolStatusArtifact {
+    tool_status_from_observations(config, profile, plan, |sensor| {
+        let receipt_path = out
+            .join("sensors")
+            .join(&sensor.id)
+            .join("ub-review-sensor-status.json");
+        read_sensor_receipt(&receipt_path)
+    })
+}
+
+// The shadow reader already bounded and decoded its own sensor inventory.
+// Share the projection without reopening paths named by retained inputs.
+pub(crate) fn tool_status_from_observations(
+    config: &Config,
+    profile: &Profile,
+    plan: &Plan,
+    observe: impl Fn(&SensorPlan) -> Option<SensorReceipt>,
+) -> ToolStatusArtifact {
     let plan_by_id = plan
         .sensors
         .iter()
@@ -106,13 +123,7 @@ pub(crate) fn tool_status_artifact(
         .values()
         .map(|tool| {
             let planned = plan_by_id.get(tool.id.as_str());
-            let receipt = planned.and_then(|sensor| {
-                let receipt_path = out
-                    .join("sensors")
-                    .join(&sensor.id)
-                    .join("ub-review-sensor-status.json");
-                read_sensor_receipt(&receipt_path)
-            });
+            let receipt = planned.and_then(|sensor| observe(sensor));
             ToolStatusEntry {
                 id: tool.id.clone(),
                 class: planned.map(|sensor| sensor.class).unwrap_or(tool.class),

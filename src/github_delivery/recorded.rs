@@ -12,6 +12,37 @@ pub(crate) struct Records<'a> {
 
 type Confirmed<'a> = (&'a PlannedDelivery, &'a str);
 
+// The writer still supports standalone pre-transaction reviews. A current
+// packet has explicit compiler-selected surfaces, even when private
+// observations share an inline comment's anchor.
+fn current_plan(review: &GitHubReview, head: &str, graph: &Value) -> Result<Vec<PlannedDelivery>> {
+    let mut selected = BTreeSet::new();
+    for topic in graph["topics"].as_array().context("missing topics")? {
+        if topic["delivery"] != "inline-candidate" {
+            continue;
+        }
+        let path = normalize_repo_path(topic["path"].as_str().context("missing path")?);
+        let line = topic["anchor"].as_u64().context("missing line")?;
+        let parent = &topic["planned_thread_id"];
+        let valid = match topic["planned_action"].as_str() {
+            Some("inline") => parent.is_null(),
+            Some("reply") => parent.is_string() && positive_delivery_id(parent).is_some(),
+            _ => false,
+        };
+        ensure!(
+            valid && selected.insert((path, line)),
+            "ambiguous public delivery anchor"
+        );
+    }
+    for comment in &review.comments {
+        ensure!(
+            selected.remove(&(normalize_repo_path(&comment.path), u64::from(comment.line))),
+            "missing selected surface for delivery"
+        );
+    }
+    build_planned_deliveries(review, head, Some(graph))
+}
+
 impl Records<'_> {
     fn get(&self, file: &str) -> Result<&Value> {
         self.files
@@ -101,7 +132,7 @@ impl Records<'_> {
             );
             topic["head_sha"] = json!(head);
         }
-        let plan = build_planned_deliveries(&review, head, Some(&graph))?;
+        let plan = current_plan(&review, head, &graph)?;
         let decisions = self
             .get("delivery-retry-decisions.json")?
             .as_array()
@@ -386,6 +417,48 @@ impl Records<'_> {
             let sha = row["blob"].as_str().context("missing anchor blob")?;
             CommitTree::new("anchor blob", sha, sha)?;
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_plan_requires_one_explicit_public_surface_and_exact_reply_parent() -> Result<()> {
+        let head = "a".repeat(40);
+        let review: GitHubReview = serde_json::from_value(json!({
+            "event":"COMMENT", "body":"Check the boundary.",
+            "comments":[{"path":"src/lib.rs","line":2,"side":"RIGHT","body":"Preserve the zero case."}]
+        }))?;
+        let public = json!({"claim_id":"claim-1","head_sha":head,"delivery":"inline-candidate",
+            "planned_action":"inline","planned_thread_id":null,"path":"src/lib.rs","anchor":2});
+        let plan = |items| current_plan(&review, &head, &json!({"topics":items}));
+        let mut private = public.clone();
+        private["delivery"] = json!("private");
+        let accepted = plan(vec![public.clone(), private.clone()])?;
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].action(), DeliveryAction::Inline);
+        assert_eq!(accepted[0].source_thread_id(), None);
+        assert!(plan(vec![private]).is_err());
+        let mut wrong = public.clone();
+        wrong["planned_thread_id"] = json!("9512");
+        assert!(plan(vec![wrong.clone()]).is_err());
+        wrong["planned_action"] = json!("reply");
+        let reply = plan(vec![wrong.clone()])?;
+        assert_eq!(reply[0].source_thread_id(), Some("9512"));
+        for value in [json!(null), json!("0"), json!(9512), json!("01")] {
+            wrong["planned_thread_id"] = value;
+            assert!(plan(vec![wrong.clone()]).is_err());
+        }
+        let mut other = public.clone();
+        other["planned_action"] = json!("suppress");
+        assert!(plan(vec![other.clone(), public.clone()]).is_err());
+        other["planned_action"] = json!("inline");
+        assert!(plan(vec![other.clone(), public]).is_err());
+        other.as_object_mut().context("topic")?.remove("delivery");
+        assert!(plan(vec![other]).is_err());
         Ok(())
     }
 }

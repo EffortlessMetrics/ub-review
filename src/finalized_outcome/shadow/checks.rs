@@ -116,6 +116,61 @@ impl<'a> Run<'a> {
         })
     }
 
+    /// The manifest records byte identities. Reconstruct selected policy and
+    /// inventory as well, including each tool's actual observation.
+    pub(super) fn check_policy(
+        &self,
+        config: &Value,
+        resolved: &Value,
+        profile: &Value,
+        tools: &Value,
+        status: &Value,
+        metrics: &Value,
+    ) -> Result<()> {
+        let effective: crate::Config = serde_json::from_value(config.clone())?;
+        let selected = effective.selected_profile()?;
+        let plan: crate::Plan = serde_json::from_value(self.plan.clone())?;
+        let name = &selected.name;
+        ensure!(
+            json!(plan) == *self.plan
+                && selected.name == plan.profile_name
+                && resolved["profile_name"] == *name
+                && resolved["runtime_profile"] == *name
+                && metrics["runtime_profile"] == *name
+                && resolved["review_profile"] == effective.review_profile
+                && *profile
+                    == crate::plan_artifacts::resolved_profile_artifact(&effective, selected)
+                && ["guards", "limits", "budgets", "trusted_repo"]
+                    .iter()
+                    .all(|key| resolved[*key] == profile["profile"][*key])
+                && resolved["posting"] == config["review"]
+                && resolved["review_body"] == config["review_body"]
+                && resolved["notes"] == self.plan["notes"]
+                && *tools == json!(crate::resolved_tools_artifact(&effective, selected, &plan)),
+            "mismatched resolved policy"
+        );
+        let observations = self
+            .sensors
+            .iter()
+            .map(|(id, status)| {
+                ensure!(effective.tools.contains_key(id), "unknown planned tool");
+                Ok((
+                    id,
+                    serde_json::from_value::<crate::SensorReceipt>(status.clone())?,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let reconstructed =
+            crate::tools::tool_status_from_observations(&effective, selected, &plan, |sensor| {
+                observations.get(&sensor.id).cloned()
+            });
+        ensure!(
+            *status == json!(reconstructed),
+            "tool status differs from actual receipts"
+        );
+        Ok(())
+    }
+
     pub(super) fn classify(
         &mut self,
         sources: &mut Sources<'_>,

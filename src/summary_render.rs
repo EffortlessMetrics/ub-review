@@ -89,7 +89,7 @@ pub(crate) fn plan_lane_model_display(plan: &Plan, lane_id: &str) -> Option<Stri
 #[derive(Deserialize)]
 pub(crate) struct SummaryRun {
     pub(crate) run_pass: String,
-    dry_run: bool,
+    pub(crate) dry_run: bool,
 }
 
 /// Events append across retries. Only a finish after the latest start can

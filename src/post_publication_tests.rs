@@ -305,6 +305,41 @@ fn post_publication_state_distinguishes_current_success_and_blocked_payload() ->
 }
 
 #[test]
+fn saved_failure_projection_never_infers_a_write_from_the_error_name() {
+    use serde_json::json;
+    for (stage, attempted, kind) in [
+        ("preflight", "blocked", "missing_token"),
+        ("preflight", "blocked", "prepared_review_changed"),
+        ("preflight", "blocked", "prepared_skip_changed"),
+        ("preflight", "blocked", "invalid_publication_revision"),
+        ("preflight", "blocked", "claim_revision_mismatch"),
+        ("preflight", "blocked", "stale_head"),
+        ("network_post", "attempted", "stale_head"),
+        ("network_post", "attempted", "invalid_delivery_id"),
+        ("network_post", "attempted", "remote_outcome_unknown"),
+        ("network_post", "attempted", "receipt_persistence"),
+        ("network_post", "attempted", "body_unconfirmed"),
+        ("reconciliation", "not_attempted", "body_unconfirmed"),
+        (
+            "reconciliation",
+            "not_attempted",
+            "previous_attempt_unresolved",
+        ),
+    ] {
+        assert_eq!(
+            failure_projection(&json!({"failure_stage":stage,"error_kind":kind})),
+            (attempted, kind)
+        );
+    }
+    assert_eq!(
+        failure_projection(&json!({"failure_stage":"payload_validation",
+        "error_kind":"invalid_review_payload"})),
+        ("blocked", "post_failed")
+    );
+    assert_eq!(failure_projection(&json!({})), ("unknown", "post_failed"));
+}
+
+#[test]
 fn receipt_state_preserves_unknown_status_and_failure_stage_tuples() -> Result<()> {
     let (_temp, args) = fixture()?;
     let publication = snapshot(&args)?;
