@@ -1474,7 +1474,7 @@ fn render_evidence_for_phase(text: &mut String, out: &Path, plan: &Plan, phase: 
 }
 
 #[cfg(test)]
-pub(crate) use tests::bind_gate_fixture;
+pub(crate) use tests::{bind_gate_fixture, write_pre_transaction_gate_fixture};
 
 #[cfg(test)]
 mod tests {
@@ -1600,6 +1600,27 @@ mod tests {
         assert_eq!(text.matches("timed_out").count(), 4);
         assert!(text.contains("3 more Required results"));
         assert!(!text.contains("#/obligations/4"));
+    }
+
+    /// Preserve the historical gate-only format in compatibility tests.
+    /// The modern format requires the retained proof sources as well.
+    pub(crate) fn write_pre_transaction_gate_fixture(out: &Path) -> Result<serde_json::Value> {
+        let gate_path = out.join("review/gate_outcome.json");
+        let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&gate_path)?)?;
+        let fields = legacy.as_object_mut().context("gate fields")?;
+        for field in [
+            "code_gate_result",
+            "prepared_delivery",
+            "delivery_result",
+            "delivery_attempt",
+            "delivery_reason",
+            "delivery_receipt_sha256",
+            "delivery_review_sha256",
+        ] {
+            fields.remove(field);
+        }
+        fs::write(gate_path, serde_json::to_vec(&legacy)?)?;
+        Ok(legacy)
     }
 
     pub(crate) fn bind_gate_fixture(out: &Path) -> Result<String> {
@@ -1861,22 +1882,9 @@ mod tests {
             assert!(incomplete_packet.contains("Gate: unavailable"));
             assert!(!incomplete_packet.contains("Configured Required proofs:"));
             // Preserve the pre-transaction v1 gate accounting contract.
-            let gate_path = out.join("review/gate_outcome.json");
-            let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&gate_path)?)?;
-            let fields = legacy.as_object_mut().context("gate fields")?;
-            for field in [
-                "code_gate_result",
-                "prepared_delivery",
-                "delivery_result",
-                "delivery_attempt",
-                "delivery_reason",
-                "delivery_receipt_sha256",
-                "delivery_review_sha256",
-            ] {
-                fields.remove(field);
-            }
-            fs::write(gate_path, serde_json::to_vec(&legacy)?)?;
+            let expected = write_pre_transaction_gate_fixture(out)?;
             let (gate, admission, evidence) = read_gate_outcome(out).map_err(anyhow::Error::msg)?;
+            assert_eq!(gate, expected);
             assert_eq!(
                 evidence.render(&mut String::new(), out, &admission, &gate),
                 ProofSummary::Admitted(None)

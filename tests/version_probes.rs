@@ -452,6 +452,15 @@ fn doctor_matches_the_warmed_tree_profile_and_current_tool_versions() -> Result<
         fs::write(&path, original)?;
     }
     inspect("gh-runner", true, true)?;
+    let config = h.temp.path().join("config.toml");
+    let original = fs::read_to_string(&config)?;
+    let aliases = original.replace("[tools.ripr]", "[tools.ripr]\nid = \"tokmd\"");
+    fs::write(&config, aliases)?;
+    warm()?;
+    inspect("gh-runner", false, false)?;
+    fs::write(&config, original)?;
+    warm()?;
+    inspect("gh-runner", true, true)?;
     Ok(())
 }
 

@@ -187,7 +187,8 @@ Doctor reports:
 - rule cache hit or miss.
 
 A base hit means the recorded tree, profile, configuration hash and core
-tool versions match the current probes and per-tool base manifests. A rule
+tool versions match the current probes and per-tool base manifests. Each
+core tool must have a unique ID matching its configuration key. A rule
 hit is independent and checks its own tool manifest against that profile
 and the requested tree, if supplied. Missing, invalid or stale metadata is a
 miss. Refresh it with `ub-review cache warm` using the same base, profile and

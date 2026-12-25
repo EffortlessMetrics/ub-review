@@ -92,11 +92,38 @@ fn planner_currentness_requires_the_complete_admitted_revision() -> Result<()> {
         events.sync()?;
         let gate_path = out.join("review/gate_outcome.json");
         fs::write(&gate_path, serde_json::to_vec(&gate)?)?;
-        crate::cmd_summary(crate::cli::SummaryArgs {
-            run_dir: out.to_owned(),
-        })?;
-        let summary = fs::read_to_string(out.join("running-summary.md"))?;
+        let summarize = || -> Result<String> {
+            crate::cmd_summary(crate::cli::SummaryArgs {
+                run_dir: out.to_owned(),
+            })?;
+            Ok(fs::read_to_string(out.join("running-summary.md"))?)
+        };
+        // Even the current receipt cannot prove a modern *saved* result
+        // from a gate-only packet. These are separate trust boundaries.
+        let incomplete = summarize()?;
+        assert!(
+            incomplete.contains("Gate: unavailable. The proof totals could not be verified."),
+            "{field}: {incomplete}"
+        );
+        assert!(!incomplete.contains("Required planner proofs:"), "{field}");
+        assert!(
+            !incomplete.contains("Required planner proof unproven:"),
+            "{field}"
+        );
         let saved: Value = serde_json::from_slice(&fs::read(&gate_path)?)?;
+        assert_eq!(saved, json!(gate));
+        // Keep all five original currentness assertions for the historical
+        // gate-only reader, including the eligible positive control.
+        let converted = crate::summary_render::write_pre_transaction_gate_fixture(out)?;
+        let summary = summarize()?;
+        let legacy: Value = serde_json::from_slice(&fs::read(&gate_path)?)?;
+        assert_eq!(legacy, converted);
+        assert_eq!(
+            legacy["planner_required_proofs"],
+            saved["planner_required_proofs"]
+        );
+        assert_eq!(legacy["revision"], saved["revision"]);
+        assert!(!summary.contains("Shadow CI"));
         assert_eq!(saved["revision"], json!(admitted_revision));
         assert_eq!(
             saved["conclusion"], "pass",

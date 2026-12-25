@@ -4300,7 +4300,7 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
         .values()
         .map(|tool| (tool, command_version(&tool.id, &tool.command)))
         .collect();
-    let metadata = cache_doctor::Metadata::new(&cache_root, &profile_hash);
+    let metadata = cache_doctor::Metadata::new(&cache_root, &profile_hash, &config);
     let mut scope = cache_doctor::RuleScope::for_request(args.base.as_deref());
     if let Some(base) = args.base.as_deref() {
         match git_tree_sha(&args.root, base) {

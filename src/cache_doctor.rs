@@ -4,7 +4,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use std::{fs, io::Read, path::Path};
 
 use crate::version_probe::{Cleanup, ProbeState, VersionProbe};
-use crate::{CacheWarmManifest, ToolPolicy, is_core_review_tool};
+use crate::{CORE_REVIEW_TOOLS, CacheWarmManifest, Config, ToolPolicy, is_core_review_tool};
 
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
@@ -35,6 +35,7 @@ impl RuleScope {
 pub(crate) struct Metadata<'a> {
     root: &'a Path,
     profile_hash: &'a str,
+    bound_tools: std::collections::BTreeSet<&'static str>,
 }
 
 fn within_limit(len: u64) -> bool {
@@ -106,8 +107,24 @@ impl ToolManifest {
 }
 
 impl<'a> Metadata<'a> {
-    pub(crate) fn new(root: &'a Path, profile_hash: &'a str) -> Self {
-        Self { root, profile_hash }
+    pub(crate) fn new(root: &'a Path, profile_hash: &'a str, config: &Config) -> Self {
+        // Warm selects by key and writes by ID. Both must identify one
+        // and the same tool. Retain the valid keys once for the two caches.
+        let mut bound_tools: std::collections::BTreeSet<_> = CORE_REVIEW_TOOLS
+            .into_iter()
+            .filter(|id| config.tools.contains_key(*id))
+            .collect();
+        for (key, tool) in &config.tools {
+            if key != &tool.id {
+                bound_tools.remove(key.as_str());
+                bound_tools.remove(tool.id.as_str());
+            }
+        }
+        Self {
+            root,
+            profile_hash,
+            bound_tools,
+        }
     }
 
     pub(crate) fn rule_hit(
@@ -116,7 +133,7 @@ impl<'a> Metadata<'a> {
         tool: &ToolPolicy,
         probe: &VersionProbe,
     ) -> bool {
-        is_core_review_tool(&tool.id)
+        self.bound_tools.contains(tool.id.as_str())
             && read::<ToolManifest>(self.root, &["rules", &tool.id])
                 .is_some_and(|m| m.current(scope, self, tool, probe))
     }
@@ -141,8 +158,9 @@ impl<'a> Metadata<'a> {
             && manifest.profile == profile
             && manifest.profile_hash == self.profile_hash
             && manifest.base_tree_sha == tree
-            && !manifest.tools.is_empty()
+            && manifest.tools.len() == CORE_REVIEW_TOOLS.len()
             && manifest.tools.len() == core.clone().count()
+            && self.bound_tools.len() == CORE_REVIEW_TOOLS.len()
             && core.all(|(tool, probe)| {
                 manifest.tools.iter().any(|saved| {
                     saved.tool == tool.id
@@ -162,6 +180,31 @@ mod tests {
     use super::*;
     use anyhow::Result;
     use serde_json::{Value, json};
+
+    #[test]
+    fn metadata_binds_only_unique_core_config_keys() -> Result<()> {
+        use anyhow::Context;
+        let root = Path::new("unused");
+        let mut config = Config::default();
+        let mut expected = CORE_REVIEW_TOOLS
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(Metadata::new(root, "hash", &config).bound_tools, expected);
+        let tool = config.tools.get("tokmd").context("tokmd")?.clone();
+        config.tools.insert("other".to_owned(), tool.clone());
+        expected.remove("tokmd");
+        assert_eq!(Metadata::new(root, "hash", &config).bound_tools, expected);
+        config.tools.remove("other");
+        config.tools.remove("tokmd");
+        assert_eq!(Metadata::new(root, "hash", &config).bound_tools, expected);
+        config.tools.insert("tokmd".to_owned(), tool);
+        config.tools.get_mut("ripr").context("ripr")?.id = "tokmd".to_owned();
+        expected.remove("ripr");
+        assert_eq!(Metadata::new(root, "hash", &config).bound_tools, expected);
+        config.tools.get_mut("tokmd").context("tokmd")?.id = "ripr".to_owned();
+        assert_eq!(Metadata::new(root, "hash", &config).bound_tools, expected);
+        Ok(())
+    }
 
     #[test]
     fn manifest_reader_requires_regular_bounded_files() -> Result<()> {
@@ -212,7 +255,7 @@ mod tests {
         let tool = &config.tools["tokmd"];
         let tree = "a".repeat(40);
         let hash = "f".repeat(64);
-        let metadata = Metadata::new(root, &hash);
+        let metadata = Metadata::new(root, &hash, &config);
         let probe = VersionProbe {
             state: ProbeState::Valid,
             cleanup: Cleanup::Reaped,

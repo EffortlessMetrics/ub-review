@@ -3615,8 +3615,23 @@ mod tests {
             serde_json::to_vec_pretty(&gate)?,
         )?;
         crate::summary_render::bind_gate_fixture(out)?;
+        let mut incomplete = String::new();
+        crate::render_review_efficiency_section(&mut incomplete, out);
+        assert!(
+            incomplete.contains("Gate: unavailable. The proof totals could not be verified."),
+            "{incomplete}"
+        );
+        assert!(!incomplete.contains("Required planner proofs:"));
+        assert!(!incomplete.contains("proof-red-green-b27777653387"));
+        let legacy = crate::summary_render::write_pre_transaction_gate_fixture(out)?;
+        assert_eq!(
+            legacy["planner_required_proofs"],
+            serde_json::to_value(accounting)?
+        );
         let mut summary = String::new();
         crate::render_review_efficiency_section(&mut summary, out);
+        assert!(summary.contains("Required planner proofs: `0/1` proven"));
+        assert!(!summary.contains("Shadow CI"));
         assert!(
             summary.contains("proof-red-green-b27777653387"),
             "{summary}"
