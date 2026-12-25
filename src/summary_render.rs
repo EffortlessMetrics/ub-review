@@ -309,7 +309,7 @@ pub(crate) fn render_review_efficiency_section(text: &mut String, out: &Path) {
     text.push_str("\n## Review efficiency\n\n");
     match read_gate_outcome(out) {
         Ok((gate, admitted, evidence)) => {
-            evidence.render(text, out, &admitted);
+            evidence.render(text, out, &admitted, &gate);
             // Admission below restricts the conclusion to the gate-check
             // vocabulary; calibration is never a substitute for this input.
             let conclusion = admitted.conclusion.as_deref().unwrap_or("unknown");
@@ -474,7 +474,7 @@ fn render_available_review_metrics(text: &mut String, metrics: &serde_json::Valu
         "- Follow-up results: `{follow_up_results}` total, `{follow_up_attempted}` attempted ({follow_up_statuses})\n"
     ));
     text.push_str(&format!(
-        "- Review payload: `{payload_status}`; post: `{post_status}`\n"
+        "- Review payload: `{payload_status}`; post: `{post_status}` (run snapshot)\n"
     ));
 }
 
@@ -865,7 +865,13 @@ impl RecordedEvidence {
 
     // Only display combinations admitted by the v1 verifier. This is a
     // consistency check on the saved fields, never a new gate calculation.
-    fn coherent(&self, out: &Path, conclusion: &str) -> bool {
+    fn coherent(
+        &self,
+        out: &Path,
+        conclusion: &str,
+        gate: &serde_json::Value,
+        current: bool,
+    ) -> bool {
         let (Some(result), Some(analysis), Some(publication)) = (
             self.gate_result.as_deref(),
             self.analysis_result.as_deref(),
@@ -879,11 +885,30 @@ impl RecordedEvidence {
         else {
             return false;
         };
-        if (publication == "posted") != (terminal.review_payload_status == "prepared")
-            || self
-                .model_coverage
-                .as_ref()
-                .is_some_and(|model| model.disposition.is_some() && !model.agrees_with(&terminal))
+        let prepared = terminal.review_payload_status == "prepared";
+        if current {
+            let intended = gate["prepared_delivery"]["kind"] == "prepared";
+            let expected = match (publication, gate["delivery_result"].as_str()) {
+                ("posted", Some("confirmed")) if prepared => {
+                    gate["code_gate_result"].as_str().unwrap_or_default()
+                }
+                ("not_needed", Some("not_needed")) if !prepared => {
+                    gate["code_gate_result"].as_str().unwrap_or_default()
+                }
+                ("failed", Some("failed")) | ("not_proven", Some("unknown")) => "not_proven",
+                ("not_proven", Some("prepared")) if prepared => "not_proven",
+                _ => return false,
+            };
+            if intended != prepared || result != expected {
+                return false;
+            }
+        } else if (publication == "posted") != prepared {
+            return false;
+        }
+        if self
+            .model_coverage
+            .as_ref()
+            .is_some_and(|model| model.disposition.is_some() && !model.agrees_with(&terminal))
             || ((terminal.inline_comments > 0 || terminal.substantive_summary_only_findings > 0)
                 && (analysis != "findings" || publication == "not_needed"))
         {
@@ -909,6 +934,21 @@ impl RecordedEvidence {
         {
             return false;
         }
+        if current {
+            // A delivered finding does not fulfill missing Required proof.
+            // Publication can change the combined result but never code_gate_result.
+            return match gate["code_gate_result"].as_str() {
+                Some("finding") => conclusion == "fail" || analysis == "findings",
+                Some("not_proven") => {
+                    conclusion != "fail"
+                        && reasons
+                            .iter()
+                            .any(|reason| !reason.starts_with("publication:"))
+                }
+                Some("pass") => conclusion == "pass" && analysis != "not_proven",
+                _ => false,
+            };
+        }
         match (publication, conclusion, analysis) {
             ("failed" | "not_proven", _, _) => result == "not_proven",
             (_, "fail", _) => result == "finding",
@@ -918,17 +958,31 @@ impl RecordedEvidence {
         }
     }
 
-    fn render(&self, text: &mut String, out: &Path, admitted: &crate::gate::GateCheckOutcome) {
-        if self.coherent(out, admitted.conclusion.as_deref().unwrap_or_default())
+    fn render(
+        &self,
+        text: &mut String,
+        out: &Path,
+        admitted: &crate::gate::GateCheckOutcome,
+        gate: &serde_json::Value,
+    ) {
+        if let Ok(recorded) = crate::finalized_outcome::shadow::recorded(out, gate)
+            && self.coherent(
+                out,
+                admitted.conclusion.as_deref().unwrap_or_default(),
+                gate,
+                recorded.is_some(),
+            )
             && let (Some(result), Some(analysis), Some(publication)) = (
                 &self.gate_result,
                 &self.analysis_result,
                 self.publication_result.as_deref(),
             )
         {
-            // The v1 "posted" label only describes payload preparation in
-            // run. Submission and confirmation happen in a separate command.
-            let delivery = if publication == "posted" {
+            let delivery = if let Some(outcome) = &recorded {
+                render_shadow_result(text, &outcome.result);
+                gate["delivery_result"].as_str().unwrap_or("unknown")
+            } else if publication == "posted" {
+                // Historical v1 wrote "posted" before a transport result existed.
                 "prepared, delivery unconfirmed"
             } else {
                 publication
@@ -938,6 +992,27 @@ impl RecordedEvidence {
                 result.to_ascii_uppercase(),
                 self.model_disposition().unwrap_or("unknown")
             ));
+            if let Some(record) = recorded {
+                if let Some(head) = record.publication_head {
+                    text.push_str(&format!(
+                        "- Confirmed on PR head `{head}` (`review/post-current.json`).\n"
+                    ));
+                } else if delivery == "failed" {
+                    let guidance = match gate["delivery_reason"].as_str() {
+                        Some("stale_head") => "Refresh the PR head and review the new revision.",
+                        Some("missing_token") => {
+                            "Posting was blocked before delivery. See `review/post-error.json`."
+                        }
+                        Some("public_value_withheld") => {
+                            "See `review/github-review-skip.json` for the withheld review."
+                        }
+                        _ => {
+                            "Check `review/post-current.json` and reconcile any prior delivery before retrying."
+                        }
+                    };
+                    text.push_str(&format!("- {guidance}\n"));
+                }
+            }
             if let Some(coverage) = self.sensor_coverage {
                 let action = if coverage.completed() == 0
                     && latest_completed_summary_run(out).is_ok_and(|run| run.dry_run)
@@ -961,6 +1036,55 @@ impl RecordedEvidence {
         text.push_str(&format!(
             "- Reviewed `{}` `{}`. This packet applies only to its recorded revision.\n",
             self.revision.semantics, self.revision.reviewed_commit
+        ));
+    }
+}
+
+// Only values recomputed from the current sealed packet reach this surface.
+// Keep detailed receipts available without printing arbitrary command text.
+fn render_shadow_result(text: &mut String, outcome: &serde_json::Value) {
+    let ci = outcome["ci_evidence_result"]
+        .as_str()
+        .unwrap_or("not_proven")
+        .to_ascii_uppercase();
+    let review = outcome["review_result"].as_str().unwrap_or("not_proven");
+    text.push_str(&format!(
+        "- Shadow CI `{ci}` · review `{review}` (`review/finalized_outcome.json`)\n"
+    ));
+    let Some(obligations) = outcome["obligations"].as_array() else {
+        return;
+    };
+    // A deterministic violation must remain visible when many earlier
+    // obligations are missing. Preserve each original JSON pointer.
+    let unmet = || {
+        obligations
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item["result"] != "satisfied")
+    };
+    let remaining = unmet().count();
+    let ordered = unmet()
+        .filter(|(_, item)| item["result"] == "violation")
+        .chain(unmet().filter(|(_, item)| item["result"] != "violation"));
+    for (index, item) in ordered.take(5) {
+        let status = &item["result"];
+        let id = item["id"]
+            .as_str()
+            .filter(|id| id.len() <= 96)
+            .unwrap_or("see receipt");
+        let reason = if status == "violation" {
+            "violation"
+        } else {
+            status["unavailable"].as_str().unwrap_or("unavailable")
+        };
+        text.push_str(&format!(
+            "  - Required `{id}` · `{reason}` (`#/obligations/{index}`)\n"
+        ));
+    }
+    if remaining > 5 {
+        text.push_str(&format!(
+            "  - {} more Required results need attention. See `review/finalized_outcome.json`.\n",
+            remaining - 5
         ));
     }
 }
@@ -1003,6 +1127,11 @@ fn read_gate_outcome(
         .map_err(|_| "has an invalid packet revision admission")?;
     if evidence.revision != crate::RevisionRef::from_admission(&admission) {
         return Err("does not match the packet revision admission");
+    }
+    if admission.worktree_dirty {
+        return Err(
+            "has an unverified working tree. Run again on a clean checkout of the recorded revision",
+        );
     }
     Ok((value, admitted, evidence))
 }
@@ -1209,6 +1338,23 @@ mod tests {
                 ["- Model lanes: `0/2` usable (`0` ok, `0` degraded)"]
             );
         }
+    }
+
+    #[test]
+    fn shadow_summary_keeps_the_failing_receipt_before_missing_obligations() {
+        use serde_json::json;
+        let mut records = vec![json!({"id":"proof:build","result":{"unavailable":"timed_out"}}); 7];
+        records.push(json!({"id":"sensor:fmt","result":"violation"}));
+        let mut text = String::new();
+        render_shadow_result(
+            &mut text,
+            &json!({"ci_evidence_result":"fail","review_result":"disabled","obligations":records}),
+        );
+        assert!(text.starts_with("- Shadow CI `FAIL` · review `disabled`"));
+        assert!(text.contains("Required `sensor:fmt` · `violation` (`#/obligations/7`)"));
+        assert_eq!(text.matches("timed_out").count(), 4);
+        assert!(text.contains("3 more Required results"));
+        assert!(!text.contains("#/obligations/4"));
     }
 
     pub(crate) fn bind_gate_fixture(out: &Path) -> Result<String> {

@@ -109,6 +109,39 @@ fn read_json(path: &Path) -> Result<Value> {
     serde_json::from_slice(&fs::read(path)?).with_context(|| format!("parse {}", path.display()))
 }
 
+// Simulate the format that predates delivery transactions and shadow
+// finalization. Stripping gate fields alone must fail on a modern packet.
+fn legacy_summary_inputs(fixture: &Fixture, out: &Path, gate: &mut Value) -> Result<()> {
+    for key in [
+        "code_gate_result",
+        "delivery_result",
+        "delivery_attempt",
+        "delivery_reason",
+        "prepared_delivery",
+    ] {
+        gate.as_object_mut().context("gate")?.remove(key);
+    }
+    fs::write(
+        out.join("review/gate_outcome.json"),
+        serde_json::to_vec(&gate)?,
+    )?;
+    assert!(
+        fixture
+            .summary(out)?
+            .contains("Recorded evidence unavailable")
+    );
+    let plan_path = out.join("resolved-plan.json");
+    let mut plan = read_json(&plan_path)?;
+    plan.as_object_mut()
+        .context("plan")?
+        .remove("shadow_outcome");
+    fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
+    for file in ["finalized_outcome.json", "finalization_sources.json"] {
+        fs::remove_file(out.join("review").join(file))?;
+    }
+    Ok(())
+}
+
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -983,6 +1016,12 @@ fn draft_summary_leads_with_revision_bound_evidence_before_legacy_enforcement() 
     prepared["publication_result"] = serde_json::json!("posted");
     prepared["gate_result"] = serde_json::json!("pass");
     fs::write(&path, serde_json::to_vec(&prepared)?)?;
+    let current = fixture.summary(&out)?;
+    assert!(current.contains("Recorded evidence unavailable"));
+    assert!(!current.contains("Recorded evidence `PASS`"));
+    // Only an actual pre-transaction packet can use the old preparation
+    // label. Removing fields from the gate cannot downgrade a current plan.
+    legacy_summary_inputs(&fixture, &out, &mut prepared)?;
     let summary = fixture.summary(&out)?;
     assert!(
         summary.contains("Recorded evidence `PASS`"),
@@ -1115,6 +1154,11 @@ fn recorded_sensor_counts_and_dry_run_are_visible_before_compatibility() -> Resu
         "skipped":1,"failed":1,"timed_out":0
     });
     fs::write(&gate_path, serde_json::to_vec(&partial)?)?;
+    let edited = fixture.summary(&out)?;
+    assert!(edited.contains("Recorded evidence unavailable"));
+    assert!(!edited.contains("Required sensors completed `2/4`"));
+    assert!(!edited.contains("Shadow CI `"));
+    legacy_summary_inputs(&fixture, &out, &mut partial)?;
     let summary = fixture.summary(&out)?;
     assert!(
         summary.contains("Required sensors completed `2/4`"),

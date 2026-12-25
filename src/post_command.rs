@@ -738,6 +738,32 @@ fn project_publication_result(gate: &mut serde_json::Value, reason: &str) -> Res
     Ok(())
 }
 
+/// The same failure disposition is used for the live projection and saved summaries.
+pub(crate) fn failure_projection(receipt: &serde_json::Value) -> (&'static str, &'static str) {
+    let stage = receipt["failure_stage"].as_str();
+    let attempt = match stage {
+        Some("preflight" | "payload_validation") => "blocked",
+        Some("network_post") => "attempted",
+        Some("reconciliation") => "not_attempted",
+        _ => "unknown",
+    };
+    let reason = match receipt["error_kind"].as_str() {
+        Some("missing_token") => "missing_token",
+        Some("receipt_persistence") => "receipt_persistence",
+        Some("prepared_review_changed") => "prepared_review_changed",
+        Some("prepared_skip_changed") => "prepared_skip_changed",
+        Some("invalid_publication_revision") => "invalid_publication_revision",
+        Some("claim_revision_mismatch") => "claim_revision_mismatch",
+        Some("stale_head") => "stale_head",
+        Some("invalid_delivery_id") => "invalid_delivery_id",
+        Some("previous_attempt_unresolved") => "previous_attempt_unresolved",
+        Some("remote_outcome_unknown") => "remote_outcome_unknown",
+        Some("body_unconfirmed") => "body_unconfirmed",
+        _ => "post_failed",
+    };
+    (attempt, reason)
+}
+
 fn post_publication_state(
     args: &PostArgs,
     publication: &PostPublication,
@@ -748,27 +774,7 @@ fn post_publication_state(
     }
     match receipt["status"].as_str() {
         Some("failed") => {
-            let stage = receipt["failure_stage"].as_str();
-            let attempt = match stage {
-                Some("preflight" | "payload_validation") => "blocked",
-                Some("network_post") => "attempted",
-                Some("reconciliation") => "not_attempted",
-                _ => "unknown",
-            };
-            let reason = match receipt["error_kind"].as_str() {
-                Some("missing_token") => "missing_token",
-                Some("receipt_persistence") => "receipt_persistence",
-                Some("prepared_review_changed") => "prepared_review_changed",
-                Some("prepared_skip_changed") => "prepared_skip_changed",
-                Some("invalid_publication_revision") => "invalid_publication_revision",
-                Some("claim_revision_mismatch") => "claim_revision_mismatch",
-                Some("stale_head") => "stale_head",
-                Some("invalid_delivery_id") => "invalid_delivery_id",
-                Some("previous_attempt_unresolved") => "previous_attempt_unresolved",
-                Some("remote_outcome_unknown") => "remote_outcome_unknown",
-                Some("body_unconfirmed") => "body_unconfirmed",
-                _ => "post_failed",
-            };
+            let (attempt, reason) = failure_projection(receipt);
             ("failed", "failed", attempt, reason)
         }
         Some("skipped") if publication.not_needed && publication.review_sha256.is_none() => (

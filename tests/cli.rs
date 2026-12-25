@@ -10368,6 +10368,10 @@ required = false
     let gate = || read("gate_outcome.json");
     let prepared = gate()?;
     let initial = read("finalized_outcome.json")?;
+    let summary = || -> Result<String> {
+        run(temp.path(), bin, &["summary", "--run-dir", path_str(&out)?])?;
+        Ok(fs::read_to_string(out.join("running-summary.md"))?)
+    };
     let shadow = |delivery: &str| -> Result<()> {
         let observed = read("finalized_outcome.json")?;
         assert_eq!(observed["review_result"], "findings");
@@ -10375,6 +10379,23 @@ required = false
         assert_eq!(observed["delivery_result"], delivery);
         assert_eq!(observed["ci_inputs_sha256"], initial["ci_inputs_sha256"]);
         assert_eq!(observed["revision"], prepared["revision"]);
+        let receipt = fs::read(review.join("finalization_sources.json"))?;
+        let retained = summary()?;
+        assert!(retained.contains("Shadow CI `NOT_PROVEN`"), "{retained}");
+        assert!(retained.contains("analysis `findings`"));
+        assert!(retained.contains(&format!("publication `{delivery}`")));
+        if delivery == "confirmed" {
+            let head = json_str_field(&prepared["revision"], "reviewed_commit")?;
+            assert!(retained.contains(&format!("Confirmed on PR head `{head}`")));
+        } else {
+            assert!(!retained.contains("Confirmed on PR head"));
+            if delivery == "failed" {
+                assert!(retained.contains("Posting was blocked before delivery"));
+            }
+        }
+        assert!(!retained.contains("Recorded evidence unavailable"));
+        assert_eq!(fs::read(review.join("finalization_sources.json"))?, receipt);
+        assert_eq!(read("finalized_outcome.json")?, observed);
         Ok(())
     };
     shadow("prepared")?;
@@ -10488,6 +10509,80 @@ required = false
     assert!(requests[4].contains(finding));
     let confirmed = gate()?;
     verify_code(&confirmed);
+    shadow("confirmed")?;
+    for name in [
+        "post-current.json",
+        "post-result.json",
+        "delivery-retry-decisions.json",
+        "finalization_sources.json",
+        "finalized_outcome.json",
+        "execution_accounting.json",
+    ] {
+        let path = review.join(name);
+        let original = fs::read(&path)?;
+        fs::write(&path, b"{}")?;
+        let untrusted = summary()?;
+        assert!(
+            untrusted.contains("Recorded evidence unavailable"),
+            "{name}"
+        );
+        assert!(!untrusted.contains("publication `confirmed`"), "{name}");
+        assert!(!untrusted.contains("Shadow CI `"), "{name}");
+        assert_eq!(fs::read(&path)?, b"{}");
+        fs::write(path, original)?;
+    }
+    // A receipt index is not evidence of submission by itself. Restore
+    // each case before testing another, including zero-comment reviews.
+    let manifest_path = review.join("finalization_sources.json");
+    let original_manifest = fs::read(&manifest_path)?;
+    for (name, field, value) in [
+        (
+            "delivery-transaction.json",
+            "state",
+            serde_json::json!("submitted"),
+        ),
+        (
+            "delivery-reconciliation.json",
+            "review_id",
+            serde_json::json!("99999"),
+        ),
+        (
+            "delivery-submit-review-payload.json",
+            "body",
+            serde_json::json!("another review"),
+        ),
+        (
+            "delivery-attempt.json",
+            "pull_number",
+            serde_json::json!(90001),
+        ),
+        ("pending-review-stdout.json", "id", serde_json::json!(0)),
+        ("post-stdout.json", "state", serde_json::json!("PENDING")),
+    ] {
+        use sha2::{Digest, Sha256};
+        let path = review.join(name);
+        let original = fs::read(&path)?;
+        let mut changed = read(name)?;
+        assert_ne!(changed[field], value);
+        changed[field] = value;
+        let bytes = serde_json::to_vec_pretty(&changed)?;
+        fs::write(&path, &bytes)?;
+        let mut manifest = read("finalization_sources.json")?;
+        let key = format!("review/{name}");
+        if manifest["delivery_sources"].get(&key).is_some() {
+            manifest["delivery_sources"][key] = format!("{:x}", Sha256::digest(&bytes)).into();
+            fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest)?)?;
+        }
+        let untrusted = summary()?;
+        assert!(
+            untrusted.contains("Recorded evidence unavailable"),
+            "{name}"
+        );
+        assert!(!untrusted.contains("publication `confirmed`"), "{name}");
+        assert!(!untrusted.contains("Shadow CI `"), "{name}");
+        fs::write(path, original)?;
+        fs::write(&manifest_path, &original_manifest)?;
+    }
     shadow("confirmed")?;
     let report = finalized_outcome::verify(&out, "reconcile-task-projections.py", true)?;
     let explicit = json_array_field(&report, "observations")?

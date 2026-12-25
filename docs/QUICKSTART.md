@@ -115,6 +115,32 @@ PR workflow. See the [GitHub security guidance](#security-references).
 
 ## 5. Diagnose and retain evidence before promotion
 
+For a current development packet, read `running-summary.md`. After a separate
+`post` command, refresh that file locally before interpreting delivery. Use the
+same reviewer build and the original packet directory.
+
+```bash
+ub-review summary --run-dir "$RUN_DIR"
+```
+
+This command reads retained evidence offline. It makes no model calls or
+GitHub writes. The reviewed revision is fixed. For a merge result, the
+recorded PR head receiving a comment can differ from the commit tested.
+Check both against the intended PR before acting.
+
+- **Shadow CI** reports the deterministic result. An unmet Required check
+  points into `review/finalized_outcome.json`. The compatibility gate still
+  controls enforcement. A green compatibility gate can coexist with
+  `NOT_PROVEN`.
+- **Publication** reports delivery separately. A prepared review still
+  needs confirmation. A confirmed post can coexist with missing code proof.
+  The payload and post metrics lower in the summary describe the original
+  run. `review/post-current.json` selects the receipt from a separate post.
+- If evidence is unavailable, recover the original inputs or run on a clean
+  checkout. When the remote result is uncertain, reconcile the existing
+  review and comment IDs before retrying. Rerendering cannot repair a receipt
+  or authorize a duplicate submission.
+
 | Symptom | Evidence to inspect | Safe response |
 | --- | --- | --- |
 | No review appears | Skip receipt, prepared payload, post result/error and delivery transaction, all bound to the current head | Expected quiet, artifact-only, and failed delivery are different states. Do not infer posting from preparation. |

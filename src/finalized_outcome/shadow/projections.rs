@@ -372,3 +372,99 @@ pub(super) fn delivery(
         receipt_sha256: hash,
     })
 }
+
+/// Only the marker selects a current receipt. A previous error may coexist
+/// with a success on retry, but neither receipt can be a non-regular file.
+/// Keep reporting read-only: never follow a review_json or diff_patch field.
+pub(super) fn check_retained_delivery(
+    root: &std::path::Path,
+    gate: &Value,
+    manifest: &Value,
+    posted: bool,
+) -> Result<()> {
+    let mut inputs = Sources::new(root);
+    for file in ["review/post-result.json", "review/post-error.json"] {
+        ensure!(!inputs.present(file)? || posted, "unselected post receipt");
+    }
+    if !posted {
+        for file in TRANSPORT {
+            ensure!(
+                !inputs.present(&format!("review/{file}"))?,
+                "unselected post transport"
+            );
+        }
+    }
+    if posted && gate["delivery_result"] == "failed" {
+        let marker = inputs.publication("review/post-current.json")?;
+        ensure!(
+            manifest["delivery_sources"]["review/post-current.json"]
+                == inputs.publication["review/post-current.json"],
+            "post marker changed"
+        );
+        if marker["receipt"]["file"] == "post-error.json" {
+            let error = inputs.publication("review/post-error.json")?;
+            let (attempt, reason) = crate::post_command::failure_projection(&error);
+            ensure!(
+                marker["receipt"]["sha256"] == inputs.publication["review/post-error.json"]
+                    && gate["delivery_attempt"] == attempt
+                    && gate["delivery_reason"] == reason
+                    && error["failure_tolerated"].is_boolean()
+                    && error["fail_on_post_error"].is_boolean()
+                    && error["fail_on_post_error"] != error["failure_tolerated"]
+                    && (reason != "missing_token" || error["token_present"] == false),
+                "unverified delivery error"
+            );
+        }
+    }
+    if gate["delivery_result"] != "confirmed" {
+        return Ok(());
+    }
+    let admission = inputs.json(super::ADMISSION)?;
+    let identity =
+        serde_json::from_value::<super::RevisionAdmission>(admission.clone())?.validate()?;
+    let intent = inputs.json("review/github-review.json")?;
+    let graph = inputs.json("review/claim_graph.json")?;
+    let receipt = inputs.publication("review/post-result.json")?;
+    let mut files = BTreeMap::from([("admission", admission)]);
+    for file in TRANSPORT {
+        let name = format!("review/{file}");
+        if inputs.present(&name)? {
+            files.insert(*file, inputs.publication(&name)?);
+        }
+    }
+    // Check all reopened sources against the exact packet just reduced.
+    for (group, digests) in [
+        ("run_sources", &inputs.run),
+        ("delivery_sources", &inputs.publication),
+    ] {
+        ensure!(
+            digests
+                .iter()
+                .all(|(path, sha)| manifest[group][path] == *sha),
+            "changed delivery inputs"
+        );
+    }
+    // Raw server echoes are additional corroboration outside the v1
+    // manifest. They cannot override a marker or replace a sealed record.
+    if receipt["response"]["delivery_confirmation"]["kind"] == "submitted_review" {
+        for file in ["pending-review-stdout.json", "post-stdout.json"] {
+            files.insert(file, inputs.publication(&format!("review/{file}"))?);
+        }
+        ensure!(
+            inputs.present("review/post-stderr.txt")?,
+            "missing post stderr"
+        );
+    }
+    if inputs.present("review/delivery-reply-payload.json")? {
+        files.insert("delivery-reply-payload.json", Value::Null);
+    }
+    let digest = inputs
+        .publication
+        .get("review/delivery-retry-decisions.json")
+        .ok_or_else(|| anyhow::anyhow!("missing delivery decisions"))?;
+    crate::github_delivery::recorded::Records {
+        identity: &identity,
+        files,
+    }
+    .check(gate, &receipt, intent, graph, digest)
+}

@@ -115,7 +115,68 @@ pub(crate) fn after_run(root: &Path, seal: Seal<'_>) {
     }
 }
 
+struct PacketOutcome {
+    gate: Value,
+    manifest: Vec<u8>,
+    outcome: Vec<u8>,
+}
+
 fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
+    let posted = seal.is_none();
+    let packet = reduce_packet(root, seal, posted)?;
+    sources::persist(root, MANIFEST, &packet.manifest)?;
+    sources::persist(root, OUTCOME, &packet.outcome)
+}
+
+pub(crate) struct RecordedOutcome {
+    pub(crate) result: Value,
+    pub(crate) publication_head: Option<String>,
+}
+
+/// Reconstruct a saved result without observing today's checkout, posting
+/// or writing a replacement receipt. A missing modern input cannot cause
+/// a downgrade to the pre-transaction interpretation of "posted".
+pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutcome>> {
+    let posted = sources::present(root, "review/post-current.json")?;
+    if !posted
+        && !sources::present(root, OUTCOME)?
+        && !sources::present(root, MANIFEST)?
+        && ![
+            "prepared_delivery",
+            "code_gate_result",
+            "delivery_result",
+            "delivery_attempt",
+            "delivery_reason",
+            "delivery_receipt_sha256",
+            "delivery_review_sha256",
+        ]
+        .iter()
+        .any(|key| gate.get(*key).is_some())
+        && (!sources::present(root, RESOLVED)?
+            || serde_json::from_slice::<Value>(&sources::read(root, RESOLVED)?)?
+                .get("shadow_outcome")
+                .is_none())
+    {
+        return Ok(None);
+    }
+    let packet = reduce_packet(root, None, posted)?;
+    ensure!(
+        packet.gate == *gate
+            && sources::read(root, MANIFEST)? == packet.manifest
+            && sources::read(root, OUTCOME)? == packet.outcome,
+        "saved finalization disagrees with its sources"
+    );
+    let manifest: Value = serde_json::from_slice(&packet.manifest)?;
+    projections::check_retained_delivery(root, gate, &manifest, posted)?;
+    Ok(Some(RecordedOutcome {
+        result: serde_json::from_slice(&packet.outcome)?,
+        publication_head: manifest["facts"]["delivery"]["pr_head_commit"]
+            .as_str()
+            .map(str::to_owned),
+    }))
+}
+
+fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<PacketOutcome> {
     let mut sources = Sources::new(root);
     let admission: RevisionAdmission = serde_json::from_slice(&sources.raw(ADMISSION)?)?;
     let identity = admission.validate()?;
@@ -267,7 +328,7 @@ fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
         &mut sources,
         &identity,
         &gate,
-        seal.is_none(),
+        posted,
         metrics["posting"] == "artifact-only",
     )?;
     let source_hash = digest(&publication_source(gate.clone())?)?;
@@ -333,6 +394,9 @@ fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
             );
         }
     }
-    sources::persist(root, MANIFEST, &serde_json::to_vec_pretty(&manifest)?)?;
-    sources::persist(root, OUTCOME, &bytes)
+    Ok(PacketOutcome {
+        gate,
+        manifest: serde_json::to_vec_pretty(&manifest)?,
+        outcome: bytes,
+    })
 }

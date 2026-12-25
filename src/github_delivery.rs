@@ -4,6 +4,8 @@
 //! reconciliation, head revalidation, submission, and receipts. Replies,
 //! retries, and body fallback are later delivery slices.
 
+pub(crate) mod recorded;
+
 use crate::delivery_transaction::{
     CleanupOutcome, DeliveryAction, DeliveryFailureStage, DeliveryLocation, DeliveryTransaction,
     DeliveryTransactionState, ObservedDelivery, PlannedDelivery, reconcile_deliveries,
