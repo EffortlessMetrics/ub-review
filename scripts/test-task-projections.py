@@ -462,7 +462,11 @@ class ShadowSources(unittest.TestCase):
                 self.assertFalse(marked(run * 2, err.replace(old, new)))
         self.assertFalse(marked(run * 2, err.replace(b"target/", b"other/", 1)))
         self.assertFalse(marked(run * 2, err + b" Doc-tests extra\n"))
-        for prefix in [b"running nested tests\n", b"running 184467440737095516160 tests\n"]:
+        for prefix in [b"running test\n", b"running tests\n"]:
+            with self.subTest(prefix=prefix):
+                self.assertEqual(marked(prefix + run * 2, err), marked(run * 2, err))
+        for prefix in [b"running  test\n", b"running  tests\n",
+                       b"running nested tests\n", b"running 184467440737095516160 tests\n"]:
             with self.subTest(prefix=prefix):
                 self.assertFalse(marked(prefix + run * 2, err))
         for bad in [run, run * 3, b"running 1 test\n" + run * 2, (run * 2).replace(b"1 passed", b"0 passed")]:

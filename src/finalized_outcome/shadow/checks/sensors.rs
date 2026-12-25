@@ -424,8 +424,18 @@ mod tests {
         ] {
             assert!(!witness(&status, COMMAND, &both, &broken), "{broken}");
         }
+        for message in ["running test", "running tests"] {
+            assert!(witness(
+                &status,
+                COMMAND,
+                &format!("{message}\n{both}"),
+                DIAGNOSTICS
+            ));
+        }
         for output in [
             PASSED.to_owned(),
+            format!("running  test\n{both}"),
+            format!("running  tests\n{both}"),
             both.repeat(2),
             format!("running 1 test\n{both}"),
             format!("running nested tests\n{both}"),

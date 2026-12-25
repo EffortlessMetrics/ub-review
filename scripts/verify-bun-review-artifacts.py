@@ -9966,9 +9966,9 @@ def cargo_cases_in_streams(
             if expected is not None:
                 return set()
             expected = int(start[1])
-        elif workspace_sensor and line.startswith("running ") and line.endswith((" test", " tests")):
-            # The producer treats a header-shaped line with a malformed
-            # count as an invalid report, even before the first harness.
+        elif workspace_sensor and line.startswith("running ") and line[8:].endswith((" test", " tests")):
+            # The two separators must be distinct. "running tests" is
+            # ordinary text. "running  tests" has a malformed count.
             return set()
         elif line.startswith("test result: "):
             result = re.fullmatch(
