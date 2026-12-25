@@ -99,13 +99,52 @@ using a fresh output directory is a safe automatic retry strategy.
    also stores the SHA-256 of the compact receipt JSON and the raw review hash.
    Repeating finalization of the same frozen inputs produces identical bytes.
 
+## Independent packet checks
+
+Run the three checkers from the same trusted scripts directory. Keep the
+publication entry point and its sibling core together with the packet and
+task verifiers. The packet never supplies executable checker code.
+
+```sh
+python3 scripts/reconcile-publication-boundaries.py "$RUN_DIR"
+python3 scripts/reconcile-task-projections.py "$RUN_DIR"
+python3 scripts/verify-bun-review-artifacts.py "$RUN_DIR"
+```
+
+The first two check consistency. A prepared review or a failed post can be
+internally consistent. The full verifier also checks whether the configured
+posting contract was met. It rejects an outstanding required post and
+strict post failures. For a current packet the marker selects the terminal
+receipt even when the older diagnostic remains. Legacy packets still need
+a single unambiguous receipt or a supported skip.
+
+A grouped transaction stores planned identities in canonical claim order.
+The transmitted comments and decisions retain review order. A reserved
+retry must account for the original physical comment IDs.
+An inline retry needs the completed transaction and reconciliation.
+A reserved reply needs its own receipt. An unreserved reply can instead
+match an existing comment on the selected source thread if there is no
+local write history. A missing reservation beside a retained write payload
+or receipt leaves the retry unresolved. Any independent
+summary still needs a submitted review. Missing or malformed current
+evidence leaves the delivery unresolved.
+
 ## Reproduction and limits
 
 ```sh
 cargo test --locked --bin ub-review -- post_command::publication_tests github_delivery::tests gate_truth::tests
-cargo test --locked --test cli -- run_and_post_keep_current_publication_separate_from_code action_exposes_publication
+cargo test --locked --test cli -- run_and_post_keep_current_publication_separate_from_code
+cargo test --locked --test public_metadata_contract
 cargo test --locked --test archive_advisory_run
+python3 scripts/test-publication-boundaries.py
+python3 scripts/test-publication-transaction-completeness.py
+python3 scripts/test-task-projections.py
+python3 scripts/verify-bun-review-artifacts.py --self-test
 ```
+
+The Action contract tests compile `action.yml` into their own test executable.
+Keeping that production input separate lets the broker compare the same
+compiled CLI test inputs on both sides of a delivery fix.
 
 The CLI test creates two local commits. A loopback provider returns an
 authored finding. The real command prepares a review, records strict and

@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 import contextlib
 import hashlib
+import importlib.util
 import io
 import json
 import math
@@ -11034,7 +11035,47 @@ def require_no_model_evidence_failures(review: dict) -> None:
         fail(f"missing_or_failed_model_evidence is not empty: {failures!r}")
 
 
+def current_post_report(root: pathlib.Path) -> dict | None:
+    """Load only the verifier's own sibling, never a module named by a packet."""
+    marker = root / "review/post-current.json"
+    gate = root / "review/gate_outcome.json"
+    result = root / "review/post-result.json"
+    if not (marker.exists() or marker.is_symlink() or gate.exists() or result.exists()):
+        return None
+    path = pathlib.Path(__file__).resolve().with_name("reconcile-publication-boundaries.py")
+    spec = importlib.util.spec_from_file_location("publication_boundaries", path)
+    if spec is None or spec.loader is None:
+        fail("publication verifier unavailable")
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    packet = checker.Packet(root)
+    if not (marker.exists() or marker.is_symlink() or checker.current_contract(
+            packet.load("review/gate_outcome.json"), packet.load("review/post-result.json"))):
+        if packet.input_unavailable:
+            fail("invalid post receipt or gate projection")
+        return None
+    report = checker.reconcile(root)
+    if report["status"] != "coherent":
+        codes = [item["code"] for item in report["issues"]]
+        fail(f"current publication evidence unresolved: {', '.join(codes[:4])}")
+    return report
+
+
 def require_post_receipt(root: pathlib.Path) -> None:
+    current = current_post_report(root)
+    if current is not None:
+        if current["delivery_state"] == "prepared" and effective_posting_engine(root) != "artifact":
+            fail("neither post-result.json nor post-error.json exists")
+        marker = root / "review/post-current.json"
+        if marker.is_file():
+            selected = load_json(marker)["receipt"]["file"]
+            if selected == "post-error.json":
+                receipt = load_json(root / "review/post-error.json")
+                if receipt.get("failure_tolerated") is not True:
+                    fail("post-error.json failure_tolerated is not true")
+                if receipt.get("review_json_valid") is not True or receipt.get("off_diff_comment_count") not in (None, 0):
+                    fail("post-error.json did not establish a valid review")
+        return
     post_result = root / "review/post-result.json"
     post_error = root / "review/post-error.json"
     if not post_result.exists() and not post_error.exists():
@@ -11220,6 +11261,13 @@ def require_reply_delivery_artifacts(root: pathlib.Path) -> None:
     graph_head = graph.get("head_sha")
     if not isinstance(graph_head, str) or not graph_head:
         fail("claim_graph.json head_sha is required for reply delivery receipts")
+    topic_heads = (graph_head,)
+    if (root / "review/post-current.json").is_file():
+        admission = load_json(root / "input/revision-admission.json")
+        graph_head = admission.get("pr_head_commit")
+        topic_heads = (graph_head,)
+        if admission.get("semantics") == "merge_result":
+            topic_heads += (admission.get("reviewed_commit_oid"), graph.get("head_sha"))
     topics = graph.get("topics")
     if not isinstance(topics, list):
         fail("claim_graph.json topics is required for reply delivery receipts")
@@ -11276,7 +11324,7 @@ def require_reply_delivery_artifacts(root: pathlib.Path) -> None:
         topic = topics_by_claim.get(claim_id)
         if not isinstance(topic, dict):
             fail(f"{label} claim is absent from claim_graph.json")
-        if topic.get("head_sha") != graph_head:
+        if topic.get("head_sha") not in topic_heads:
             fail(f"{label} claim graph topic is bound to another head")
         if topic.get("planned_action") != action:
             fail(f"{label} action does not match claim_graph.json")

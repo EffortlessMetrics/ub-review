@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
 """Fail-closed publication-boundary entrypoint over the retained core checker.
 
-The core implements the retained shadow publication comparison.
-This entrypoint adds the final completeness invariant found during exact-head
-source review: a successful terminal transaction must account for every
-prepared inline delivery. Retry/subset transactions remain unverifiable until
-#959 can join independently validated prior-confirmation evidence.
+The core compares each current post with its exact decision set, including
+comments confirmed before a retry. A legacy transaction lacks those witnesses
+and must still cover every prepared comment by itself.
 """
 from __future__ import annotations
 

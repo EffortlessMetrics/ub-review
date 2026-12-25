@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::process::Command;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 // Read only the Action's flat input metadata, before outputs/runs. This bounded
 // YAML scalar reader accepts the current one-line scalar schema, including
@@ -252,5 +252,90 @@ fn built_run_and_enable_help_preserve_options_and_distinguish_recommendation() -
     assert!(option(&enable, "model")?.contains("[default: minimax]"));
     assert!(option(&enable, "model")?.contains("not automatically model-off or artifact-only"));
     assert!(option(&enable, "inspect")?.contains("before writing"));
+    Ok(())
+}
+
+// These checks compile the Action itself into the test harness. Keep
+// that production input out of the run/post CLI regression binary.
+/// Pins source-install admission and, on Unix, executes the copied Action
+/// runner against valid, invalid, and stale lockfile fixtures.
+#[test]
+fn source_runner_requires_committed_regular_lockfile_before_locked_build() {
+    let action = include_str!("../action.yml");
+    assert!(
+        !action.contains("cargo generate-lockfile"),
+        "source mode must not mutate dependency resolution"
+    );
+
+    let missing = action.len();
+    let lockfile = action
+        .find("lockfile=\"$workdir/Cargo.lock\"")
+        .unwrap_or(missing);
+    let guard = action
+        .find("if [[ -L \"$lockfile\" || ! -f \"$lockfile\" ]]; then")
+        .unwrap_or(missing);
+    let build = action
+        .find("cargo build --manifest-path \"$workdir/Cargo.toml\" --locked --release --target-dir \"$cargo_target_dir\"")
+        .unwrap_or(missing);
+    assert_ne!(
+        lockfile, missing,
+        "source runner must name the copied Cargo.lock"
+    );
+    assert_ne!(
+        guard, missing,
+        "source runner must reject symlinked and non-regular lockfiles"
+    );
+    assert_ne!(
+        build, missing,
+        "source runner must execute one locked build"
+    );
+    assert!(
+        lockfile < guard && guard < build,
+        "lock admission must precede Cargo execution"
+    );
+    assert!(
+        action.contains("source install requires a committed regular Cargo.lock"),
+        "missing lockfile failure must be actionable"
+    );
+
+    #[cfg(unix)]
+    assert!(
+        Command::new("bash")
+            .arg("fixtures/action-source-lockfile/contract.sh")
+            .arg("action.yml")
+            .status()
+            .is_ok_and(|status| status.success()),
+        "source lockfile fixture failed"
+    );
+}
+
+#[test]
+fn action_exposes_publication_only_after_post_and_keeps_legacy_enforcement() -> Result<()> {
+    let action = include_str!("../action.yml");
+    let (_, run) = action
+        .split_once("- name: Build UB review packet")
+        .context("run step")?;
+    let (build, post) = run
+        .split_once("- name: Post grouped PR review")
+        .context("post step")?;
+    let (send, rest) = post
+        .split_once("- name: Publish gate result outputs")
+        .context("publication step")?;
+    let (publish, enforce) = rest
+        .split_once("- name: Enforce gate outcome")
+        .context("legacy gate step")?;
+    assert!(build.contains("steps.runner.outputs.bin") && build.contains("--posting"));
+    assert!(send.contains("inputs.posting == 'review'"));
+    assert!(send.contains("--review-json \"${{ inputs.out }}/review/github-review.json\""));
+    assert!(send.contains("--out \"${{ inputs.out }}/review\""));
+    assert!(send.contains("--fail-on-post-error"));
+    assert!(publish.contains("if: always()"));
+    assert!(publish.contains("read_field publication_result not_proven"));
+    assert!(publish.contains("steps.post_review.outcome"));
+    assert!(publish.contains("read_field delivery_result unknown"));
+    assert!(publish.contains("publication=not_proven"));
+    assert!(publish.contains("read_field conclusion missing"));
+    assert!(enforce.contains("gate-check") && enforce.contains("--gate-outcome"));
+    assert!(!enforce.contains("publication-result"));
     Ok(())
 }

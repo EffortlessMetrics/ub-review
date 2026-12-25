@@ -350,7 +350,7 @@ def gate_projection(packet: Packet, gate: Any, binding: dict[str, str] | None) -
         if gate.get("revision") != expected_revision:
             packet.issue("gate_revision_mismatch", path)
     publication = gate.get("publication_result")
-    if publication not in {"posted", "not_needed", "failed", "not_proven"}:
+    if publication not in ("posted", "not_needed", "failed", "not_proven"):
         packet.unavailable("invalid_gate_publication_result", path)
         return None
     return publication
@@ -365,10 +365,10 @@ def terminal_projection(packet: Packet, terminal: Any) -> dict[str, Any] | None:
     payload = terminal.get("review_payload_status")
     reviewer_value = terminal.get("reviewer_value_present")
     valid = True
-    if status not in TERMINAL_STATUSES:
+    if not isinstance(status, str) or status not in TERMINAL_STATUSES:
         packet.unavailable("invalid_terminal_status", path)
         valid = False
-    if payload not in {"prepared", *SKIP_STATUSES}:
+    if not isinstance(payload, str) or payload not in {"prepared", *SKIP_STATUSES}:
         packet.unavailable("invalid_terminal_payload_status", path)
         valid = False
     if type(reviewer_value) is not bool:
@@ -737,6 +737,483 @@ def valid_skip_post_result(packet: Packet, receipt: Any, skip: dict[str, Any]) -
     return True
 
 
+
+# The post command retains older diagnostics across retries. Only the current
+# marker selects a receipt. A legacy XOR is never a fallback for a broken marker.
+CURRENT_POST = "review/post-current.json"
+GATE = "review/gate_outcome.json"
+GRAPH = "review/claim_graph.json"
+ATTEMPT = "review/delivery-attempt.json"
+DECISIONS = "review/delivery-retry-decisions.json"
+RESULT = "review/post-result.json"
+ERROR = "review/post-error.json"
+
+
+def current_contract(gate: Any, result: Any) -> bool:
+    if isinstance(gate, dict) and any(key in gate for key in (
+        "prepared_delivery", "delivery_result", "delivery_attempt", "delivery_reason",
+        "code_gate_result", "delivery_receipt_sha256", "delivery_review_sha256",
+    )):
+        return True
+    return (isinstance(result, dict) and isinstance(result.get("response"), dict)
+            and "delivery_confirmation" in result["response"])
+
+
+class DeliveryMismatch(ValueError):
+    def __init__(self, artifact: str, code: str):
+        self.artifact = artifact
+        self.code = code
+        super().__init__(code)
+
+
+def require_delivery(condition: bool, artifact: str, code: str) -> None:
+    if not condition:
+        raise DeliveryMismatch(artifact, code)
+
+
+def exact(actual: Any, expected: Any) -> bool:
+    # Python otherwise accepts True as 1 and 0.0 as 0 in nested records.
+    return canonical(actual) == canonical(expected)
+
+
+def positive_id(value: Any) -> bool:
+    return ((type(value) is int or (isinstance(value, str)
+             and re.fullmatch(r"[1-9][0-9]{0,19}", value) is not None))
+            and 0 < int(value) < 2**64)
+
+
+def receipt_id(value: Any) -> bool:
+    return isinstance(value, str) and positive_id(value)
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def submitted_body(review: dict, payload: dict) -> tuple[str, bool]:
+    """Derive the review body still owed after confirming all inline surfaces."""
+    body, comments = payload["body"], payload["comments"]
+    if not comments:
+        return body, False
+    decision = "## Decision\n\n- Needs reviewer attention before upstream: findings remain.\n"
+    heading = "\n## Confirmed findings\n\n"
+    rendered = [decision, heading]
+    for row in review["comments"]:
+        sentence = public_comment_body({"body": row["body"]}).strip()
+        if not sentence.endswith((".", "!", "?")):
+            sentence += "."
+        rendered.append("- " + sentence.replace("|", "\\|") + "\n")
+    prefix = "".join(rendered)
+    if body.startswith(prefix):
+        rest = body[len(prefix):]
+        if rest and not rest.startswith("\n## "):
+            decision += heading
+        return decision + rest, not rest
+    # Non-rendered input can repeat full wire comments. Remove at most one
+    # complete, contiguous occurrence per confirmed comment. Leave all other
+    # text intact, including partial matches and independent summary findings.
+    for row in comments:
+        lines = body.splitlines()
+        match = row["body"].splitlines()
+        if not match:
+            continue
+        for i in range(len(lines) - len(match) + 1):
+            if (lines[i].strip().removeprefix("- ") == match[0]
+                    and lines[i + 1:i + len(match)] == match[1:]):
+                body = "\n".join(lines[:i] + lines[i + len(match):])
+                break
+    duplicate_only = all(line.strip() in ("", "## Findings", "## Confirmed findings")
+                         for line in body.splitlines())
+    return body, duplicate_only
+
+
+def post_failure(receipt: dict) -> tuple[str, str]:
+    stage, kind = receipt.get("failure_stage"), receipt.get("error_kind")
+    allowed = {
+        "preflight": ("missing_token", "invalid_repo", "missing_pull_number",
+                      "prepared_review_changed", "prepared_skip_changed",
+                      "invalid_publication_revision", "claim_revision_mismatch",
+                      "stale_head", "invalid_delivery_id", "previous_attempt_unresolved",
+                      "post_http_error", "post_failed", "remote_outcome_unknown"),
+        "payload_validation": ("invalid_review_payload",),
+        "network_post": ("post_http_error", "post_failed", "remote_outcome_unknown",
+                         "invalid_delivery_id", "body_unconfirmed", "stale_head",
+                         "receipt_persistence"),
+        "reconciliation": ("previous_attempt_unresolved", "body_unconfirmed", "invalid_delivery_id"),
+        "unknown": ("failed",),
+    }
+    require_delivery(receipt.get("status") == "failed" and kind in allowed.get(stage, ())
+                     and type(receipt.get("failure_tolerated")) is bool
+                     and receipt.get("fail_on_post_error") is not receipt["failure_tolerated"]
+                     and type(receipt.get("fail_on_post_error")) is bool,
+                     ERROR, "invalid_post_error_classification")
+    if kind == "missing_token":
+        require_delivery(receipt.get("token_present") is False, ERROR, "invalid_post_token_state")
+    attempt = {"preflight": "blocked", "payload_validation": "blocked",
+               "network_post": "attempted", "reconciliation": "not_attempted"}
+    if kind in ("invalid_repo", "missing_pull_number", "invalid_review_payload",
+                "post_http_error", "failed"):
+        kind = "post_failed"
+    return attempt.get(stage, "unknown"), kind
+
+
+class CurrentDelivery:
+    """Compare current post evidence without trusting gate projections or file order."""
+
+    def __init__(self, packet: Packet, admission: dict, binding: dict, gate: dict):
+        self.packet = packet
+        self.admission = admission
+        self.head = binding["pr_head_commit"]
+        self.revision = {k: binding[k] for k in ("digest", "semantics", "reviewed_commit")}
+        self.gate = gate
+
+    def load(self, path: str, shape: type = dict) -> Any:
+        data = self.packet.load(path, required=True)
+        require_delivery(isinstance(data, shape), path, "missing_or_invalid_delivery_record")
+        return data
+
+    def digest(self, path: str) -> str:
+        data = self.packet.read(path, required=True)
+        require_delivery(data is not None, path, "missing_delivery_bytes")
+        return sha256(data)
+
+    def projection(self, result: str, attempt: str, reason: str) -> str:
+        publication = {"confirmed": "posted", "not_needed": "not_needed",
+                       "failed": "failed"}.get(result, "not_proven")
+        code = self.gate.get("code_gate_result")
+        aggregate = "not_proven" if publication in ("failed", "not_proven") else code
+        expected = {"publication_result": publication, "delivery_result": result,
+                    "delivery_attempt": attempt, "delivery_reason": reason,
+                    "gate_result": aggregate, "revision": self.revision}
+        require_delivery(code in ("pass", "finding", "not_proven")
+                         and all(self.gate.get(k) == v for k, v in expected.items()),
+                         GATE, "delivery_projection_mismatch")
+        return result
+
+    def compare(self, terminal: dict, review: Any, skip: Any, marker: Any,
+                result: Any, error: Any) -> tuple[str, str]:
+        prepared = review is not None
+        path = "review/github-review.json" if prepared else "review/github-review-skip.json"
+        if prepared:
+            graph = self.load(GRAPH)
+            require_delivery(graph.get("schema") == "ub-review.claim_graph.v1"
+                             and graph.get("revision") == self.revision,
+                             GRAPH, "delivery_graph_revision_mismatch")
+            facts = prepared_review_facts(self.packet, review)
+            require_delivery(facts is not None and terminal["review_payload_status"] == "prepared"
+                             and exact(terminal["inline_comments"], facts["comment_count"]),
+                             path, "terminal_payload_mismatch")
+            initial = ("prepared", "not_attempted", "post_confirmation_unavailable")
+        else:
+            require_delivery(validate_skip_receipt(self.packet, skip) is not None
+                             and skip["review_payload_status"] == terminal["review_payload_status"]
+                             and skip["terminal_state"] == terminal["status"]
+                             and exact(skip["inline_comments"], terminal["inline_comments"])
+                             and exact(skip["summary_only_findings"], terminal["summary_only_findings"]),
+                             path, "terminal_skip_mismatch")
+            material = (terminal["inline_comments"], terminal["substantive_summary_only_findings"])
+            require_delivery(all(type(n) is int and n >= 0 for n in material),
+                             path, "invalid_terminal_finding_counts")
+            if terminal["status"] == "failed-to-review":
+                initial = ("unknown", "not_attempted", "post_confirmation_unavailable")
+            elif any(material):
+                initial = ("failed", "not_attempted", "public_value_withheld")
+            else:
+                initial = ("not_needed", "not_attempted", "public_value_not_needed")
+        snapshot = {"kind": initial[0], "sha256": self.digest(path)}
+        require_delivery(self.gate.get("prepared_delivery") == snapshot,
+                         GATE, "prepared_delivery_mismatch")
+        if marker is None:
+            require_delivery(CURRENT_POST not in self.packet.sources
+                             and result is None and error is None
+                             and "delivery_receipt_sha256" not in self.gate
+                             and "delivery_review_sha256" not in self.gate
+                             and all(self.packet.read(p) is None for p in (
+                                 ATTEMPT, DECISIONS, RESULT, ERROR, "review/delivery-transaction.json",
+                                 "review/github-review-post-payload.json", "review/delivery-reply-receipts.json",
+                                 "review/delivery-reconciliation.json", "review/delivery-receipts.json")),
+                             CURRENT_POST, "current_post_missing")
+            return initial[0], self.projection(*initial)
+        require_delivery(isinstance(marker, dict)
+                         and marker.get("schema") == "ub-review.current_post.v1"
+                         and marker.get("prepared_delivery") == snapshot
+                         and marker.get("revision") == self.revision
+                         and marker.get("publication_head") == self.head,
+                         CURRENT_POST, "current_post_subject_mismatch")
+        selected = marker.get("receipt")
+        require_delivery(isinstance(selected, dict)
+                         and selected.get("file") in ("post-error.json", "post-result.json"),
+                         CURRENT_POST, "current_post_unresolved")
+        failed = selected["file"] == "post-error.json"
+        receipt = error if failed else result
+        source = ERROR if failed else RESULT
+        require_delivery(isinstance(receipt, dict) and exact(receipt.get("schema_version"), 1)
+                         and selected.get("sha256") == self.digest(source),
+                         source, "current_post_receipt_mismatch")
+        # Rust hashes the compact serde_json::Value for the gate, but the
+        # marker names the persisted bytes. These are different commitments.
+        require_delivery(self.gate.get("delivery_receipt_sha256") == sha256(canonical(receipt)[:-1])
+                         and "delivery_review_sha256" in self.gate
+                         and self.gate["delivery_review_sha256"] == (snapshot["sha256"] if prepared else None),
+                         GATE, "current_post_digest_mismatch")
+        if not failed and not prepared:
+            require_delivery(exact(receipt, skip), RESULT, "skip_post_result_mismatch")
+            return initial[0], self.projection(*initial)
+        require_delivery(receipt.get("repo") == marker.get("repo")
+                         and exact(receipt.get("pull_number"), marker.get("pull_number")),
+                         source, "current_post_target_mismatch")
+        if failed:
+            return initial[0], self.projection("failed", *post_failure(receipt))
+        require_delivery(prepared, RESULT, "post_without_preparation")
+        attempt = self.confirm(review, facts, receipt)
+        return initial[0], self.projection("confirmed", attempt, "current_revision_confirmed")
+
+    def confirm(self, review: dict, facts: dict, receipt: dict) -> str:
+        payload, count = facts["payload"], facts["comment_count"]
+        metadata = {"review_event": facts["event"], "review_body_bytes": facts["body_bytes"],
+                    "review_comment_count": count, "comments": count, "off_diff_comment_count": 0}
+        repo, number = receipt.get("repo"), receipt.get("pull_number")
+        flags = ("repo_valid", "review_json_exists", "review_json_valid", "token_present", "payload_written")
+        require_delivery(receipt.get("status") == "ok" and facts["payload_verified"]
+                         and exact(self.load("review/github-review-post-payload.json"), payload)
+                         and all(receipt.get(k) is True for k in flags)
+                         and all(exact(receipt.get(k), v) for k, v in metadata.items())
+                         and isinstance(repo, str)
+                         and re.fullmatch(r"[\w.-]+/[\w.-]+", repo, re.ASCII) is not None
+                         and type(number) is int and positive_id(number)
+                         and type(receipt.get("http_status")) is int
+                         and 200 <= receipt["http_status"] < 300,
+                         RESULT, "post_success_payload_mismatch")
+        response = receipt["response"]
+        confirmation = response["delivery_confirmation"]
+        kind = confirmation.get("kind")
+        expected = {"kind": kind, "exact_head_sha": self.head, "planned_count": count,
+                    "confirmed_count": count, "decisions_sha256": self.digest(DECISIONS)}
+        require_delivery(kind in ("submitted_review", "reconciled_comments")
+                         and exact(confirmation, expected),
+                         RESULT, "delivery_confirmation_mismatch")
+        plan = self.plan(payload)
+        decisions = self.load(DECISIONS, list)
+        require_delivery(len(decisions) == count, DECISIONS, "delivery_decision_count_mismatch")
+        pending, replies, prior, seen = [], [], [], set()
+        for identity, row in zip(plan, decisions):
+            observation = row["observation"]
+            source, comment_id = observation["source"], observation["comment_id"]
+            new = "pending_review" if identity["action"] == "inline" else "new_reply"
+            require_delivery(exact(row["identity"], identity) and row["status"] == "confirmed_current_head"
+                             and source in ("current_comment", new) and receipt_id(comment_id)
+                             and comment_id != identity["source_thread_id"] and comment_id not in seen,
+                             DECISIONS, "delivery_decision_identity_mismatch")
+            seen.add(comment_id)
+            if source == "pending_review":
+                pending.append((identity, comment_id))
+            elif source == "new_reply":
+                replies.append((identity, comment_id))
+            else:
+                prior.append((identity, comment_id))
+        grouped = kind == "submitted_review"
+        attempted = grouped or bool(replies)
+        reserved = self.packet.read(ATTEMPT) is not None
+        if attempted or reserved:
+            self.reservation(payload, repo, number)
+        elif prior:
+            # A live reply can exist without any local attempt. A missing
+            # reservation beside retained write evidence is a broken retry,
+            # even if the decision now calls it a current comment.
+            local_writes = ("delivery-reply-receipts", "delivery-reply-payload",
+                            "delivery-transaction", "delivery-reconciliation", "delivery-receipts",
+                            "delivery-pending-review-payload", "delivery-submit-review-payload")
+            require_delivery(not any(self.packet.read(f"review/{name}.json") is not None
+                                     for name in local_writes), ATTEMPT, "missing_retry_reservation")
+        if prior:
+            self.prior_receipts(prior, reserved and not attempted)
+        if replies:
+            self.reply_receipts(replies)
+        body, accounted = submitted_body(review, payload)
+        if grouped:
+            require_delivery((not count or bool(pending)) and positive_id(response.get("id"))
+                             and response.get("state") in ("COMMENTED", "commented")
+                             and response.get("commit_id", self.head) == self.head
+                             and response.get("body", body) == body
+                             and receipt.get("post_stdout_written") is True
+                             and receipt.get("post_stderr_written") is True,
+                             RESULT, "invalid_current_review_submission")
+            self.grouped(payload, response, pending, body)
+        else:
+            # The comments endpoint cannot publish a separate summary. A retry
+            # may have confirmed every item without performing a new write.
+            expected_response = ({"state": "commented", "id": replies[-1][1]}
+                                 if replies else {"state": "already_delivered"})
+            require_delivery(bool(count) and not pending and accounted
+                             and exact(response, dict(expected_response, delivery_confirmation=confirmation)),
+                             RESULT, "unconfirmed_comments_or_body")
+        return "attempted" if attempted else "not_attempted"
+
+    def reservation(self, payload: dict, repo: str, number: int) -> None:
+        record = self.load(ATTEMPT)
+        api = record.get("api")
+        # The reservation hashes a Rust struct in declaration order (unlike
+        # the receipt's serde_json::Value). Rebuild it from the prepared review.
+        wire = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode()
+        expected = {"schema": "ub-review.delivery_attempt.v1", "api": api,
+                    "repo": repo, "pull_number": number, "exact_head_sha": self.head,
+                    "payload_digest": sha256(wire)}
+        require_delivery(isinstance(api, str) and re.fullmatch(r"https?://[^\s/?#@]+(?:/[^\s?#]*)?", api)
+                         and not api.endswith("/") and exact(record, expected),
+                         ATTEMPT, "delivery_attempt_mismatch")
+
+    def plan(self, payload: dict) -> list[dict]:
+        graph = self.load(GRAPH)
+        labels = {self.head}
+        if self.revision["semantics"] == "merge_result":
+            self.merge_binding(payload)
+            labels.update(("HEAD", self.revision["reviewed_commit"]))
+        require_delivery(graph.get("schema") == "ub-review.claim_graph.v1"
+                         and graph.get("revision") == self.revision
+                         and graph.get("head_sha") in labels and isinstance(graph.get("topics"), list),
+                         GRAPH, "delivery_graph_revision_mismatch")
+        # Only compiler-selected public topics may authorize a location.
+        # A private observation with the same anchor is not another delivery.
+        topics = {}
+        for topic in graph["topics"]:
+            if topic.get("delivery") != "inline-candidate":
+                continue
+            key = (topic["path"].strip().replace("\\", "/"), topic["anchor"])
+            require_delivery(topic.get("head_sha") in labels and type(key[1]) is int
+                             and key not in topics, GRAPH, "ambiguous_delivery_topic")
+            topics[key] = topic
+        plan, seen = [], set()
+        for comment in payload["comments"]:
+            path = comment["path"].strip().replace("\\", "/")
+            topic = topics.pop((path, comment["line"]), None)
+            require_delivery(topic is not None, GRAPH, "missing_delivery_topic")
+            claim, action = topic["claim_id"], topic["planned_action"]
+            parent = topic.get("planned_thread_id")
+            require_delivery(isinstance(claim, str) and claim and claim not in seen
+                             and comment["side"] in ("RIGHT", "LEFT")
+                             and ((action == "reply" and receipt_id(parent))
+                                  or (action == "inline" and parent is None)),
+                             GRAPH, "invalid_delivery_topic")
+            seen.add(claim)
+            plan.append({"claim_id": claim, "action": action, "source_thread_id": parent,
+                         "path": path, "line": comment["line"], "side": comment["side"],
+                         "exact_head_sha": self.head,
+                         "expected_body_digest": sha256(comment["body"].encode())})
+        return plan
+
+    def merge_binding(self, payload: dict) -> None:
+        path = "review/delivery-revision-binding.json"
+        link = self.load(path)
+        require_delivery(link.get("schema") == "ub-review.delivery_revision_binding.v1"
+                         and link.get("publication_head") == self.head
+                         and exact(link.get("admission"), self.admission),
+                         path, "delivery_revision_mismatch")
+        # revision_binding already parsed and normalized the canonical identity.
+        sides = dict(line.split("=", 1) for line in self.admission["identity_canonical"].splitlines()[1:])
+        for key, role in (("merge_object", "reviewed"), ("head_object", "head"), ("base_object", "base")):
+            obj = link[key]
+            require_delivery((obj["sha"], obj["tree"]["sha"]) == parse_pair(sides[role]),
+                             path, "delivery_object_mismatch")
+        parents = [p["sha"] for p in link["merge_object"]["parents"]]
+        paths = sorted({c["path"] for c in payload["comments"]})
+        require_delivery(parents == [link["base_object"]["sha"], self.head]
+                         and all(c["side"] == "RIGHT" for c in payload["comments"])
+                         and [a["path"] for a in link["anchors"]] == paths
+                         and all(valid_oid(a["blob"]) for a in link["anchors"]),
+                         path, "delivery_merge_anchor_mismatch")
+
+    def reply_receipts(self, replies: list[tuple[dict, str]]) -> None:
+        path = "review/delivery-reply-receipts.json"
+        recorded = self.load(path, list)
+        require_delivery(len(recorded) == len(replies), path, "reply_receipt_count_mismatch")
+        for row, (identity, comment_id) in zip(recorded, replies):
+            expected = dict(identity, schema="ub-review.reply_delivery_receipt.v1",
+                            confirmed_head_sha=self.head, comment_id=comment_id)
+            if "review_id" in row:
+                require_delivery(receipt_id(row["review_id"]), path, "invalid_reply_review_id")
+                expected["review_id"] = row["review_id"]
+            require_delivery(exact(row, expected), path, "reply_receipt_mismatch")
+
+    def prior_receipts(self, prior: list[tuple[dict, str]], reserved: bool) -> None:
+        # A write creates a fresh reservation. A previously reserved retry can
+        # only re-observe existing comments. It cannot send another request.
+        # For replies without an earlier reservation the producer can instead
+        # reconcile a unique live match on the exact source thread.
+        replies = [pair for pair in prior if pair[0]["action"] == "reply"]
+        if replies and reserved:
+            self.reply_receipts(replies)
+        inline = [pair for pair in prior if pair[0]["action"] == "inline"]
+        if not inline:
+            return
+        path = "review/delivery-reconciliation.json"
+        recon = self.load(path)
+        review_id = recon.get("review_id")
+        require_delivery(receipt_id(review_id), path, "missing_prior_delivery_review")
+        self.transaction(inline, review_id)
+
+    def transaction(self, pending: list[tuple[dict, str]], review_id: str) -> None:
+        tx_path = "review/delivery-transaction.json"
+        transaction = self.load(tx_path)
+        # DeliveryTransaction sorts by DeliveryIdentity. This revision is
+        # shared and claim IDs are unique. Decisions and the submitted
+        # payload must retain their original review order.
+        plan = sorted((item for item, _ in pending), key=lambda item: item["claim_id"])
+        require_delivery(transaction.get("schema") == DELIVERY_TRANSACTION_SCHEMA
+                         and transaction.get("state") == "receipts_persisted"
+                         and transaction.get("exact_head_sha") == self.head
+                         and transaction.get("failure") is None
+                         and transaction.get("cleanup") == {"status": "not_attempted"}
+                         and exact(transaction.get("planned"), plan),
+                         tx_path, "current_transaction_mismatch")
+        recon_path = "review/delivery-reconciliation.json"
+        recon = self.load(recon_path)
+        records = self.load("review/delivery-receipts.json", list)
+        expected = {"schema": "ub-review.delivery_reconciliation.v1", "review_id": review_id,
+                    "planned_count": len(plan), "observed_count": len(plan),
+                    "exact_head_sha": self.head, "receipts": records}
+        require_delivery(exact(recon, expected) and len(records) == len(plan),
+                         recon_path, "current_reconciliation_mismatch")
+        receipts = {key: dict(item, schema="ub-review.delivery_receipt.v1", comment_id=key,
+                              review_id=review_id, confirmed_head_sha=self.head)
+                    for item, key in pending}
+        require_delivery(all(exact(row, receipts.pop(row["comment_id"], None)) for row in records)
+                         and not receipts, recon_path, "current_delivery_receipt_mismatch")
+
+    def grouped(self, payload: dict, response: dict, pending: list[tuple[dict, str]], body: str) -> None:
+        review_id = str(response["id"])
+        self.transaction(pending, review_id)
+        plan = [item for item, _ in pending]
+        sent = self.load("review/delivery-pending-review-payload.json")
+        created = self.load("review/pending-review-stdout.json")
+        comments = {(c["path"].strip().replace("\\", "/"), c["line"]): c for c in payload["comments"]}
+        selected = [comments[(row["path"], row["line"])] for row in plan]
+        require_delivery(exact(sent, {"commit_id": self.head, "body": payload["body"], "comments": selected})
+                         and positive_id(created.get("id")) and str(created["id"]) == review_id
+                         and created.get("commit_id", self.head) == self.head
+                         and created.get("state", "PENDING") in ("PENDING", "pending"),
+                         "review/pending-review-stdout.json", "current_pending_review_mismatch")
+        listed_path = "review/delivery-pending-review-comments.json"
+        listed = self.load(listed_path, list)
+        remaining = {key: value for value, key in pending}
+        for row in listed:
+            item = remaining.pop(str(row.get("id")), None)
+            require_delivery(item is not None and positive_id(row.get("id"))
+                             and row.get("in_reply_to_id") is None
+                             and str(row.get("pull_request_review_id", review_id)) == review_id
+                             and row["commit_id"] == self.head
+                             and row["path"].strip().replace("\\", "/") == item["path"]
+                             and exact(row["line"], item["line"]) and row["side"] == item["side"]
+                             and sha256(row["body"].encode()) == item["expected_body_digest"],
+                             listed_path, "current_pending_comment_mismatch")
+        require_delivery(not remaining, listed_path, "missing_current_pending_comments")
+        submitted = self.load("review/delivery-submit-review-payload.json")
+        stdout = self.load("review/post-stdout.json")
+        bare = {k: v for k, v in response.items() if k != "delivery_confirmation"}
+        require_delivery(submitted == {"event": "COMMENT", "body": body}
+                         and exact(stdout, bare) and self.packet.read("review/post-stderr.txt", required=True) is not None,
+                         RESULT, "current_submission_mismatch")
+
+
 def reconcile(root: Path) -> dict[str, Any]:
     packet = Packet(root)
     admission = packet.load("input/revision-admission.json", required=True)
@@ -761,7 +1238,9 @@ def reconcile(root: Path) -> dict[str, Any]:
     delivery_state = "unverifiable"
 
     preparation_xor = review_present == skip_present
-    post_xor = result_present and error_present
+    marker = packet.load(CURRENT_POST)
+    current = current_contract(gate, result) or CURRENT_POST in packet.sources
+    post_xor = result_present and error_present and not current
     if preparation_xor:
         packet.issue("prepared_review_xor_violation", "review")
         if not review_present:
@@ -771,6 +1250,17 @@ def reconcile(root: Path) -> dict[str, Any]:
 
     if preparation_xor or post_xor:
         pass
+    elif current:
+        if binding is not None and publication is not None and terminal is not None:
+            try:
+                reader = CurrentDelivery(packet, admission, binding, gate)
+                preparation_state, delivery_state = reader.compare(
+                    terminal_value, review, skip_value, marker, result, error
+                )
+            except DeliveryMismatch as exc:
+                packet.issue(exc.code, exc.artifact)
+            except (AttributeError, IndexError, KeyError, OSError, RecursionError, TypeError, ValueError):
+                packet.unavailable("invalid_current_delivery_record", CURRENT_POST)
     elif review_present:
         prepared = prepared_review_facts(packet, review)
         if prepared is not None:

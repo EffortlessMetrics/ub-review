@@ -1021,6 +1021,7 @@ def delivery(packet: Packet, verifier: Any, binding: dict | None, admission: dic
                    ("model_mode", "inline_comments", "summary_only_findings"))):
         packet.issue("skip_receipt_mismatch", skip_path)
     publication = gate.get("publication_result")
+    marker = packet.load("review/post-current.json", dict)
     paths = {"delivery-transaction": dict, "delivery-reconciliation": dict, "delivery-receipts": list,
              "delivery-reply-receipts": list, "delivery-retry-decisions": list, "delivery-attempt": dict,
              "delivery-revision-binding": dict, "github-review-post-payload": dict}
@@ -1033,6 +1034,14 @@ def delivery(packet: Packet, verifier: Any, binding: dict | None, admission: dic
     reported_delivery = "unverifiable"
     if boundary:
         for source in boundary["source_artifacts"]:
+            # Include raw transport streams as well as structured projections.
+            # A second bounded read also detects differing input snapshots.
+            if source["path"] not in packet.raw:
+                try:
+                    packet.read(source["path"], required=True)
+                except (OSError, ValueError):
+                    packet.input_unavailable = True
+                    packet.issue("publication_input_invalid", source["path"])
             if source != packet.sources.get(source["path"]):
                 packet.issue("publication_source_mismatch", source["path"])
         if boundary["input_unavailable"]:
@@ -1060,9 +1069,12 @@ def delivery(packet: Packet, verifier: Any, binding: dict | None, admission: dic
                                "delivery_integrity")
     if publication == "posted":
         response = (post or {}).get("response")
+        # Only a coherent current comparison can discharge a reply-only
+        # transaction. It may have a comment ID or no new write at all.
+        legacy_id = (isinstance(response, dict) and response.get("id")
+                     and str(response["id"]) == (records["delivery-reconciliation"] or {}).get("review_id"))
         if (reported_delivery != "confirmed" or review.get("posting") == "artifact-only"
-                or not isinstance(response, dict) or not response.get("id")
-                or str(response["id"]) != (records["delivery-reconciliation"] or {}).get("review_id")):
+                or (marker is None and not legacy_id)):
             packet.issue("posted_without_confirmed_delivery", "review/post-result.json")
         if (binding or {}).get("semantics") == "merge_result":
             link = records["delivery-revision-binding"] or {}
@@ -1071,7 +1083,7 @@ def delivery(packet: Packet, verifier: Any, binding: dict | None, admission: dic
                     or not same(link.get("admission"), admission)):
                 packet.issue("delivery_revision_mismatch", "review/delivery-revision-binding.json")
     elif ((has_delivery and reported_delivery == "not_needed")
-          or (failure is not None and publication != "failed")
+          or (marker is None and failure is not None and publication != "failed")
           or (post is not None and skip is None and publication == "not_needed")):
         packet.issue("unexpected_delivery_evidence", review_path)
     if publication == "not_needed" and terminal.get("status") == "failed-to-review":

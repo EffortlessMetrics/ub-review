@@ -229,6 +229,297 @@ def post_error(root: Path, **changes: object) -> None:
     write_json(root, "review/post-error.json", receipt)
 
 
+
+class CurrentPostBoundaries(unittest.TestCase):
+    """Exercise the current command's two hashes and retry selection."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        identity = base_packet(self.root, prepared=True)
+        self.head = identity["pr_head_commit"]
+        self.gate = self.get("gate_outcome")
+        self.revision = self.gate["revision"]
+        self.put("terminal_state", dict(self.get("terminal_state"), inline_comments=0,
+                                        summary_only_findings=1, substantive_summary_only_findings=1))
+        self.put("claim_graph", {"schema": "ub-review.claim_graph.v1", "head_sha": "HEAD",
+                                 "revision": self.revision, "topics": []})
+        self.put("delivery-revision-binding", {
+            "schema": "ub-review.delivery_revision_binding.v1", "publication_head": self.head,
+            "admission": read_json(self.root, "input/revision-admission.json"),
+            "merge_object": {"sha": "5" * 40, "tree": {"sha": "6" * 40},
+                             "parents": [{"sha": "1" * 40}, {"sha": self.head}]},
+            "head_object": {"sha": self.head, "tree": {"sha": "4" * 40}},
+            "base_object": {"sha": "1" * 40, "tree": {"sha": "2" * 40}}, "anchors": [],
+        })
+        self.gate.update(code_gate_result="not_proven", gate_result="not_proven",
+                         delivery_result="confirmed", delivery_attempt="attempted",
+                         delivery_reason="current_revision_confirmed")
+        post_result(self.root, identity)
+        review = self.get("github-review")
+        self.reserve(review)
+        self.put("delivery-retry-decisions", [])
+        self.put("delivery-pending-review-payload", {"body": review["body"], "commit_id": self.head,
+                                                      "comments": []})
+        self.put("pending-review-stdout", {"id": 7, "state": "PENDING", "commit_id": self.head})
+        self.put("delivery-pending-review-comments", [])
+        self.put("delivery-submit-review-payload", {"body": review["body"], "event": "COMMENT"})
+        self.put("post-stdout", {"id": 7, "state": "commented"})
+        self.put("delivery-receipts", [])
+        self.put("delivery-reconciliation", {"schema": "ub-review.delivery_reconciliation.v1",
+                                             "review_id": "7", "exact_head_sha": self.head,
+                                             "planned_count": 0, "observed_count": 0, "receipts": []})
+        receipt = self.get("post-result")
+        receipt.update(off_diff_comment_count=0, response=self.get("post-stdout"))
+        self.put("post-result", receipt)
+        self.seal()
+
+    def get(self, name):
+        return read_json(self.root, f"review/{name}.json")
+
+    def put(self, name, value):
+        write_json(self.root, f"review/{name}.json", value)
+
+    def path(self, name):
+        return self.root / "review" / (name + ".json")
+
+    def digest(self, name):
+        return hashlib.sha256(self.path(name).read_bytes()).hexdigest()
+
+    def reserve(self, review):
+        wire = json.dumps({k: review[k] for k in ("event", "body", "comments")},
+                          separators=(",", ":")).encode()
+        self.put("delivery-attempt", {
+            "schema": "ub-review.delivery_attempt.v1", "api": "https://api.github.com",
+            "repo": "EffortlessMetrics/ub-review", "pull_number": 1, "exact_head_sha": self.head,
+            "payload_digest": hashlib.sha256(wire).hexdigest(),
+        })
+
+    def seal(self, source="post-result", kind="submitted_review"):
+        receipt = self.get(source)
+        if source == "post-result":
+            receipt["response"]["delivery_confirmation"] = {
+                "kind": kind, "exact_head_sha": self.head,
+                "planned_count": receipt["comments"], "confirmed_count": receipt["comments"],
+                "decisions_sha256": self.digest("delivery-retry-decisions"),
+            }
+            self.put(source, receipt)
+        # The raw receipt file has a trailing newline. The gate's compact
+        # serde_json::Value digest deliberately does not.
+        compact = json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
+        raw = self.digest("github-review")
+        self.gate.update(prepared_delivery={"kind": "prepared", "sha256": raw},
+                         delivery_review_sha256=raw, delivery_receipt_sha256=hashlib.sha256(compact).hexdigest())
+        self.put("gate_outcome", self.gate)
+        self.put("post-current", {
+            "schema": "ub-review.current_post.v1", "revision": self.revision,
+            "prepared_delivery": self.gate["prepared_delivery"], "publication_head": self.head,
+            "repo": receipt["repo"], "pull_number": receipt["pull_number"],
+            "receipt": {"file": source + ".json", "sha256": self.digest(source)},
+        })
+
+    def replay(self, state=None):
+        report = subject.reconcile(self.root)
+        if state is None:
+            self.assertNotEqual(report["status"], "coherent", report)
+        else:
+            self.assertEqual(report["status"], "coherent", report["issues"])
+            self.assertEqual(report["delivery_state"], state)
+        return report
+
+    def test_summary_only_replay_separates_gate_digest_from_current_bytes(self):
+        report = self.replay("confirmed")
+        self.assertEqual(self.replay("confirmed"), report)
+        self.assertEqual(self.get("gate_outcome")["gate_result"], "not_proven")
+        self.assertIn("review/post-stderr.txt", {r["path"] for r in report["source_artifacts"]})
+        self.put("gate_outcome", dict(self.gate, delivery_receipt_sha256=self.digest("post-result")))
+        self.replay()
+        self.put("gate_outcome", self.gate)
+        self.path("post-result").write_bytes(self.path("post-result").read_bytes() + b" ")
+        self.replay()
+
+    def test_merge_objects_and_exact_publication_head_are_required(self):
+        marker, link = self.get("post-current"), self.get("delivery-revision-binding")
+        self.put("post-current", dict(marker, publication_head=self.revision["reviewed_commit"]))
+        self.replay()
+        self.put("post-current", marker)
+        link["merge_object"]["parents"].reverse()
+        self.put("delivery-revision-binding", link)
+        self.replay()
+
+    def test_current_post_wins_in_both_retry_directions(self):
+        post_error(self.root, repo="EffortlessMetrics/ub-review", pull_number=1,
+                   failure_tolerated=True, fail_on_post_error=False, error_kind="remote_outcome_unknown")
+        self.replay("confirmed")
+        self.gate.update(delivery_result="failed", publication_result="failed",
+                         delivery_reason="remote_outcome_unknown")
+        self.seal("post-error")
+        self.replay("failed")
+        self.put("post-current", dict(self.get("post-current"), receipt=None))
+        self.replay()
+        self.path("post-current").unlink()
+        self.replay()
+
+    def test_corrupt_transport_cannot_confirm_even_with_rehashed_receipt(self):
+        original = self.get("post-result")
+        for key, value in (("id", True), ("id", "07"), ("id", 2**64),
+                           ("state", "PENDING"), ("commit_id", self.revision["reviewed_commit"])):
+            with self.subTest(key=key, value=value):
+                corrupted = dict(original["response"])
+                del corrupted["delivery_confirmation"]
+                corrupted[key] = value
+                self.put("post-stdout", corrupted)
+                self.put("post-result", dict(original, response=corrupted))
+                self.seal()
+                self.replay()
+        self.put("post-result", original)
+        self.put("post-stdout", {"id": 7, "state": "commented"})
+        self.seal()
+        self.replay("confirmed")
+        for name in ("claim_graph", "github-review-post-payload", "delivery-attempt",
+                     "delivery-transaction", "delivery-reconciliation", "delivery-retry-decisions",
+                     "delivery-pending-review-comments", "pending-review-stdout", "post-stdout",
+                     "delivery-submit-review-payload", "delivery-receipts", "post-current"):
+            with self.subTest(name=name):
+                data = self.path(name).read_bytes()
+                self.path(name).unlink()
+                self.replay()
+                self.path(name).write_bytes(data)
+
+    def prior_comment(self, action="reply"):
+        parent = "8" if action == "reply" else None
+        for name in ("delivery-attempt", "delivery-transaction", "delivery-reconciliation",
+                     "delivery-pending-review-comments", "pending-review-stdout", "post-stdout",
+                     "delivery-pending-review-payload", "delivery-submit-review-payload", "delivery-receipts"):
+            self.path(name).unlink()
+        (self.root / "review/post-stderr.txt").unlink()
+        self.put("terminal_state", dict(self.get("terminal_state"), inline_comments=1,
+                                        summary_only_findings=0, substantive_summary_only_findings=0))
+        self.put("claim_graph", dict(self.get("claim_graph"), topics=[{
+            "claim_id": "c", "head_sha": "HEAD", "path": "src/a.rs", "anchor": 4,
+            "delivery": "inline-candidate", "planned_action": action, "planned_thread_id": parent,
+        }]))
+        self.put("delivery-revision-binding", dict(self.get("delivery-revision-binding"),
+                                                   anchors=[{"path": "src/a.rs", "blob": "b" * 40}]))
+        identity = {"claim_id": "c", "path": "src/a.rs", "line": 4, "side": "RIGHT",
+                    "action": action, "exact_head_sha": self.head, "source_thread_id": parent,
+                    "expected_body_digest": hashlib.sha256(b"Fix the bound.").hexdigest()}
+        decision = {"identity": identity, "observation": {"source": "current_comment", "comment_id": "9"},
+                    "status": "confirmed_current_head"}
+        self.gate.update(delivery_attempt="not_attempted")
+        self.put("delivery-retry-decisions", [decision])
+        row = {"path": "src/a.rs", "line": 4, "side": "RIGHT", "body": "Fix the bound."}
+        review = {"event": "COMMENT", "body": "- Fix the bound.\n", "comments": [row]}
+        self.put("github-review", review)
+        self.put("github-review-post-payload", review)
+        self.put("post-result", dict(self.get("post-result"), comments=1, review_comment_count=1,
+                                     review_body_bytes=len(review["body"]), post_stdout_written=False,
+                                     post_stderr_written=False, response={"state": "already_delivered"}))
+        self.seal(kind="reconciled_comments")
+        return review, decision
+
+    def test_prior_comment_can_confirm_without_a_new_write_but_cannot_cover_a_summary(self):
+        _, decision = self.prior_comment()
+        self.replay("confirmed")
+        self.put("delivery-retry-decisions", [dict(decision, identity=dict(decision["identity"], source_thread_id="99"))])
+        self.seal(kind="reconciled_comments")
+        self.replay()
+        self.put("delivery-retry-decisions", [decision])
+        review = dict(self.get("github-review"))
+        review["body"] += "\n## Other\n\n- Independent concern\n"
+        self.put("github-review", review)
+        self.put("github-review-post-payload", review)
+        self.put("post-result", dict(self.get("post-result"), review_body_bytes=len(review["body"])))
+        self.seal(kind="reconciled_comments")
+        self.replay()
+
+    def test_reserved_reply_retry_needs_the_actual_receipt_even_without_a_parent_review(self):
+        review, decision = self.prior_comment()
+        self.reserve(review)
+        self.replay()
+        record = dict(decision["identity"], schema="ub-review.reply_delivery_receipt.v1",
+                      confirmed_head_sha=self.head, comment_id="9")
+        self.put("delivery-reply-receipts", [record])
+        self.replay("confirmed")
+        for change in ({"review_id": "0007"}, {"comment_id": "10"}, {"source_thread_id": "17"}):
+            with self.subTest(change=change):
+                self.put("delivery-reply-receipts", [dict(record, **change)])
+                self.replay()
+        self.put("delivery-reply-receipts", [dict(record, review_id="7")])
+        self.replay("confirmed")
+        decision["observation"]["comment_id"] = "10"
+        self.put("delivery-retry-decisions", [decision])
+        self.seal(kind="reconciled_comments")
+        self.replay()
+
+    def test_lost_reservation_cannot_turn_retained_writes_into_manual_matches(self):
+        _, decision = self.prior_comment()
+        self.replay("confirmed")
+        receipt = dict(decision["identity"], schema="ub-review.reply_delivery_receipt.v1",
+                       confirmed_head_sha=self.head, comment_id="10")
+        for name, data in (("delivery-reply-receipts", [receipt]),
+                           ("delivery-reply-receipts", [dict(receipt, comment_id="9")]),
+                           ("delivery-reply-payload", {"body": "Fix the bound.", "in_reply_to": 8})):
+            with self.subTest(name=name, data=data):
+                self.put(name, data)
+                self.replay()
+                self.path(name).unlink()
+        self.replay("confirmed")
+
+    def test_only_the_transaction_reorders_planned_deliveries_by_identity(self):
+        _, decision = self.prior_comment("inline")
+        supplied = [(dict(decision["identity"], claim_id="z"), "456"),
+                    (dict(decision["identity"], claim_id="a", line=5), "457")]
+        expected = [supplied[1][0], supplied[0][0]]
+        tx = {"schema": "ub-review.delivery_transaction.v1", "state": "receipts_persisted",
+              "exact_head_sha": self.head, "planned": expected, "cleanup": {"status": "not_attempted"}}
+        receipts = [dict(item, schema="ub-review.delivery_receipt.v1", confirmed_head_sha=self.head,
+                         comment_id=physical, review_id="7") for item, physical in reversed(supplied)]
+        self.put("delivery-receipts", receipts)
+        self.put("delivery-reconciliation", {"schema": "ub-review.delivery_reconciliation.v1",
+                                             "review_id": "7", "exact_head_sha": self.head,
+                                             "planned_count": 2, "observed_count": 2, "receipts": receipts})
+
+        def check():
+            reader = subject.CurrentDelivery(subject.Packet(self.root), {},
+                                             dict(self.revision, pr_head_commit=self.head), self.gate)
+            reader.transaction(supplied, "7")
+
+        self.put("delivery-transaction", tx)
+        check()
+        self.assertEqual([row["claim_id"] for row, _ in supplied], ["z", "a"])
+        self.put("delivery-transaction", dict(tx, planned=list(reversed(expected))))
+        with self.assertRaises(subject.DeliveryMismatch):
+            check()
+        self.put("delivery-transaction", tx)
+        supplied[1] = (supplied[1][0], "458")
+        with self.assertRaises(subject.DeliveryMismatch):
+            check()
+
+    def test_inline_retry_needs_the_completed_transaction_and_the_same_physical_comment(self):
+        review, decision = self.prior_comment("inline")
+        self.reserve(review)
+        identity = decision["identity"]
+        tx = {"schema": "ub-review.delivery_transaction.v1", "state": "receipts_persisted",
+              "exact_head_sha": self.head, "planned": [identity], "cleanup": {"status": "not_attempted"}}
+        receipts = [dict(identity, schema="ub-review.delivery_receipt.v1", confirmed_head_sha=self.head,
+                         comment_id="9", review_id="7")]
+        self.put("delivery-receipts", receipts)
+        self.put("delivery-reconciliation", {"schema": "ub-review.delivery_reconciliation.v1",
+                                             "review_id": "7", "exact_head_sha": self.head,
+                                             "planned_count": 1, "observed_count": 1, "receipts": receipts})
+        self.replay()
+        self.put("delivery-transaction", dict(tx, state="submitted"))
+        self.replay()
+        self.put("delivery-transaction", tx)
+        self.replay("confirmed")
+        decision["observation"]["comment_id"] = "10"
+        self.put("delivery-retry-decisions", [decision])
+        self.seal(kind="reconciled_comments")
+        self.replay()
+
+
 class PublicationBoundaries(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory()
