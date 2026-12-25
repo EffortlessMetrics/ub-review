@@ -9642,7 +9642,7 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
     # restriction to a single explicit changed root applies only to the
     # fallback transplant, never to matching compiled inputs.
     target = next((name for name, _ in sorted(cases[0])
-                   if name.endswith(".rs") and not name.startswith(("unittests ", "Doc-tests "))), None)
+                   if not name.startswith(("unittests ", "Doc-tests "))), None)
     if not target or len(commands) != 2:
         if marked:
             fail("cargo test inputs do not name the observed comparison")
@@ -9747,6 +9747,8 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                            if s.lstrip().startswith("Running ") and not s.lstrip().startswith("Running unittests ")]
             except UnicodeDecodeError:
                 fail("invalid cargo executable stream")
+            if not re.fullmatch("tests/[A-Za-z0-9_-]+[.]rs", target):
+                fail("unsupported cargo executable target")
             name = target[6:-3]
             exe = rf"target/debug/deps/(?:{re.escape(name)}|{re.escape(name.replace('-', '_'))})-[a-fA-F0-9]{{16}}"
             if len(running) != 1 or not re.fullmatch(rf"Running {re.escape(target)} \({exe}(?:\.exe)?\)\r?", running[0]):
@@ -12151,6 +12153,13 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
     write_self_test_json(admission / "revision-admission.json", {"identity_canonical": canonical, "worktree_dirty": False})
     check = lambda: require_proof_receipt_schema(root, current)
     expect_self_test_failure("stripped comparison", "comparison inputs missing", check)
+    for directory in (head, base):
+        stream = directory / "stderr.txt"
+        stream.write_bytes(stream.read_bytes().replace(b"tests/api.rs", b"tests/api.rust"))
+    expect_self_test_failure("custom test source", "comparison inputs missing", check)
+    for directory in (head, base):
+        stream = directory / "stderr.txt"
+        stream.write_bytes(stream.read_bytes().replace(b"tests/api.rust", b"tests/api.rs"))
     patch = base / "base-plus-tests.patch"
     patch.write_bytes(b"diff --git a/tests/api.rs b/tests/api.rs\n")
     selection = {

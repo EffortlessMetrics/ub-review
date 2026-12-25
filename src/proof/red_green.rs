@@ -69,9 +69,9 @@ impl CargoWitness {
             return None;
         };
         cases.iter().map(|(path, _)| path.as_str()).find(|path| {
-            path.ends_with(".rs")
-                && !path.starts_with("unittests ")
-                && !path.starts_with("Doc-tests ")
+            // Cargo accepts custom test paths with arbitrary extensions.
+            // Unsupported binaries still need a witness and cannot earn credit.
+            !path.starts_with("unittests ") && !path.starts_with("Doc-tests ")
         })
     }
 
@@ -972,6 +972,21 @@ mod tests {
             required: false,
             requested_by: vec!["tests".to_owned()],
             request_ids: vec!["proof-rust-001".to_owned()],
+        }
+    }
+
+    #[test]
+    fn cargo_only_exempts_explicit_unit_and_doc_harnesses_from_input_comparison() {
+        for (label, required) in [
+            ("unittests src/lib.rs", false),
+            ("Doc-tests example", false),
+            ("tests/boundary.rust", true),
+            ("tests/boundary", true),
+            ("qa/test.case", true),
+            ("packages/core/tests/api.rs", true),
+        ] {
+            let cases = CargoWitness::Cases(BTreeSet::from([(label.to_owned(), "ok".to_owned())]));
+            assert_eq!(cases.integration_root(), required.then_some(label));
         }
     }
 
