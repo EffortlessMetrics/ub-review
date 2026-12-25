@@ -45,19 +45,8 @@ fn production_roots(root: &Path, tree: &str) -> Result<ProductionRoots> {
             "src/lib.rs",
             "src/main.rs",
             "src/bin",
-            "build.rs",
         ],
     )?;
-    // Generated inputs and a package build script require a separate
-    // compiler witness. They must not silently disappear from this check.
-    ensure!(
-        package
-            .get("build")
-            .is_none_or(|v| v.as_bool() == Some(false))
-            && (!files.split_terminator('\0').any(|p| p == "build.rs")
-                || package.get("build").is_some()),
-        "unsupported Cargo build script"
-    );
     let mut roots = ProductionRoots::default();
     let automatic = |key: &str| package.get(key).and_then(toml::Value::as_bool) != Some(false);
     for path in files.split_terminator('\0') {
@@ -99,6 +88,70 @@ fn production_roots(root: &Path, tree: &str) -> Result<ProductionRoots> {
         }
     }
     Ok(roots)
+}
+
+// rustc dep-info does not include Cargo's feature and target selection.
+// Locate package manifests from the pinned tree, not a possibly refreshed
+// index. A path dependency under fixtures/ or tests/ is still production.
+fn bind_manifests(
+    root: &Path,
+    tree: &str,
+    sources: &BTreeSet<String>,
+    inputs: &mut Inputs,
+) -> Result<()> {
+    let mut candidates = BTreeSet::new();
+    for source in sources {
+        for parent in Path::new(source).ancestors().skip(1) {
+            for name in ["Cargo.toml", "build.rs"] {
+                candidates.insert(parent.join(name));
+            }
+        }
+    }
+    let candidates: Vec<_> = candidates.into_iter().collect();
+    let mut tracked = BTreeSet::new();
+    for paths in candidates.chunks(64) {
+        let mut args = vec![
+            "--literal-pathspecs",
+            "ls-tree",
+            "-z",
+            "--name-only",
+            tree,
+            "--",
+        ];
+        for path in paths {
+            args.push(path.to_str().context("non-UTF8 manifest path")?);
+        }
+        let files = git_text_owned(root, &args)?;
+        tracked.extend(files.split_terminator('\0').map(str::to_owned));
+    }
+    ensure!(tracked.contains("Cargo.toml"), "missing root manifest");
+    let mut bytes = 0_u64;
+    for name in tracked
+        .iter()
+        .filter(|name| Path::new(name).ends_with("Cargo.toml"))
+    {
+        let path = regular_path(root, name)?;
+        let file = root.join(&path);
+        bytes = bytes.saturating_add(file.metadata()?.len());
+        ensure!(bytes <= 4 * 1024 * 1024, "large local Cargo manifests");
+        let manifest: toml::Value = toml::from_str(&fs::read_to_string(&file)?)?;
+        if let Some(package) = manifest.get("package") {
+            let script = path.with_file_name("build.rs");
+            // Build scripts can read unlisted files. A disabled script is
+            // harmless, but a generated compiler input needs its own proof.
+            ensure!(
+                match package.get("build") {
+                    Some(value) => value.as_bool() == Some(false),
+                    None =>
+                        !tracked.contains(script.to_str().context("invalid build script path")?)
+                            && !root.join(script).try_exists()?,
+                },
+                "unsupported Cargo build script"
+            );
+        }
+        inputs.insert(name.clone(), String::new());
+    }
+    Ok(())
 }
 
 pub(super) fn collect(root: &Path, tree: &str) -> Result<Inputs> {
@@ -146,6 +199,7 @@ pub(super) fn collect(root: &Path, tree: &str) -> Result<Inputs> {
         expected.witnessed(&found),
         "missing Cargo production dependency evidence"
     );
+    bind_manifests(&root, tree, &found, &mut production)?;
     verify_blobs(&root, tree, &mut production)?;
     Ok(production)
 }
@@ -185,12 +239,61 @@ pub(super) fn transplant(root: &Path, tree: &str, selection: &[u8]) -> Result<BT
         })
         .collect::<Result<_>>()?;
     ensure!(actual == selected, "unaccounted Cargo test transplant");
+    // Also refuse newly introduced or removed packages, including those
+    // whose explicit target path lies outside their package directory.
+    ensure!(
+        !actual
+            .iter()
+            .any(|path| Path::new(path).ends_with("Cargo.toml")),
+        "test transplant changes Cargo package selection"
+    );
     Ok(actual)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_dependencies_bind_their_selection_and_refuse_unobserved_build_inputs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git_text_owned(root, &["init", "-q"])?;
+        fs::create_dir_all(root.join("fixtures/helper/src"))?;
+        fs::write(root.join("Cargo.toml"), "[package]\nname='example'\n")?;
+        let name = "fixtures/helper/Cargo.toml";
+        let script = root.join("fixtures/helper/build.rs");
+        let sources = BTreeSet::from(["fixtures/helper/src/lib.rs".to_owned()]);
+        let read = || -> Result<Inputs> {
+            git_text_owned(root, &["add", "fixtures", "Cargo.toml"])?;
+            let tree = git_text_owned(root, &["write-tree"])?;
+            let mut inputs = Inputs::new();
+            bind_manifests(root, tree.trim(), &sources, &mut inputs)?;
+            verify_blobs(root, tree.trim(), &mut inputs)?;
+            Ok(inputs)
+        };
+        fs::write(root.join(name), "[package]\nname='helper'\n")?;
+        let before = read()?;
+        assert!(before.contains_key("Cargo.toml"));
+        fs::write(
+            root.join(name),
+            "[package]\nname='helper'\n[features]\ndefault=['low']\nlow=[]\n",
+        )?;
+        let after = read()?;
+        assert!(after.contains_key(name));
+        assert_ne!(before[name], after[name]);
+        fs::write(&script, "fn main() {}")?;
+        assert!(read().is_err());
+        fs::write(root.join(name), "[package]\nname='helper'\nbuild=false\n")?;
+        read()?;
+        fs::remove_file(script)?;
+        fs::write(
+            root.join(name),
+            "[package]\nname='helper'\nbuild='generate.rs'\n",
+        )?;
+        assert!(read().is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_feature_gated_binary_counts_only_when_it_was_compiled() -> Result<()> {

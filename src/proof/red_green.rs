@@ -1294,6 +1294,7 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
                 assert!(receipt.reason.contains("pre-command tree"), "{receipt:?}");
                 return Ok(());
             }
+            assert!(row["production_inputs"]["Cargo.toml"].is_string());
             for stream in ["stdout", "stderr"] {
                 let path = out
                     .path()

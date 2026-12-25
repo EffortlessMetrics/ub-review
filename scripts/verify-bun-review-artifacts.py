@@ -9760,7 +9760,7 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
             if not isinstance(values, dict) or target not in values:
                 fail("cargo comparison omits the selected test")
             compiled = record["production_inputs"]
-            if (not isinstance(compiled, dict) or not compiled
+            if (not isinstance(compiled, dict) or "Cargo.toml" not in compiled
                     or not any(path.startswith("src/") and path.endswith(".rs") for path in compiled)):
                 fail("missing cargo production inputs")
             production.update(compiled)
@@ -9797,6 +9797,8 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                         or any(not p or any(part in ("", ".", "..", ".git") for part in p.split("/"))
                                or "\\" in p or "\x00" in p for p in applied)):
                     fail("unaccounted cargo test transplant")
+                if any(p.rsplit("/", 1)[-1] == "Cargo.toml" for p in applied):
+                    fail("cargo comparison transplants a package manifest")
                 transplanted.update(applied)
             patch_path = directory + "base-plus-tests.patch"
             if "patch_sha256" in selection:
@@ -12201,7 +12203,7 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
                 row["selection_sha256"] = anchor
             if values is not None:
                 row["tree"] = ("d" if directory == head else "e") * 40
-                row["production_inputs"] = {"src/lib.rs": "2" * 40}
+                row["production_inputs"] = {"src/lib.rs": "2" * 40, "Cargo.toml": "3" * 40}
                 if directory == base:
                     row["transplanted_paths"] = sorted(
                         f["path"] for f in decision["files"] if f["mode"] != "excluded")
@@ -12218,9 +12220,15 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
         commands[index]["cargo_test_inputs_sha256"] = write(path, value)
         require_proof_receipt_schema(root, missing)
         expect_self_test_failure("production fixture in patch", "matching completed cases", check)
+        del value["production_inputs"]["Cargo.toml"]
+        commands[index]["cargo_test_inputs_sha256"] = write(path, value)
+        expect_self_test_failure("missing package manifest", "missing cargo production inputs", check)
         del value["production_inputs"]
         commands[index]["cargo_test_inputs_sha256"] = write(path, value)
         expect_self_test_failure("missing production evidence", "target or shape", check)
+    files = selection["files"] + [{"mode": "whole-file", "path": "fixtures/helper/Cargo.toml"}]
+    bind(original, original, dict(selection, files=files))
+    expect_self_test_failure("manifest in test transplant", "transplants a package manifest", check)
     bind(original, original)
     path = base / "cargo-test-inputs.json"
     commands[1]["cargo_test_inputs_sha256"] = write(path, dict(json.loads(path.read_bytes()), transplanted_paths=[]))
