@@ -92,7 +92,10 @@ impl CargoWitness {
             return self.only_harness(target);
         }
         let harness = format!("unittests {file}");
-        self.only_harness(&harness) && cases.contains(&(harness, name.to_owned()))
+        // A broad filter could also pass a control that calls the new
+        // function. If only the baseline aliases #[test], a failure of
+        // that control would otherwise count as a matching case.
+        cases.len() == 1 && cases.contains(&(harness, name.to_owned()))
     }
 
     /// Only an observed, single root integration harness permits limiting

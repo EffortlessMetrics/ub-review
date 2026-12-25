@@ -11183,6 +11183,15 @@ required = true
 
 #[test]
 fn a_shadowed_test_attribute_cannot_supply_the_baseline_fix() -> Result<()> {
+    check_shadowed_test(false)
+}
+
+#[test]
+fn an_overlapping_case_cannot_replace_a_missing_inserted_baseline_test() -> Result<()> {
+    check_shadowed_test(true)
+}
+
+fn check_shadowed_test(only_on_base: bool) -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
@@ -11215,13 +11224,16 @@ mod fallback {
 
 mod checks {
     #[test]
-    fn selected() { super::ordinary(); }
+    fn ordinary_control() { super::ordinary(); }
 }
 "#;
-    let head = base.replace("    42", "    43").replace(
+    let mut head = base.replace("    42", "    43").replace(
         "\nmod checks {",
         "\n#[test]\nfn ordinary() {\n    assert_eq!(answer(), 43);\n}\n\nmod checks {",
     );
+    if only_on_base {
+        head = head.replace("use shadow::identity as test;\n", "");
+    }
     for (label, source) in [("fallback", base), ("override", head.as_str())] {
         write_file(&repo.join("src/lib.rs"), source)?;
         run(&repo, "git", &["add", "."])?;
@@ -11238,7 +11250,7 @@ ledger = ""
 id = "ordinary"
 languages = ["rust"]
 diff_classes = ["all"]
-command = "cargo test --locked --offline --lib selected"
+command = "cargo test --locked --offline --lib ordinary"
 reason = "Observe the selected test without replacing its implementation"
 cost = "focused-test"
 timeout_sec = 60
@@ -11250,6 +11262,16 @@ required = true
     let proof = read_json(&out.join("review/proof_receipts.json"))?;
     let row = &proof[0];
     assert_eq!(row["commands"][0]["exit_code"], 0, "{row}");
+    let passed = fs::read_to_string(out.join(json_str_field(&row["commands"][0], "stdout")?))?;
+    assert!(
+        passed.contains("test checks::ordinary_control ... ok"),
+        "{passed}"
+    );
+    assert_eq!(passed.contains("test ordinary ... ok"), only_on_base);
+    if row["result"] == "discriminating" {
+        let failed = fs::read_to_string(out.join(json_str_field(&row["commands"][1], "stdout")?))?;
+        anyhow::bail!("credited an unrelated baseline case {failed}");
+    }
     assert_eq!(row["result"], "base_patch_failed", "{row}");
     assert_eq!(row["commands"][1]["status"], "skipped");
     let id = json_str_field(row, "id")?;
