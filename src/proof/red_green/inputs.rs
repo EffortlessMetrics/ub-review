@@ -281,8 +281,8 @@ pub(super) fn capture(
         let tree = tree.context("pre-command tree unavailable")?;
         let diagnostic_bytes = read_stream(stderr)?;
         let stdout_bytes = read_stream(&stderr.with_file_name("stdout.txt"))?;
-        let harness = collect(root, target, std::str::from_utf8(&diagnostic_bytes)?, tree)?;
-        let production = production::collect(root, tree)?;
+        let mut harness = collect(root, target, std::str::from_utf8(&diagnostic_bytes)?, tree)?;
+        let production = production::collect(root, tree, &mut harness)?;
         let transplant = if let Some(selection) = &selection {
             let actual = production::transplant(root, tree, selection)?;
             record["transplanted_paths"] = serde_json::to_value(&actual)?;
@@ -457,7 +457,7 @@ mod tests {
         let head = capture(&root, target, &stderr, tree)?;
         assert_eq!(
             head.harness.keys().map(String::as_str).collect::<Vec<_>>(),
-            ["docs/limit.txt", "src/helper.rs", target]
+            ["Cargo.toml", "docs/limit.txt", "src/helper.rs", target]
         );
         let recorded = fs::read_to_string(out.path().join("cargo-test-inputs.json"))?;
         assert!(!recorded.contains("private") && !recorded.contains(&*root.to_string_lossy()));
@@ -489,7 +489,23 @@ mod tests {
                     .display()
             ),
         )?;
-        let with_dependency = capture(&root, target, &stderr, tree)?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        fs::write(
+            root.join("tests/Cargo.toml"),
+            "[package]\nname='helper'\n[lib]\npath='unrelated.rs'\n",
+        )?;
+        git_text_owned(&root, &["add", "tests/Cargo.toml"])?;
+        let with_dependency = capture(&root, target, &stderr, None)?;
+        for name in ["tests/unrelated.rs", "tests/Cargo.toml"] {
+            assert_eq!(
+                with_dependency.harness.get(name),
+                with_dependency.production.get(name)
+            );
+        }
+        fs::write(root.join("tests/unrelated.rs"), "updated expectation")?;
+        git_text_owned(&root, &["add", "tests/unrelated.rs"])?;
+        let newer = capture(&root, target, &stderr, None)?;
+        assert!(check(Ok(newer), Some(Ok(with_dependency.clone()))).is_err());
         assert!(
             with_dependency
                 .production

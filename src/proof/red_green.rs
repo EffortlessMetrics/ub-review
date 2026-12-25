@@ -1097,12 +1097,24 @@ mod tests {
         compare_integration_test(IntegrationCase::ProductionFixture)
     }
 
+    #[test]
+    fn a_changed_dev_dependency_cannot_supply_a_different_test_expectation() -> Result<()> {
+        compare_integration_test(IntegrationCase::TestDependency)
+    }
+
+    #[test]
+    fn an_untracked_lockfile_cannot_establish_the_selected_dependencies() -> Result<()> {
+        compare_integration_test(IntegrationCase::UntrackedLock)
+    }
+
     enum IntegrationCase {
         Repair,
         External,
         Refresh,
         Package,
         ProductionFixture,
+        TestDependency,
+        UntrackedLock,
     }
 
     fn compare_integration_test(case: IntegrationCase) -> Result<()> {
@@ -1113,6 +1125,7 @@ mod tests {
         let refresh = matches!(case, IntegrationCase::Refresh);
         let package = matches!(case, IntegrationCase::Package);
         let shared = matches!(case, IntegrationCase::ProductionFixture);
+        let dependency = matches!(case, IntegrationCase::TestDependency);
         let repo = tempfile::tempdir()?;
         let root = repo.path();
         let out = tempfile::tempdir()?;
@@ -1157,9 +1170,34 @@ mod tests {
             );
             fs::write(root.join("src/lib.rs"), source)?;
         }
+        if dependency {
+            let manifest = root.join("Cargo.toml");
+            let original = fs::read_to_string(&manifest)?;
+            fs::write(
+                manifest,
+                format!("{original}\n[dev-dependencies]\nsupport={{path='crates/support'}}\n"),
+            )?;
+            fs::create_dir_all(root.join("crates/support/src"))?;
+            fs::write(
+                root.join("crates/support/Cargo.toml"),
+                "[package]\nname='support'\nversion='0.1.0'\nedition='2021'\n",
+            )?;
+            fs::write(
+                root.join("crates/support/src/lib.rs"),
+                "pub const LIMIT: u8 = 10;\n",
+            )?;
+        }
+        let untracked = matches!(case, IntegrationCase::UntrackedLock);
+        if !untracked {
+            run_test_command(root, "cargo", &["generate-lockfile", "--offline"])?;
+        }
         let base = commit("package")?;
         fs::create_dir_all(root.join("tests/common"))?;
-        let (module, helper, limit) = if external {
+        let (module, helper, limit) = if dependency {
+            // Production stays identical. Only the helper supplies 11 on
+            // the head and 10 on the unmodified baseline.
+            ("use support as common;", "crates/support/src/lib.rs", 11)
+        } else if external {
             (
                 r#"#[cfg_attr(test, path = "../src/test_support.rs")] mod common;"#,
                 "src/test_support.rs",
@@ -1288,6 +1326,15 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
             assert_eq!(command.cargo_test_inputs_sha256, Some(sha256_hex(&bytes)));
             let row: serde_json::Value = serde_json::from_slice(&bytes)?;
             assert_eq!(row["target"], "tests/boundary.rs");
+            if untracked {
+                assert!(row["inputs"].is_null());
+                assert_eq!(receipt.result, "test_execution_unproven");
+                assert!(
+                    receipt.reason.contains("untracked Cargo selection input"),
+                    "{receipt:?}"
+                );
+                continue;
+            }
             if refresh && command.side == "base-plus-tests" {
                 assert!(row["inputs"].is_null());
                 assert_eq!(receipt.result, "test_execution_unproven");
@@ -1312,10 +1359,13 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
                     .to_owned(),
             );
         }
-        if external {
+        if untracked {
+            return Ok(());
+        }
+        if external || dependency {
             assert_ne!(inputs[0], inputs[1]);
             assert_eq!(receipt.result, "test_execution_unproven");
-            assert!(receipt.reason.contains("src/test_support.rs differs"));
+            assert!(receipt.reason.contains(&format!("{helper} differs")));
             return Ok(());
         }
         assert_eq!(inputs[0], inputs[1]);

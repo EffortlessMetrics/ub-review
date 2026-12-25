@@ -9763,6 +9763,13 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
             if (not isinstance(compiled, dict) or "Cargo.toml" not in compiled
                     or not any(path.startswith("src/") and path.endswith(".rs") for path in compiled)):
                 fail("missing cargo production inputs")
+            # Local libraries can provide test expectations even when rustc
+            # lists only the harness source in its own dependency rule.
+            packages = {path[:-len("Cargo.toml")] for path in compiled if path.endswith("/Cargo.toml")}
+            for path, oid in compiled.items():
+                if (path in ("Cargo.toml", "Cargo.lock", ".cargo/config", ".cargo/config.toml")
+                        or any(path.startswith(package) for package in packages)) and values.get(path) != oid:
+                    fail("unbound cargo harness dependency")
             production.update(compiled)
             for path, oid in (*values.items(), *compiled.items()):
                 if (any(part in ("", ".", "..", ".git") for part in path.split("/"))
@@ -12198,7 +12205,7 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
     def bind(left: dict | None, right: dict | None, decision: dict = selection) -> None:
         anchor = write(base / "base-plus-tests-selection.json", decision)
         for command, directory, values in zip(commands, (head, base), (left, right), strict=True):
-            row = {"target": target, "inputs": values}
+            row = {"target": target, "inputs": None if values is None else {**values, "Cargo.toml": "3" * 40}}
             if directory == base:
                 row["selection_sha256"] = anchor
             if values is not None:
@@ -12220,6 +12227,11 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
         commands[index]["cargo_test_inputs_sha256"] = write(path, value)
         require_proof_receipt_schema(root, missing)
         expect_self_test_failure("production fixture in patch", "matching completed cases", check)
+        value["production_inputs"]["support/Cargo.toml"] = "5" * 40
+        value["inputs"]["support/Cargo.toml"] = "5" * 40
+        value["production_inputs"]["support/src/lib.rs"] = "6" * 40
+        commands[index]["cargo_test_inputs_sha256"] = write(path, value)
+        expect_self_test_failure("unbound dev dependency", "unbound cargo harness dependency", check)
         del value["production_inputs"]["Cargo.toml"]
         commands[index]["cargo_test_inputs_sha256"] = write(path, value)
         expect_self_test_failure("missing package manifest", "missing cargo production inputs", check)

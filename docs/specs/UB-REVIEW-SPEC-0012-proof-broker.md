@@ -264,6 +264,18 @@ broker withholds test credit even if one command passed and one failed.
 The broker collects the base inputs after confirmed process completion
 and before cleanup. Missing evidence cannot prevent cleanup.
 
+Rustc builds a library or binary separately from its integration test.
+The broker also binds the production dependencies of both revisions.
+A selected test or fixture used by either production target invalidates
+the transplant. The selection must match the actual staged paths.
+Root package targets may change. A local path dependency could supply
+a test expectation, even through a second library. Its compiled inputs,
+the local manifests, root lockfile and Cargo configuration must therefore
+match on both sides. A newly generated untracked lockfile, unsupported
+local build script or unresolved local library owner withholds credit.
+Commit the intended lockfile before running the focused comparison.
+This conservative scope can also withhold a real fix to a path dependency.
+
 This check supports ordinary local Cargo debug output and simple
 repository paths. An unsupported output location or dep-info escape
 withholds credit. A compile-time reference in another test in the same

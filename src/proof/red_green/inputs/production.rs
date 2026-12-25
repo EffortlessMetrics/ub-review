@@ -7,7 +7,7 @@ use crate::git_text_owned;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 struct ProductionRoots {
@@ -19,6 +19,10 @@ impl ProductionRoots {
     fn feature_gated(&mut self, path: String) {
         self.mandatory.remove(&path);
         self.conditional.insert(path);
+    }
+
+    fn includes(&self, source: &str) -> bool {
+        self.mandatory.contains(source) || self.conditional.contains(source)
     }
 
     fn witnessed(&self, found: &BTreeSet<String>) -> bool {
@@ -98,8 +102,9 @@ fn bind_manifests(
     tree: &str,
     sources: &BTreeSet<String>,
     inputs: &mut Inputs,
-) -> Result<()> {
-    let mut candidates = BTreeSet::new();
+) -> Result<BTreeSet<PathBuf>> {
+    let config = ["Cargo.lock", ".cargo/config", ".cargo/config.toml"];
+    let mut candidates = BTreeSet::from(config.map(PathBuf::from));
     for source in sources {
         for parent in Path::new(source).ancestors().skip(1) {
             for name in ["Cargo.toml", "build.rs"] {
@@ -125,6 +130,18 @@ fn bind_manifests(
         tracked.extend(files.split_terminator('\0').map(str::to_owned));
     }
     ensure!(tracked.contains("Cargo.toml"), "missing root manifest");
+    for name in config {
+        if tracked.contains(name) {
+            regular_path(root, name)?;
+            inputs.insert(name.to_owned(), String::new());
+        } else {
+            ensure!(
+                !root.join(name).try_exists()?,
+                "untracked Cargo selection input"
+            );
+        }
+    }
+    let mut libraries = BTreeSet::new();
     let mut bytes = 0_u64;
     for name in tracked
         .iter()
@@ -136,6 +153,22 @@ fn bind_manifests(
         ensure!(bytes <= 4 * 1024 * 1024, "large local Cargo manifests");
         let manifest: toml::Value = toml::from_str(&fs::read_to_string(&file)?)?;
         if let Some(package) = manifest.get("package") {
+            if name != "Cargo.toml" {
+                let lib = manifest
+                    .get("lib")
+                    .and_then(|lib| lib.get("path"))
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or("src/lib.rs");
+                // Do not infer ownership for a target outside its package.
+                if Path::new(lib).components().all(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::CurDir | std::path::Component::Normal(_)
+                    )
+                }) {
+                    libraries.insert(path.with_file_name(lib));
+                }
+            }
             let script = path.with_file_name("build.rs");
             // Build scripts can read unlisted files. A disabled script is
             // harmless, but a generated compiler input needs its own proof.
@@ -151,14 +184,15 @@ fn bind_manifests(
         }
         inputs.insert(name.clone(), String::new());
     }
-    Ok(())
+    Ok(libraries)
 }
 
-pub(super) fn collect(root: &Path, tree: &str) -> Result<Inputs> {
+pub(super) fn collect(root: &Path, tree: &str, harness: &mut Inputs) -> Result<Inputs> {
     let root = root.canonicalize()?;
     let expected = production_roots(&root, tree)?;
     let mut found = BTreeSet::new();
     let mut production = Inputs::new();
+    let mut auxiliary = BTreeSet::new();
     let mut bytes = 0_u64;
     // The harness dependency path was checked before reaching this directory.
     // Scan conservatively across local variants. Reusing a stale superset can
@@ -193,14 +227,36 @@ pub(super) fn collect(root: &Path, tree: &str) -> Result<Inputs> {
             let path = regular_path(&root, item)?;
             let key = path.to_str().context("non-UTF8 Cargo input")?;
             production.insert(key.to_owned(), String::new());
+            // Cargo can link a dev-dependency directly or transitively into
+            // the integration executable without listing it in that .d file.
+            // Without a richer link graph only root targets are known subjects.
+            if !expected.includes(source) {
+                auxiliary.insert(key.to_owned());
+            }
         }
     }
     ensure!(
         expected.witnessed(&found),
         "missing Cargo production dependency evidence"
     );
-    bind_manifests(&root, tree, &found, &mut production)?;
+    let mut selection = Inputs::new();
+    let libraries = bind_manifests(&root, tree, &found, &mut selection)?;
+    for source in &found {
+        ensure!(
+            expected.includes(source) || libraries.contains(Path::new(source)),
+            "unresolved Cargo package for local target {source}"
+        );
+    }
+    auxiliary.extend(selection.keys().cloned());
+    production.extend(selection);
     verify_blobs(&root, tree, &mut production)?;
+    for (key, value) in &production {
+        if auxiliary.contains(key)
+            && let Some(original) = harness.insert(key.clone(), value.clone())
+        {
+            ensure!(original == *value, "Cargo input changed during capture");
+        }
+    }
     Ok(production)
 }
 
