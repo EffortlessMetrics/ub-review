@@ -126,7 +126,7 @@ pub(super) fn require_reviewed_inputs(
     // Status can report a clean checkout for a modified production module
     // marked assume-unchanged or skip-worktree. Sparse checkouts are outside
     // this bounded comparison. Never include the file list in diagnostics.
-    let tracked = git_text_owned(root, &["ls-files", "-z", "-v"])?;
+    let tracked = git_text_owned(root, &["ls-files", "-z", "-v", "--", ":/"])?;
     ensure!(
         tracked
             .split_terminator('\0')

@@ -72,9 +72,12 @@ pub(super) fn incomplete(
             ("reporter-evidence", reason, true)
         }
         Some("selected") => {
-            let session = sources.json(THREAD)?;
-            let name = session["latest_turn"]
-                .as_str()
+            // Deserialize the original typed records. Projection alone
+            // cannot detect a missing field or a malformed routing list.
+            let session: crate::LaneThreadSession = serde_json::from_value(sources.json(THREAD)?)?;
+            let name = session
+                .latest_turn
+                .as_deref()
                 .context("missing reporter turn")?;
             let number = name
                 .strip_prefix("turn-")
@@ -85,25 +88,26 @@ pub(super) fn incomplete(
                     && receipt == format!("review/threads/reporter/{name}.json"),
                 "wrong reporter selection"
             );
-            let turn = sources.json(receipt)?;
+            let turn: crate::LaneThreadTurn = serde_json::from_value(sources.json(receipt)?)?;
             ensure!(
-                session["schema"] == "ub-review.lane_thread.v1"
-                    && session["lane"] == "reporter"
-                    && session["latest_turn_ref"] == receipt
-                    && rows(&session["turns"])?.last() == Some(&session["latest_turn"])
-                    && turn["schema"] == "ub-review.reporter_thread.v1"
-                    && turn["stage"] == "reporter"
-                    && turn["turn"] == number
-                    && turn["receipt_ref"] == receipt
-                    && turn["head_sha"] == run.revision.reviewed_commit
-                    && turn["thread_id"].as_str().is_some_and(|v| !v.is_empty())
-                    && ["head_sha", "thread_id", "verdict"]
-                        .iter()
-                        .all(|k| turn[*k] == session[*k])
-                    && turn["verdict"] == selected["verdict"],
+                session.schema == crate::artifacts::LANE_THREAD_SCHEMA
+                    && session.lane == "reporter"
+                    && session.latest_turn_ref.as_deref() == Some(receipt)
+                    && session.turns.last() == session.latest_turn.as_ref()
+                    && turn.schema == crate::artifacts::REPORTER_THREAD_SCHEMA
+                    && turn.stage == "reporter"
+                    && turn.turn == number
+                    && turn.receipt_ref == receipt
+                    && turn.head_sha.as_deref() == Some(run.revision.reviewed_commit.as_str())
+                    && turn.head_sha == session.head_sha
+                    && !turn.thread_id.is_empty()
+                    && turn.thread_id == session.thread_id
+                    && turn.response_summary == session.latest_conclusion
+                    && turn.verdict == session.verdict
+                    && turn.verdict.as_deref() == selected["verdict"].as_str(),
                 "mismatched reporter authority"
             );
-            match turn["verdict"].as_str() {
+            match turn.verdict.as_deref() {
                 Some("clear") => {
                     ensure!(reasons.is_empty(), "unexpected reporter reason");
                     return Ok(false);

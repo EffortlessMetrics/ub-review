@@ -11362,10 +11362,10 @@ def require_reply_delivery_artifacts(root: pathlib.Path) -> None:
         topic_heads = (graph_head,)
         if admission.get("semantics") == "merge_result":
             topic_heads += (admission.get("reviewed_commit_oid"), graph.get("head_sha"))
-        elif (graph.get("head_sha") == "HEAD" and admission.get("semantics") == "candidate_head"
+        elif (admission.get("semantics") == "candidate_head"
               and graph_head == admission.get("reviewed_commit_oid") == graph.get("revision", {}).get("reviewed_commit")):
             # current_post_report also corroborates all plan and metrics labels
-            topic_heads += ("HEAD",)
+            topic_heads = (graph.get("head_sha"),)
     topics = graph.get("topics")
     if not isinstance(topics, list):
         fail("claim_graph.json topics is required for reply delivery receipts")

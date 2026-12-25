@@ -531,14 +531,27 @@ default = "always"
         "severity":"medium","confidence":"high","reason":reason,
         "evidence":"src/lib.rs changes answer from 41 to 42 without updating a test."
     }]});
+    let mut clear = empty.clone();
+    clear["verdict"] = json!("clear");
+    clear["distillation"] = json!("Checked the answer.");
     let mut frozen = BTreeSet::new();
-    for (expected, calls, budget, content) in [
+    for (label, calls, budget, content) in [
         ("not_proven", 0, "6", &empty),
         ("limited", 2, "1", &empty),
         ("clean", 5, "6", &empty),
         ("findings", 6, "6", &finding),
+        ("reported", 5, "6", &clear),
     ] {
-        let packet = dir.join(expected);
+        let packet = dir.join(label);
+        let expected = if label == "reported" {
+            write_file(
+                &config,
+                &format!("{policy}\n[gate]\nreview_forward = true\n"),
+            )?;
+            "clean"
+        } else {
+            label
+        };
         let mut args = vec![
             "run",
             "--root",
@@ -610,7 +623,10 @@ default = "always"
         frozen.insert(serde_json::to_vec(&manifest["ci_before_join"])?);
         let report = verify(&packet, TASKS, true)?;
         assert_eq!(report["finalized_outcome"]["review_result"], expected);
-        if expected == "clean" {
+        if label == "reported" {
+            check_reporter_replay(&packet)?;
+        }
+        if label == "clean" {
             let review = packet.join("review");
             let metrics = read_json(&review.join("metrics.json"))?;
             let terminal = read_json(&review.join("terminal_state.json"))?;
@@ -623,6 +639,54 @@ default = "always"
         }
     }
     assert_eq!(frozen.len(), 1);
+    Ok(())
+}
+
+fn check_reporter_replay(packet: &Path) -> Result<()> {
+    let observation = read_json(&packet.join("review/reporter_resolution.json"))?;
+    assert_eq!(observation["selected"]["verdict"], "clear");
+    let turn = json_str_field(&observation["selected"], "receipt")?;
+    let manifest = read_json(&packet.join(MANIFEST))?;
+    for (file, field, value) in [
+        (turn, "response_summary", json!("different conclusion")),
+        (turn, "routed_evidence_refs", json!([false])),
+        (turn, "prompt_packet_path", json!(false)),
+        (
+            "review/threads/reporter/thread.json",
+            "latest_conclusion",
+            json!("different conclusion"),
+        ),
+        (
+            "review/threads/reporter/thread.json",
+            "terminal_reason",
+            Value::Null,
+        ),
+        (
+            "review/threads/reporter/thread.json",
+            "cohort_id",
+            Value::Null,
+        ),
+        (
+            "review/threads/reporter/thread.json",
+            "turns",
+            json!([1, "turn-000"]),
+        ),
+    ] {
+        let path = packet.join(file);
+        let original = fs::read(&path)?;
+        let mut changed = read_json(&path)?;
+        assert_ne!(changed[field], value);
+        changed[field] = value;
+        let raw = serde_json::to_vec(&changed)?;
+        let mut resealed = manifest.clone();
+        resealed["run_sources"][file] = json!(format!("{:x}", Sha256::digest(&raw)));
+        fs::write(&path, &raw)?;
+        fs::write(packet.join(MANIFEST), serde_json::to_vec(&resealed)?)?;
+        verify(packet, TASKS, false)?;
+        fs::write(&path, &original)?;
+    }
+    fs::write(packet.join(MANIFEST), serde_json::to_vec(&manifest)?)?;
+    verify(packet, TASKS, true)?;
     Ok(())
 }
 

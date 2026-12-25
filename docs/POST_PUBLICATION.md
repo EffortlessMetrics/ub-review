@@ -118,7 +118,8 @@ strict post failures. For a current packet the marker selects the terminal
 receipt even when the older diagnostic remains. Legacy packets still need
 a single unambiguous receipt or a supported skip.
 
-When a candidate run uses `--head HEAD`, the graph retains that label.
+A candidate run retains its original head label, including `--head HEAD`,
+in the graph. This applies to summary-only and inline publication.
 The plan, resolved plan and metrics must agree. Delivery uses the original
 admission's exact commit after checking the live pull-request head. The
 post command never resolves a new local HEAD to authorize an old packet.

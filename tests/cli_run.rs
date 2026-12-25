@@ -1105,12 +1105,14 @@ fn shadow_requires_a_real_cargo_target_and_visible_checkout() -> Result<()> {
         "version = 4\n\n[[package]]\nname = \"visible\"\nversion = \"0.1.0\"\n",
     )?;
     write_file(&repo.join(".gitignore"), "/target/\n")?;
+    let nested = repo.join("nested");
+    write_file(&nested.join(".keep"), "")?;
     init_minimal_repo(&repo)?;
     let config = tmp.path().join("profile.toml");
     let out = tmp.path().join("packet");
     let input = repo.join("src/lib.rs");
     let build = repo.join("build.rs");
-    let check = |target: &str, expected: Option<&str>| -> Result<()> {
+    let check = |root: &Path, target: &str, expected: Option<&str>| -> Result<()> {
         write_file(
             &config,
             &format!(
@@ -1133,7 +1135,7 @@ required = true
             &[
                 "run",
                 "--root",
-                path_str(&repo)?,
+                path_str(root)?,
                 "--base",
                 "HEAD~1",
                 "--head",
@@ -1168,10 +1170,10 @@ required = true
         }
         Ok(())
     };
-    check("lib", Some("pass"))?;
-    check("lib", Some("pass"))?; // warm and still a real target
-    check("examples", Some("not_proven"))?;
-    check("bins", Some("not_proven"))?;
+    check(&repo, "lib", Some("pass"))?;
+    check(&repo, "lib", Some("pass"))?; // warm and still a real target
+    check(&repo, "examples", Some("not_proven"))?;
+    check(&repo, "bins", Some("not_proven"))?;
     let original = fs::read(&input)?;
     for flag in ["assume-unchanged", "skip-worktree"] {
         run(
@@ -1180,7 +1182,9 @@ required = true
             &["update-index", &format!("--{flag}"), "src/lib.rs"],
         )?;
         write_file(&input, "pub fn answer() -> usize { 43 }\n")?;
-        check("lib", Some("not_proven"))?;
+        check(&repo, "lib", Some("not_proven"))?;
+        // Cargo also reads the enclosing workspace when invoked from a child.
+        check(&nested, "lib", Some("not_proven"))?;
         fs::write(&input, &original)?;
         run(
             &repo,
@@ -1190,11 +1194,11 @@ required = true
     }
     run(&repo, "git", &["config", "status.showUntrackedFiles", "no"])?;
     write_file(&repo.join("extra.rs"), "")?;
-    check("lib", Some("not_proven"))?;
+    check(&repo, "lib", Some("not_proven"))?;
     fs::remove_file(repo.join("extra.rs"))?;
     write_file(&input, "pub fn answer() -> usize { false }\n")?;
     run(&repo, "git", &["commit", "-am", "real compiler diagnostic"])?;
-    check("lib", Some("fail"))?;
+    check(&repo, "lib", Some("fail"))?;
     write_file(
         &build,
         "fn unused_warning() {}\nfn main() -> Result<(), String> { Err(\"scratch unavailable\".into()) }\n",
@@ -1205,7 +1209,7 @@ required = true
         "git",
         &["commit", "-m", "warning followed by setup failure"],
     )?;
-    check("lib", Some("not_proven"))?;
+    check(&repo, "lib", Some("not_proven"))?;
     write_file(
         &build,
         r#"fn main() -> std::io::Result<()> { std::fs::write("src/lib.rs", "pub fn answer() -> usize { 42 }\n") }
@@ -1216,7 +1220,7 @@ required = true
         "git",
         &["commit", "-am", "change tracked sources during execution"],
     )?;
-    check("lib", None)?;
+    check(&repo, "lib", None)?;
     assert_ne!(fs::read(&input)?, b"pub fn answer() -> usize { false }\n");
     Ok(())
 }

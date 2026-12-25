@@ -1068,15 +1068,19 @@ class CurrentDelivery:
         if self.revision["semantics"] == "merge_result":
             self.merge_binding(payload)
             labels.update(("HEAD", self.revision["reviewed_commit"]))
-        elif graph.get("head_sha") == "HEAD":
-            # A symbolic label is context only. The validated admission, live
-            # transaction and comment identities must carry the same exact H.
-            require_delivery(self.revision["reviewed_commit"] == self.head
-                             and all(self.load(p).get("head") == "HEAD" for p in
-                                     ("plan.json", "resolved-plan.json", "review/metrics.json"))
-                             and all(t.get("head_sha") == "HEAD" for t in graph.get("topics", [])),
-                             GRAPH, "delivery_graph_revision_mismatch")
-            labels.add("HEAD")
+        else:
+            # Preserve the saved label for display only. A branch name never
+            # supplies an object identity and a different literal cannot alias H.
+            label = graph.get("head_sha")
+            saved = ("plan.json", "resolved-plan.json", "review/metrics.json")
+            if label != self.head or any(self.packet.read(p) is not None for p in saved):
+                require_delivery(self.revision["reviewed_commit"] == self.head
+                                 and isinstance(label, str) and label
+                                 and (label == self.head or not re.fullmatch(r"[A-Fa-f0-9]{40}(?:[A-Fa-f0-9]{24})?", label))
+                                 and all(self.load(p).get("head") == label for p in saved)
+                                 and all(t.get("head_sha") == label for t in graph.get("topics", [])),
+                                 GRAPH, "delivery_graph_revision_mismatch")
+                labels = {label}
         require_delivery(graph.get("schema") == "ub-review.claim_graph.v1"
                          and graph.get("revision") == self.revision
                          and graph.get("head_sha") in labels and isinstance(graph.get("topics"), list),

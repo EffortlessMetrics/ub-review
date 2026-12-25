@@ -569,7 +569,7 @@ pub(crate) fn checkout_unverified(root: &Path, admission: bool) -> Result<bool> 
     if !status.is_empty() {
         return Ok(true);
     }
-    let index = git_text(root, &["ls-files", "-z", "-v"])?;
+    let index = git_text(root, &["ls-files", "-z", "-v", "--", ":/"])?;
     Ok(index
         .split_terminator('\0')
         .any(|row| !row.starts_with("H ")))

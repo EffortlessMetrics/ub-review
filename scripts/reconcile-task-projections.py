@@ -1909,7 +1909,14 @@ class Finalization:
             turn = self.data(receipt)
             verdict = turn["verdict"]
             require_fact(thread["schema"] == "ub-review.lane_thread.v1" and thread["lane"] == "reporter"
+                         and isinstance(thread["cohort_id"], str) and isinstance(thread["terminal_reason"], str)
+                         and isinstance(thread["turns"], list) and all(isinstance(item, str) for item in thread["turns"])
                          and thread["latest_turn_ref"] == receipt and thread["turns"][-1] == name
+                         and isinstance(turn["prompt_packet_path"], str)
+                         and isinstance(turn["routed_evidence_refs"], list)
+                         and all(isinstance(item, str) for item in turn["routed_evidence_refs"])
+                         and isinstance(turn["response_summary"], str)
+                         and turn["response_summary"] == thread["latest_conclusion"]
                          and turn["schema"] == "ub-review.reporter_thread.v1" and turn["stage"] == "reporter"
                          and same(turn["turn"], int(name[5:])) and turn["receipt_ref"] == receipt
                          and turn["head_sha"] == self.revision["reviewed_commit"]

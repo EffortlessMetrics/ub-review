@@ -705,9 +705,19 @@ fn bind_symbolic_candidate(
     expected: &str,
     has_comments: bool,
 ) -> Result<()> {
-    if graph["revision"]["semantics"] != "candidate_head" || graph["head_sha"] != "HEAD" {
+    if graph["revision"]["semantics"] != "candidate_head" {
         return Ok(());
     }
+    let label = graph["head_sha"]
+        .as_str()
+        .filter(|v| !v.is_empty())
+        .context("missing candidate graph label")?
+        .to_owned();
+    let literal = matches!(label.len(), 40 | 64) && label.bytes().all(|c| c.is_ascii_hexdigit());
+    ensure!(
+        !literal || label == expected,
+        "candidate graph identifies another commit"
+    );
     let directory = args
         .review_json
         .parent()
@@ -719,7 +729,7 @@ fn bind_symbolic_candidate(
     };
     let path = root.join("input/revision-admission.json");
     // Existing standalone manual body-only calls have no claim plan.
-    if !has_comments && !path.try_exists()? {
+    if !path.try_exists()? && (!has_comments || label == expected) {
         return Ok(());
     }
     let admission: crate::revision_admission::RevisionAdmission =
@@ -730,11 +740,20 @@ fn bind_symbolic_candidate(
             && identity.candidate_head_commit() == expected,
         "symbolic candidate admission differs from the current head"
     );
-    for name in ["plan.json", "resolved-plan.json", "review/metrics.json"] {
+    let names = ["plan.json", "resolved-plan.json", "review/metrics.json"];
+    // Preserve standalone exact-commit fixtures which have no saved plan.
+    if label == expected
+        && names
+            .iter()
+            .all(|name| matches!(root.join(name).try_exists(), Ok(false)))
+    {
+        return Ok(());
+    }
+    for name in names {
         let doc: serde_json::Value =
             serde_json::from_slice(&crate::post_command::publication_bytes(&root.join(name))?)?;
         ensure!(
-            doc["head"] == "HEAD",
+            doc["head"] == label,
             "symbolic candidate source label differs in {name}"
         );
     }
@@ -743,7 +762,7 @@ fn bind_symbolic_candidate(
         .context("candidate topics missing")?
     {
         ensure!(
-            topic["head_sha"] == "HEAD",
+            topic["head_sha"] == label,
             "symbolic topic belongs to another subject"
         );
         topic["head_sha"] = serde_json::json!(expected);
@@ -2585,6 +2604,12 @@ mod tests {
             fs::write(root.join(name), br#"{"head":"other"}"#)?;
             assert!(bind_symbolic_candidate(&args, &mut original.clone(), HEAD, true).is_err());
             fs::write(root.join(name), br#"{"head":"HEAD"}"#)?;
+        }
+        for label in ["other", HEAD, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            let mut wrong = original.clone();
+            wrong["head_sha"] = serde_json::json!(label);
+            wrong["topics"] = serde_json::json!([]);
+            assert!(bind_symbolic_candidate(&args, &mut wrong, HEAD, false).is_err());
         }
         for field in ["/topics/0/head_sha", "/revision/digest"] {
             let mut wrong = original.clone();

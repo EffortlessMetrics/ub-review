@@ -77,7 +77,8 @@ limit. No model verdict adds a Required consumer.
 
 For review-forward policy, `review/reporter_resolution.json` records the
 invocation's selected turn, an unusable result or absence. The reader checks
-the selected turn against the reporter thread and reviewed commit. Partial
+the selected turn against the reporter thread, including the typed fields,
+matching response summary and reviewed commit. Partial
 coverage preserves findings with `review_availability=partial`. Required
 review gaps prevent run success even if delivery is confirmed.
 
