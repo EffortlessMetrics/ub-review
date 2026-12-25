@@ -1,7 +1,7 @@
-//! Enforce the bounded source preparation for #1465's queue-only cutover.
+//! Enforce #1465's queue-only workflow catalog after coordinated activation.
 //!
-//! The two protected legacy routes remain explicit until actual-G identity,
-//! immutable baseline authority, publisher and effective protection are joined.
+//! Actual-G identity, immutable baseline authority, publisher and effective
+//! protection remain distinct acceptance obligations.
 //! Job-level skips do not make a subscribed development event allocation-free.
 
 use anyhow::{Context, Result, bail, ensure};
@@ -84,20 +84,18 @@ fn events(source: &str) -> Result<BTreeMap<String, Vec<String>>> {
     Ok(result)
 }
 
+const QUEUE_CALLER: &str = "queue-qualification.yml";
+
 fn validate_source(name: &str, source: &str) -> Result<()> {
-    for (event, configuration) in events(source)? {
+    let triggers = events(source)?;
+    ensure!(
+        name != QUEUE_CALLER || (triggers.len() == 1 && triggers.contains_key("merge_group")),
+        "{QUEUE_CALLER} must exclusively own the native merge_group event"
+    );
+    for (event, configuration) in triggers {
         let allowed = match event.as_str() {
             "workflow_call" | "workflow_dispatch" => true,
-            "merge_group" => configuration == ["types: [checks_requested]"],
-            // Installed full proof remains authoritative during preparation.
-            "pull_request" => {
-                name == "ub-review-gate.yml"
-                    && configuration == ["types: [opened, reopened, ready_for_review, synchronize]"]
-            }
-            "pull_request_target" => {
-                name == "independent-baseline.yml"
-                    && configuration == ["types: [opened, reopened, ready_for_review, synchronize]"]
-            }
+            "merge_group" => name == QUEUE_CALLER && configuration == ["types: [checks_requested]"],
             "push" => name == "release-binary.yml" && configuration == ["tags:", "- 'v*'"],
             "schedule" => {
                 name == "quality-backfill.yml" && configuration == ["- cron: '17 8 * * *'"]
@@ -106,14 +104,14 @@ fn validate_source(name: &str, source: &str) -> Result<()> {
         };
         ensure!(
             allowed,
-            "{name}: {event} allocates outside the two legacy qualification routes or named release/telemetry purposes; development checks and review belong in the owning session (#1465)"
+            "{name}: {event} allocates outside native integration or named release/telemetry purposes; development checks and review belong in the owning session (#1465)"
         );
     }
     Ok(())
 }
 
 pub(crate) fn validate(root: &Path) -> Result<()> {
-    let mut count = 0;
+    let mut owners = 0;
     for entry in fs::read_dir(root.join(".github/workflows"))? {
         let path = entry?.path();
         if !matches!(
@@ -126,11 +124,18 @@ pub(crate) fn validate(root: &Path) -> Result<()> {
             .file_name()
             .and_then(|v| v.to_str())
             .context("workflow name must be UTF-8")?;
+        ensure!(
+            fs::symlink_metadata(&path)?.is_file(),
+            "workflow must be a regular file: {name}"
+        );
         validate_source(name, &fs::read_to_string(&path)?)
             .with_context(|| format!("workflow lifecycle: {}", path.display()))?;
-        count += 1;
+        owners += usize::from(name == QUEUE_CALLER);
     }
-    ensure!(count > 0, "workflow lifecycle audit inspected no workflows");
+    ensure!(
+        owners == 1,
+        "workflow lifecycle requires exactly one {QUEUE_CALLER}"
+    );
     Ok(())
 }
 
@@ -165,13 +170,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_routes_cannot_expand_or_move() {
+    fn retired_legacy_routes_cannot_reappear() {
         let fields = "    types: [opened, reopened, ready_for_review, synchronize]\n";
         for (name, event) in [
             ("ub-review-gate.yml", "pull_request"),
             ("independent-baseline.yml", "pull_request_target"),
         ] {
-            assert!(validate_source(name, &workflow(event, fields)).is_ok());
+            assert!(validate_source(name, &workflow(event, fields)).is_err());
             assert!(validate_source("copy.yml", &workflow(event, fields)).is_err());
             assert!(validate_source(name, &workflow(event, "")).is_err());
             assert!(
@@ -223,16 +228,31 @@ mod tests {
 
     #[test]
     fn queue_requires_actual_checks_requested_and_explicit_work_remains_available() {
-        assert!(
-            validate_source(
-                "quality-bootstrap-tests.yml",
-                &workflow("merge_group", "    types: [checks_requested]\n")
-            )
-            .is_ok()
-        );
-        assert!(
-            validate_source("quality-bootstrap-tests.yml", &workflow("merge_group", "")).is_err()
-        );
+        let queue = "queue-qualification.yml";
+        let group = workflow("merge_group", "    types: [checks_requested]\n");
+        assert!(validate_source(queue, &group).is_ok());
+        for other in [
+            "quality-bootstrap-tests.yml",
+            "queue-qualification.yaml",
+            "second.yml",
+        ] {
+            assert!(validate_source(other, &group).is_err(), "{other}");
+        }
+        for source in [
+            workflow("merge_group", ""),
+            workflow("merge_group", "    types: [checks_requested, destroyed]\n"),
+            workflow("workflow_dispatch", ""),
+            workflow(
+                "merge_group",
+                "    types: [checks_requested]\n  workflow_dispatch:\n",
+            ),
+            workflow(
+                "workflow_call",
+                "  merge_group:\n    types: [checks_requested]\n",
+            ),
+        ] {
+            assert!(validate_source(queue, &source).is_err(), "{source}");
+        }
         assert!(validate_source("incident.yml", &workflow("workflow_dispatch", "")).is_ok());
     }
 

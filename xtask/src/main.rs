@@ -3111,6 +3111,40 @@ mod tests {
         Ok(root)
     }
 
+    #[test]
+    fn workflow_lifecycle_requires_exactly_one_real_canonical_caller() -> Result<()> {
+        let root = temp_repo_root("workflow-owner")?;
+        let dir = root.join(".github/workflows");
+        fs::create_dir_all(&dir)?;
+        let canonical = dir.join("queue-qualification.yml");
+        let queue = "on:\n  merge_group:\n    types: [checks_requested]\njobs:\n";
+        fs::write(dir.join("manual.yml"), "on:\n  workflow_dispatch:\njobs:\n")?;
+        assert!(workflow_lifecycle::validate(&root).is_err(), "no caller");
+        for alias in [
+            "queue-qualification.yaml",
+            "alternate.yml",
+            "duplicate.yaml",
+        ] {
+            let alias = dir.join(alias);
+            fs::write(&alias, queue)?;
+            assert!(workflow_lifecycle::validate(&root).is_err(), "renamed");
+            fs::write(&canonical, queue)?;
+            assert!(workflow_lifecycle::validate(&root).is_err(), "duplicate");
+            fs::remove_file(alias)?;
+            workflow_lifecycle::validate(&root)?;
+            fs::remove_file(&canonical)?;
+        }
+        #[cfg(unix)]
+        {
+            let outside = root.join("indirect");
+            fs::write(&outside, queue)?;
+            std::os::unix::fs::symlink(outside, &canonical)?;
+            assert!(workflow_lifecycle::validate(&root).is_err(), "indirect");
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     fn package(name: &str, manifest_dir: PathBuf) -> WorkspacePackage {
         WorkspacePackage {
             name: name.to_owned(),

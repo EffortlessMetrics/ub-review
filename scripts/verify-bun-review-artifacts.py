@@ -7779,6 +7779,7 @@ GATE_WATCHDOG_REASON_STATES = {
     "exact-head-terminal": "terminal",
     "in-progress-replacement": "pending",
     "awaiting-run": "pending",
+    "awaiting-proof": "pending",
     "coordinator-crash": "inconclusive",
     "orphaned-proof": "inconclusive",
     "cancelled-without-replacement": "inconclusive",
@@ -17440,6 +17441,11 @@ def self_test_revision_binding_enforcement() -> None:
     ):
         write_self_test_json(admission_path, {**admission, **change})
         expect_self_test_failure(label, "[semantics_mismatch]", lambda: load_revision_binding(group))
+    for separator in ("\r\n", "\r", "\u2028"):
+        noncanonical = group_canonical.replace("\nhead=", separator + "head=", 1)
+        write_self_test_json(admission_path, {**admission, "identity_canonical": noncanonical,
+                                             "identity_digest": _recompute_identity_digest(noncanonical)})
+        expect_self_test_failure("non-LF G canonical form", "[missing_strong_binding]", lambda: load_revision_binding(group))
     contradictory = group_canonical.replace("merge=" + "3" * 40, "merge=" + "5" * 40)
     write_self_test_json(admission_path, {**admission, "identity_canonical": contradictory,
                                         "identity_digest": _recompute_identity_digest(contradictory)})
@@ -17565,7 +17571,7 @@ def require_gate_watchdog(root: pathlib.Path) -> None:
     if watchdog.get("schema") != "ub-review.gate_watchdog.v1":
         fail(f"gate watchdog has wrong schema: {watchdog.get('schema')!r}")
     expected_sha = watchdog.get("expected_sha")
-    if not isinstance(expected_sha, str) or not expected_sha:
+    if not isinstance(expected_sha, str) or not expected_sha.strip():
         fail(f"gate watchdog expected_sha is not a non-empty string: {expected_sha!r}")
     state = watchdog.get("state")
     if state not in GATE_WATCHDOG_STATES:
@@ -17650,8 +17656,13 @@ def self_test_gate_watchdog_contract() -> None:
     require_gate_watchdog(write_root(terminal()))
     require_gate_watchdog(write_root(inconclusive()))
     require_gate_watchdog(write_root(inconclusive(reason="incomplete-run")))
+    require_gate_watchdog(write_root(inconclusive(reason="awaiting-proof", state="pending")))
 
     cases = [
+        ("blank subject", terminal(expected_sha="  "), "expected_sha is not a non-empty"),
+        ("pending proof as a terminal result", terminal(reason="awaiting-proof"), "does not belong to state"),
+        ("pending proof with conclusion", inconclusive(reason="awaiting-proof", state="pending", conclusion="pass"),
+         "must not serialize a conclusion"),
         ("wrong schema", terminal(schema="ub-review.gate_watchdog.v2"), "wrong schema"),
         ("empty expected_sha", terminal(expected_sha=""), "expected_sha is not a non-empty"),
         ("unknown state", terminal(state="green"), "unknown state"),

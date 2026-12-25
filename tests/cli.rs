@@ -10748,3 +10748,209 @@ required = false
     assert!(legacy()?);
     Ok(())
 }
+
+#[test]
+fn watchdog_terminal_receipt_identifies_the_artifact_attempt() -> Result<()> {
+    let head = "2222222222222222222222222222222222222222";
+    let other = "3333333333333333333333333333333333333333";
+    for (artifact_sha, attempt, terminal) in [
+        (head, Some(2), true),
+        (head, Some(1), false),
+        (other, Some(2), false),
+        (head, None, false),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let input = temp.path().join("observations.json");
+        let mut artifact = serde_json::json!({
+            "present": true, "conclusion": "pass", "run_id": 42, "sha": artifact_sha,
+        });
+        if let Some(attempt) = attempt {
+            artifact["attempt"] = attempt.into();
+        }
+        fs::write(
+            &input,
+            serde_json::to_vec(&serde_json::json!({
+                "expected_sha": head,
+                "runs": [{"sha": head, "run_id": 42, "attempt": 2,
+                          "status": "completed", "conclusion": "success"}],
+                "gate_artifact": artifact,
+            }))?,
+        )?;
+        let output = Command::new(env!("CARGO_BIN_EXE_ub-review"))
+            .arg("gate-watchdog")
+            .arg("--observations")
+            .arg(&input)
+            .arg("--out")
+            .arg(temp.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(temp.path().join("review/gate_watchdog.json"))?)?;
+        if terminal {
+            assert_eq!(receipt["state"], "terminal");
+            assert_eq!(receipt["conclusion"], "pass");
+            assert_eq!(
+                receipt["receipt_pointer"],
+                "review/gate_outcome.json@run=42/attempt=2"
+            );
+        } else {
+            assert_eq!(receipt["state"], "inconclusive");
+            assert_eq!(receipt["reason"], "missing-artifact");
+            assert!(receipt.get("conclusion").is_none());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn watchdog_cannot_borrow_markers_from_another_attempt_or_empty_subject() -> Result<()> {
+    let sha = "2".repeat(40);
+    let current = serde_json::json!({
+        "expected_sha": sha,
+        "runs": [{"sha":sha, "run_id":42, "attempt":2, "status":"completed","conclusion":"success"}],
+        "gate_artifact":{"present":true,"sha":sha,"run_id":42,"attempt":2,"conclusion":"pass"},
+        "coordinator":{"present":true,"sha":sha,"run_id":42,"attempt":2},
+        "required_proofs":[{"name":"policy","sha":sha,"run_id":42,"attempt":2,"terminal":true}]
+    });
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("observations.json");
+    let run = |value: &serde_json::Value| -> Result<serde_json::Value> {
+        fs::write(&input, serde_json::to_vec(value)?)?;
+        let output = Command::new(env!("CARGO_BIN_EXE_ub-review"))
+            .arg("gate-watchdog")
+            .arg("--observations")
+            .arg(&input)
+            .arg("--out")
+            .arg(temp.path())
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        read_json(&temp.path().join("review/gate_watchdog.json"))
+    };
+    assert_eq!(run(&current)?["conclusion"], "pass");
+    for path in ["/coordinator", "/required_proofs/0"] {
+        for (field, substitute) in [
+            ("sha", serde_json::json!("3".repeat(40))),
+            ("run_id", serde_json::json!(41)),
+            ("attempt", serde_json::json!(1)),
+        ] {
+            let mut changed = current.clone();
+            changed.pointer_mut(path).context("marker")?[field] = substitute;
+            let result = run(&changed)?;
+            assert_eq!(result["state"], "inconclusive", "{path}/{field}");
+            assert!(result["conclusion"].is_null());
+            changed
+                .pointer_mut(path)
+                .and_then(serde_json::Value::as_object_mut)
+                .context("marker object")?
+                .remove(field);
+            assert_eq!(
+                run(&changed)?["state"],
+                "inconclusive",
+                "missing {path}/{field}"
+            );
+        }
+    }
+    let mut pending = current.clone();
+    pending["required_proofs"][0]["terminal"] = serde_json::json!(false);
+    let waiting = run(&pending)?;
+    assert_eq!(waiting["state"], "pending");
+    assert_eq!(waiting["reason"], "awaiting-proof");
+    assert!(waiting["conclusion"].is_null());
+    pending["deadline_passed"] = serde_json::json!(true);
+    assert_eq!(run(&pending)?["state"], "inconclusive");
+    let unbound = serde_json::json!({
+        "runs": [{"run_id":42,"attempt":2,"status":"completed","conclusion":"success"}],
+        "gate_artifact":{"present":true,"sha":"","run_id":42,"attempt":2,"conclusion":"pass"}
+    });
+    for value in [unbound, serde_json::json!({"expected_sha":"   "})] {
+        fs::write(&input, serde_json::to_vec(&value)?)?;
+        let out = temp.path().join("invalid");
+        let output = Command::new(env!("CARGO_BIN_EXE_ub-review"))
+            .arg("gate-watchdog")
+            .arg("--observations")
+            .arg(&input)
+            .arg("--out")
+            .arg(&out)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("nonempty expected_sha"));
+        assert!(!out.join("review/gate_watchdog.json").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn merge_group_default_verifier_follows_the_admitted_tree_even_with_replacements() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    let commit = || -> Result<String> {
+        Ok(
+            run_capture_with_env(&repo, "git", &["rev-parse", "HEAD"], &[])?
+                .trim()
+                .to_owned(),
+        )
+    };
+    let base = commit()?;
+    write_file(
+        &repo.join("scripts/verify-bun-review-artifacts.py"),
+        "# fixture\n",
+    )?;
+    run(
+        &repo,
+        "git",
+        &["add", "scripts/verify-bun-review-artifacts.py"],
+    )?;
+    run(&repo, "git", &["commit", "-m", "add a verifier"])?;
+    let group = commit()?;
+    let config = temp.path().join("group.toml");
+    write_file(
+        &config,
+        "profile = \"gh-runner\"\n[repo]\nkind = \"rust\"\n",
+    )?;
+    let plan = |name: &str| -> Result<serde_json::Value> {
+        let out = temp.path().join(name);
+        run(
+            temp.path(),
+            env!("CARGO_BIN_EXE_ub-review"),
+            &[
+                "plan",
+                "--merge-group",
+                "--write",
+                "--root",
+                path_str(&repo)?,
+                "--config",
+                path_str(&config)?,
+                "--base",
+                &base,
+                "--head",
+                &group,
+                "--out",
+                path_str(&out)?,
+            ],
+        )?;
+        let plan = read_json(&out.join("plan.json"))?;
+        Ok(json_array_field(&plan, "sensors")?
+            .iter()
+            .find(|row| row["id"] == "artifact-verifier")
+            .context("no verifier in generic plan")?
+            .clone())
+    };
+    let clean = plan("ordinary")?;
+    assert_ne!(
+        clean["reason"],
+        "repository verifier scripts/verify-bun-review-artifacts.py is absent from the reviewed tree"
+    );
+    run(&repo, "git", &["replace", &group, &base])?;
+    assert_eq!(plan("substituted")?, clean);
+    Ok(())
+}
