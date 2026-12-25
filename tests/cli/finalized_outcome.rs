@@ -407,19 +407,43 @@ fn current_failing_assertion_survives_missing_evidence_and_legacy_check_enforcem
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
     let repo = dir.join("repo");
+    // Cargo prints the same package-relative harness label on both sides
+    // of this workspace. Only the member's assertion fails on head.
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
     write_file(
         &repo.join("Cargo.toml"),
-        "[package]\nname = \"required-case\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        "[package]\nname = \"required-case\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[workspace]\nmembers = [\"member\"]\n",
     )?;
     write_file(
-        &repo.join("Cargo.lock"),
-        "version = 4\n\n[[package]]\nname = \"required-case\"\nversion = \"0.1.0\"\n",
+        &repo.join("member/Cargo.toml"),
+        "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\nrequired-case = { path = \"..\" }\n",
     )?;
     write_file(
         &repo.join("tests/case.rs"),
+        "#[test]\nfn stable_value() { assert_eq!(required_case::answer(), 42); }\n",
+    )?;
+    write_file(
+        &repo.join("member/tests/case.rs"),
         "#[test]\nfn stable_value() { assert_eq!(required_case::answer(), 41); }\n",
     )?;
+    run(&repo, "cargo", &["generate-lockfile", "--offline"])?;
     init_minimal_repo(&repo)?;
+    run(
+        &repo,
+        "cargo",
+        &[
+            "test",
+            "--locked",
+            "--offline",
+            "-p",
+            "required-case",
+            "--test",
+            "case",
+            "stable_value",
+            "--",
+            "--exact",
+        ],
+    )?;
     let config = dir.join("profile.toml");
     write_file(
         &config,
@@ -432,7 +456,7 @@ required = true
 default = "always"
 [[proof.required]]
 id = "answer"
-command = "cargo test --locked --offline --test=case stable_value -- --exact"
+command = "cargo test --locked --offline -p member --test=case stable_value -- --exact"
 reason = "Require the committed value."
 cost = "focused-test"
 required = true
@@ -488,13 +512,14 @@ required = true
         }
         let text = fs::read_to_string(packet.join("running-summary.md"))?;
         assert!(
-            text.contains("`stable_value` in `tests/case.rs` failed on the reviewed commit."),
+            text.contains("`stable_value` in Cargo test target `case` of package `member` failed on the reviewed commit."),
             "{text}"
         );
         assert!(
             text.contains("`review/proof_receipts.json#/0/commands/0`"),
             "{text}"
         );
+        assert!(!text.contains("in `tests/case.rs`"), "{text}");
         assert!(!text.contains("passed on the reviewed commit"), "{text}");
     }
     let status = isolated_command(BIN, dir)
@@ -1063,7 +1088,7 @@ required = true
         );
         verify(&packet, TASKS, true)?;
         verify(&packet, PACKET, true)?;
-        let statement = "`checks::answer` in `tests/cli.rs` failed on the baseline with the selected tests and passed on the reviewed commit.";
+        let statement = "`checks::answer` in Cargo test target `cli` failed on the baseline with the selected tests and passed on the reviewed commit.";
         for saved in [false, true] {
             if saved {
                 run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;

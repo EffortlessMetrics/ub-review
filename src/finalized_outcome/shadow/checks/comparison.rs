@@ -26,6 +26,43 @@ fn case_segment(part: &str) -> bool {
         && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+fn cargo_name(name: &str) -> bool {
+    (1..=80).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+// Cargo's "Running tests/x.rs" is package relative, not a Git path.
+// Describe the selected target and the package only when unambiguous.
+fn harness_label(argv: &[String], target: &str) -> Option<String> {
+    let mut flags = argv.iter().map(String::as_str);
+    let mut package = None;
+    while let Some(flag) = flags.next() {
+        if matches!(flag, "--") {
+            break;
+        }
+        if matches!(flag, "--workspace") {
+            return None;
+        }
+        let value = if matches!(flag, "-p" | "--package") {
+            flags.next()?
+        } else if let Some(name) = flag.strip_prefix("--package=") {
+            name
+        } else {
+            continue;
+        };
+        if !cargo_name(value) || package.replace(value).is_some() {
+            return None;
+        }
+    }
+    let mut label = format!("Cargo test target `{target}`");
+    if let Some(package) = package {
+        label.push_str(&format!(" of package `{package}`"));
+    }
+    Some(label)
+}
+
 impl Comparison {
     pub(super) fn capture(
         &mut self,
@@ -104,10 +141,7 @@ impl Comparison {
         let target = label.strip_prefix("cargo-test:")?;
         let case = crate::focused_cargo_test_filter_name(&spec.argv)?;
         if !spec.argv.iter().any(|arg| arg == "--exact")
-            || !(1..=80).contains(&target.len())
-            || !target
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !cargo_name(target)
             || !(1..=128).contains(&case.len())
             || !case.split("::").all(case_segment)
         {
@@ -122,7 +156,10 @@ impl Comparison {
         };
         let required_sides = (result == "discriminating" && observed("base-plus-tests"))
             || (result == "head_failed" && self.witnesses.len() == 1);
-        (required_sides && observed("head")).then_some(pair)
+        if !required_sides || !observed("head") {
+            return None;
+        }
+        Some((harness_label(&spec.argv, target)?, pair.1))
     }
 
     pub(super) fn verify(
@@ -246,7 +283,10 @@ mod tests {
         comparison.witness("head", cases.clone());
         assert_eq!(
             comparison.exact_test(&spec, "head_failed"),
-            Some(("tests/cli.rs".to_owned(), "module::check".to_owned()))
+            Some((
+                "Cargo test target `cli`".to_owned(),
+                "module::check".to_owned()
+            ))
         );
         assert_eq!(comparison.exact_test(&spec, "head_passed"), None);
         assert_eq!(comparison.exact_test(&spec, "discriminating"), None);
@@ -263,7 +303,10 @@ mod tests {
         comparison.witness("base-plus-tests", cases.clone());
         assert_eq!(
             comparison.exact_test(&spec, "discriminating"),
-            Some(("tests/cli.rs".to_owned(), "module::check".to_owned()))
+            Some((
+                "Cargo test target `cli`".to_owned(),
+                "module::check".to_owned()
+            ))
         );
         let mut broad = spec.clone();
         broad.argv.truncate(broad.argv.len() - 2);
@@ -272,6 +315,48 @@ mod tests {
         multiple.insert(("tests/other.rs".to_owned(), "module::check".to_owned()));
         comparison.witness("head", multiple);
         assert_eq!(comparison.exact_test(&spec, "discriminating"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn harness_label_stops_at_libtest_args_and_rejects_incomplete_package_names() {
+        let flags = ["--offline", "--", "-p", "ignored"].map(String::from);
+        assert_eq!(
+            harness_label(&flags, "check"),
+            Some("Cargo test target `check`".to_owned())
+        );
+        let package = ["-p", "xtask", "--", "--exact"].map(String::from);
+        assert_eq!(
+            harness_label(&package, "check"),
+            Some("Cargo test target `check` of package `xtask`".to_owned())
+        );
+        assert_eq!(harness_label(&["--package".into()], "check"), None);
+        assert_eq!(harness_label(&["--package=".into()], "check"), None);
+        assert_eq!(harness_label(&["--workspace".into()], "check"), None);
+        assert_eq!(harness_label(&["-p".into(), "x".repeat(81)], "check"), None);
+    }
+
+    #[test]
+    fn package_context_requires_one_short_literal_selection() -> Result<()> {
+        for (flags, expected) in [
+            ("-p xtask", true),
+            ("--package xtask", true),
+            ("--package=xtask", true),
+            ("-p xtask --package=other", false),
+            ("--workspace", false),
+            ("-p xtask --workspace", false),
+            ("--package=xtask:1.2.3", false),
+        ] {
+            let spec = crate::focused_cargo_test_command_spec(&format!(
+                "cargo test --locked {flags} --test check same -- --exact"
+            ))
+            .context("package test")?;
+            assert_eq!(
+                harness_label(&spec.argv, "check"),
+                expected.then(|| "Cargo test target `check` of package `xtask`".to_owned()),
+                "{flags}"
+            );
+        }
         Ok(())
     }
 
@@ -290,7 +375,7 @@ mod tests {
             comparison.witness("head", BTreeSet::from([(path.clone(), name.clone())]));
             assert_eq!(
                 comparison.exact_test(&spec, "head_failed"),
-                show.then_some((path, name))
+                show.then_some((format!("Cargo test target `{target}`"), name))
             );
         }
         Ok(())

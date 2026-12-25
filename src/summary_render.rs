@@ -1142,7 +1142,7 @@ fn render_shadow_result(
             }) = guidance.get(id)
         {
             text.push_str(&format!(
-                "    - `{case}` in `{harness}` failed on the reviewed commit. Inspect the failure and rerun this case after the fix (`review/proof_receipts.json#/{receipt}/commands/0`).\n"
+                "    - `{case}` in {harness} failed on the reviewed commit. Inspect the failure and rerun this case after the fix (`review/proof_receipts.json#/{receipt}/commands/0`).\n"
             ));
         }
         if reason == "invalid_receipt"
@@ -1181,7 +1181,7 @@ fn render_shadow_result(
             .find(|hint| matches!(hint, Guidance::Compared { .. }))
     {
         text.push_str(&format!(
-            "  - `{case}` in `{harness}` failed on the baseline with the selected tests and passed on the reviewed commit. (`review/proof_receipts.json#/{receipt}/commands`)\n"
+            "  - `{case}` in {harness} failed on the baseline with the selected tests and passed on the reviewed commit. (`review/proof_receipts.json#/{receipt}/commands`)\n"
         ));
     }
     if remaining > 5 {
@@ -1448,7 +1448,7 @@ mod tests {
         use crate::finalized_outcome::shadow::{Guidance, Problem};
         let comparison = |case: &str| Guidance::Compared {
             receipt: 3,
-            harness: "tests/cli.rs".to_owned(),
+            harness: "Cargo test target `cli`".to_owned(),
             case: case.to_owned(),
         };
         let hints = BTreeMap::from([
@@ -1474,7 +1474,7 @@ mod tests {
                 "- Shadow CI `NOT_PROVEN` · review `not_proven` (`review/finalized_outcome.json`)\n",
                 "  - Required `proof:missing` · `invalid_receipt` (`#/obligations/2`)\n",
                 "    - No head test ran. Check the Cargo test target and filter, then rerun a matching case. (`review/proof_receipts.json#/5`)\n",
-                "  - `first` in `tests/cli.rs` failed on the baseline with the selected tests and passed on the reviewed commit. (`review/proof_receipts.json#/3/commands`)\n"
+                "  - `first` in Cargo test target `cli` failed on the baseline with the selected tests and passed on the reviewed commit. (`review/proof_receipts.json#/3/commands`)\n"
             )
         );
         text.clear();
