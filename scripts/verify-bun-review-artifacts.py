@@ -9702,8 +9702,8 @@ def named_integration_target(argv: list[str]) -> str | None:
 
 def changed_cargo_module(argv: list[str], paths: list[str], target: str) -> str | None:
     """Require one locked, offline, explicitly selected module case."""
-    if (len(argv) not in (8, 9) or argv[:2] != ["cargo", "test"]
-            or argv[2:-5] not in (["--locked", "--offline"], ["--offline", "--locked"], ["--frozen"])
+    if (len(argv) != 9 or argv[:2] != ["cargo", "test"]
+            or argv[2:-5] not in (["--locked", "--offline"], ["--offline", "--locked"])
             or argv[-5:-3] != ["--test", target[6:-3]] or argv[-2:] != ["--", "--exact"]):
         return None
     match = re.fullmatch(r"([a-zA-Z_][a-zA-Z_0-9]*)::[a-zA-Z_][a-zA-Z_0-9]*", argv[-3])

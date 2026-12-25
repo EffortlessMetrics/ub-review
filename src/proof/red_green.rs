@@ -175,10 +175,7 @@ fn named_test_module<'s, 'd>(
         return None;
     };
     if !spec.env.is_empty()
-        || !matches!(
-            flags,
-            ["--locked", "--offline"] | ["--offline", "--locked"] | ["--frozen"]
-        )
+        || !matches!(flags, ["--locked", "--offline"] | ["--offline", "--locked"])
         || name.is_empty()
         || !name
             .bytes()
@@ -1237,7 +1234,7 @@ mod tests {
     }
 
     #[test]
-    fn changed_test_module_needs_one_offline_exact_case_in_one_harness() {
+    fn changed_test_module_needs_one_offline_exact_case_in_one_harness() -> Result<()> {
         let path = "tests/cli/checks.rs";
         let mut diff = test_diff();
         diff.changed_files = vec!["src/lib.rs".into(), path.into()];
@@ -1247,26 +1244,29 @@ mod tests {
         };
         let case = ("tests/cli.rs".to_owned(), "checks::answer".to_owned());
         let witness = CargoWitness::Cases(BTreeSet::from([case.clone()]));
-        for flags in ["--locked --offline", "--offline --locked", "--frozen"] {
-            let cmd = spec(&format!(
-                "cargo test {flags} --test cli checks::answer -- --exact"
-            ));
+        for flags in ["--locked --offline", "--offline --locked"] {
+            let command = format!("cargo test {flags} --test cli checks::answer -- --exact");
+            let cmd = focused_cargo_test_command_spec(&command)
+                .context("broker refused explicit locked test")?;
             assert_eq!(
                 named_test_module(&cmd, &diff),
                 Some(("tests/cli.rs".into(), "checks::answer", path))
             );
             assert_eq!(witness.changed_test_module(&cmd, &diff), Some(path));
         }
+        let frozen = "cargo test --frozen --test cli checks::answer -- --exact";
+        assert!(focused_cargo_test_command_spec(frozen).is_none());
         for args in [
+            frozen,
             "cargo test --offline --test cli checks::answer -- --exact",
             "cargo test --locked --test cli checks::answer -- --exact",
-            "cargo test --frozen --test cli checks::answer",
-            "cargo test --frozen --package other --test cli checks::answer -- --exact",
-            "cargo test --frozen --test cli checks::answer -- --exact --ignored",
-            "cargo test --frozen --test cli checks::different -- --exact",
-            "cargo test --frozen --test cli checks::other::answer -- --exact",
-            "cargo test --frozen --test cli ../checks::answer -- --exact",
-            "cargo test --frozen --test other checks::answer -- --exact",
+            "cargo test --locked --offline --test cli checks::answer",
+            "cargo test --locked --offline --package other --test cli checks::answer -- --exact",
+            "cargo test --locked --offline --test cli checks::answer -- --exact --ignored",
+            "cargo test --locked --offline --test cli checks::different -- --exact",
+            "cargo test --locked --offline --test cli checks::other::answer -- --exact",
+            "cargo test --locked --offline --test cli ../checks::answer -- --exact",
+            "cargo test --locked --offline --test other checks::answer -- --exact",
         ] {
             assert_eq!(
                 witness.changed_test_module(&spec(args), &diff),
@@ -1274,7 +1274,7 @@ mod tests {
                 "{args}"
             );
         }
-        let mut cmd = spec("cargo test --frozen --test cli checks::answer -- --exact");
+        let mut cmd = spec("cargo test --locked --offline --test cli checks::answer -- --exact");
         let other = ("tests/other.rs".to_owned(), case.1.clone());
         for cases in [vec![other.clone()], vec![case, other]] {
             assert_eq!(
@@ -1294,6 +1294,7 @@ mod tests {
         }
         cmd.env.insert("VAR".into(), "altered".into());
         assert_eq!(witness.changed_test_module(&cmd, &diff), None);
+        Ok(())
     }
 
     #[test]
