@@ -186,6 +186,10 @@ impl RevisionIdentity {
         self.head.commit_oid()
     }
 
+    pub(crate) fn reviewed_tree(&self) -> &str {
+        self.reviewed.tree_oid()
+    }
+
     /// Independently bind recorded anchor text to this identity's diff bytes.
     pub(crate) fn matches_diff_bytes(&self, bytes: &[u8]) -> bool {
         Self::diff_digest(bytes) == self.diff

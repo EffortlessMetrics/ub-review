@@ -7226,6 +7226,10 @@ required = true
 }
 
 fn run_impact_fixture_with_config(dir: &Path, config: &Path) -> Result<()> {
+    run_impact_fixture_with_tools(dir, config, "cargo-allow")
+}
+
+fn run_impact_fixture_with_tools(dir: &Path, config: &Path, tools: &str) -> Result<()> {
     let repo = dir.join("repo");
     run(
         dir,
@@ -7248,7 +7252,7 @@ fn run_impact_fixture_with_config(dir: &Path, config: &Path) -> Result<()> {
             "--model-mode",
             "off",
             "--tools",
-            "cargo-allow",
+            tools,
         ],
     )?;
     Ok(())
@@ -9955,6 +9959,128 @@ required = true
     assert_eq!(gate["required_proof"]["passed"], 0);
     assert_eq!(gate["required_proof"]["skipped"], 1);
     assert_ne!(gate["gate_result"], "pass");
+    Ok(())
+}
+
+#[test]
+fn saved_summary_requires_the_observed_cargo_selection_and_test_patch() -> Result<()> {
+    use sha2::{Digest, Sha256};
+
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    let out = dir.join("packet");
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
+    run_required_impact_fixture(
+        dir,
+        "gh-runner-full",
+        "cargo test --locked --package impact-fixture --test smoke",
+        "focused-test",
+    )?;
+    let summary = || -> Result<String> {
+        run(
+            dir,
+            env!("CARGO_BIN_EXE_ub-review"),
+            &["summary", "--run-dir", path_str(&out)?],
+        )?;
+        Ok(fs::read_to_string(out.join("running-summary.md"))?)
+    };
+    let verify = |expected| -> Result<()> {
+        for reader in [
+            "reconcile-task-projections.py",
+            "verify-bun-review-artifacts.py",
+        ] {
+            finalized_outcome::verify(&out, reader, expected)?;
+        }
+        Ok(())
+    };
+    let comparison = || -> Result<String> {
+        let proofs = read_json(&out.join("review/proof_receipts.json"))?;
+        let receipt = &proofs[0];
+        assert_eq!(receipt["result"], "discriminating", "{}", receipt["reason"]);
+        let id = json_str_field(receipt, "id")?;
+        let prefix = format!("proof/{id}/base-plus-tests");
+        assert!(
+            out.join(&prefix)
+                .join("base-plus-tests-selection.json")
+                .is_file()
+        );
+        assert!(summary()?.contains("Shadow CI `"));
+        Ok(prefix)
+    };
+
+    // An unchanged integration test runs on both revisions without a patch.
+    let first = comparison()?;
+    finalized_outcome::verify(&out, "reconcile-task-projections.py", true)?;
+    assert!(!out.join(&first).join("base-plus-tests.patch").exists());
+    let smoke = repo.join("tests/smoke.rs");
+    fs::write(
+        &smoke,
+        format!(
+            "{}\n// Check the repaired value.\n",
+            fs::read_to_string(&smoke)?
+        ),
+    )?;
+    run(&repo, "git", &["add", "tests/smoke.rs"])?;
+    run(&repo, "git", &["commit", "--amend", "--no-edit"])?;
+    // Preserve the full reader's sensor and coverage inventory while
+    // keeping this offline test focused on the actual Cargo commands.
+    let tools = "tokmd,cargo-allow,ripr,unsafe-review,ast-grep,actionlint,coverage";
+    let config = dir.join("config.toml");
+    let mut profile = fs::read_to_string(&config)?;
+    for tool in tools.split(',') {
+        profile.push_str(&format!(
+            "\n[tools.{tool}]\nenabled = false\nrequired = false\n"
+        ));
+    }
+    fs::write(&config, profile)?;
+    run_impact_fixture_with_tools(dir, &config, tools)?;
+    let prefix = comparison()?;
+    verify(true)?;
+    let patch = format!("{prefix}/base-plus-tests.patch");
+    let selection = format!("{prefix}/base-plus-tests-selection.json");
+    assert!(!fs::read(out.join(&patch))?.is_empty());
+    let manifest_path = out.join("review/finalization_sources.json");
+    let original = fs::read(&manifest_path)?;
+    let reject = |case: &str, paths: &[&str], replacement: Option<&[u8]>| -> Result<()> {
+        let mut manifest = read_json(&manifest_path)?;
+        let sources = manifest["run_sources"].as_object_mut().context("sources")?;
+        let mut saved = Vec::new();
+        for path in paths {
+            let file = out.join(path);
+            saved.push((file.clone(), fs::read(&file)?));
+            assert!(sources.remove(*path).is_some());
+            if let Some(data) = replacement {
+                fs::write(&file, data)?;
+                sources.insert((*path).into(), format!("{:x}", Sha256::digest(data)).into());
+            } else {
+                fs::remove_file(file)?;
+            }
+        }
+        let edited = serde_json::to_vec_pretty(&manifest)?;
+        fs::write(&manifest_path, &edited)?;
+        let result = summary()?;
+        assert!(result.contains("Recorded evidence unavailable"), "{case}");
+        assert!(!result.contains("Shadow CI `"), "{case}");
+        verify(false)?;
+        assert_eq!(fs::read(&manifest_path)?, edited);
+        for (file, data) in saved {
+            fs::write(file, data)?;
+        }
+        fs::write(&manifest_path, &original)?;
+        Ok(())
+    };
+    reject("empty patch", &[&patch], Some(b""))?;
+    reject("different patch", &[&patch], Some(b"other"))?;
+    reject("empty selection", &[&selection], Some(b"{}"))?;
+    reject("missing patch", &[&patch], None)?;
+    reject("missing selection and patch", &[&selection, &patch], None)?;
+    comparison()?;
+    assert_eq!(
+        fs::read_to_string(dir.join("test-processes"))?,
+        "42\n41\n42\n41\n"
+    );
     Ok(())
 }
 

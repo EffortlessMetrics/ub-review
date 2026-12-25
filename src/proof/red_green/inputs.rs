@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::git_text_owned;
 
 mod production;
+pub(crate) mod recorded;
 
 type Inputs = BTreeMap<String, String>;
 
@@ -54,6 +55,11 @@ fn regular_path(root: &Path, path: &str) -> Result<PathBuf> {
 // Only the conventional local debug-profile spelling is supported. Never
 // trust arbitrary paths or filenames printed by a command on stderr.
 fn dep_file(root: &Path, target: &str, diagnostics: &str) -> Result<PathBuf> {
+    let exe = executable(target, diagnostics)?;
+    Ok(root.join(regular_path(root, &format!("{exe}.d"))?))
+}
+
+fn executable<'a>(target: &str, diagnostics: &'a str) -> Result<&'a str> {
     let mut rows = diagnostics
         .lines()
         .filter_map(|s| s.trim_start().strip_prefix("Running "))
@@ -88,7 +94,7 @@ fn dep_file(root: &Path, target: &str, diagnostics: &str) -> Result<PathBuf> {
             && hash.bytes().all(|c| c.is_ascii_hexdigit()),
         "invalid Cargo integration executable"
     );
-    Ok(root.join(regular_path(root, &format!("{exe}.d"))?))
+    Ok(exe)
 }
 
 /// Cargo compiles production dependencies separately from the test harness.
@@ -180,7 +186,7 @@ fn read_stream(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 enum CargoOutput {
     Executable,
     EmptyCheck,
@@ -385,6 +391,100 @@ mod tests {
             assert_eq!(record["selection_sha256"], crate::sha256_hex(&data));
         }
         result
+    }
+
+    #[test]
+    fn only_a_matching_empty_metadata_rule_is_an_unused_check_output() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dep = temp.path().join("example-0123456789abcdef.d");
+        let metadata = dep.with_file_name("libexample-0123456789abcdef.rmeta");
+        let classify = |path: &Path, last: &str| {
+            let info = format!("header\n\n{}: tests/example.rs\n{last}", path.display());
+            output(&dep, &info, "tests/example.rs")
+        };
+        assert_eq!(classify(&metadata, "")?, CargoOutput::Other);
+        fs::write(&metadata, b"")?;
+        assert_eq!(
+            classify(&metadata, "tests/example.rs:\n")?,
+            CargoOutput::EmptyCheck
+        );
+        assert_eq!(
+            classify(&metadata, "lib.rlib: tests/example.rs\n")?,
+            CargoOutput::Other
+        );
+        assert_eq!(
+            classify(&metadata.with_extension("rlib"), "")?,
+            CargoOutput::Other
+        );
+        assert_eq!(
+            classify(&dep.with_extension(""), "")?,
+            CargoOutput::Executable
+        );
+        fs::write(&metadata, b"linked")?;
+        assert_eq!(classify(&metadata, "")?, CargoOutput::Other);
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_comparison_rechecks_tree_blobs_transplants_and_both_streams() -> Result<()> {
+        use recorded::RecordedInputs;
+        use serde_json::{Value, json};
+
+        let target = "tests/smoke.rs";
+        let oid = "a".repeat(40);
+        let other = "b".repeat(40);
+        let diagnostic = b"Running tests/smoke.rs (target/debug/deps/smoke-0123456789abcdef)";
+        let head = json!({
+            "target":target, "tree":oid, "stdout_sha256":"out", "stderr_sha256":"err",
+            "inputs":{"Cargo.toml":oid, "tests/smoke.rs":oid, "fixture/lib.rs":oid, "fixture/Cargo.toml":oid},
+            "production_inputs":{"Cargo.toml":oid, "src/lib.rs":oid, "fixture/lib.rs":oid, "fixture/Cargo.toml":oid},
+        });
+        let mut base = head.clone();
+        base["tree"] = json!(other);
+        base["production_inputs"]["src/lib.rs"] = json!(other);
+        base["transplanted_paths"] = json!([target]);
+        base["selection_sha256"] = json!("selection");
+        let selected = BTreeSet::from([target.to_owned()]);
+        let compare = |left: &Value, right: &Value| -> Result<()> {
+            let left: RecordedInputs = serde_json::from_value(left.clone())?;
+            let right: RecordedInputs = serde_json::from_value(right.clone())?;
+            left.bind_streams("out", "err", diagnostic)?;
+            right.bind_streams("out", "err", diagnostic)?;
+            left.compare(right, target, &oid, &selected)
+        };
+        compare(&head, &base)?;
+        for (key, bad) in [
+            ("tree", json!(other)),
+            ("tree", json!("0".repeat(40))),
+            ("stdout_sha256", json!("other")),
+            ("stderr_sha256", json!("other")),
+            ("target", json!("tests/other.rs")),
+            ("transplanted_paths", json!([])),
+            ("inputs", Value::Null),
+            ("production_inputs", json!({})),
+        ] {
+            let mut wrong = head.clone();
+            wrong[key] = bad;
+            assert!(compare(&wrong, &base).is_err(), "{key}");
+        }
+        for (field, path, replacement) in [
+            ("inputs", target, other.as_str()),
+            ("production_inputs", target, &oid),
+            ("production_inputs", "src/lib.rs", "invalid"),
+            ("production_inputs", "fixture/lib.rs", &other),
+            ("production_inputs", "Cargo.toml", &other),
+            ("production_inputs", "../not-local.rs", &oid),
+        ] {
+            let mut wrong = base.clone();
+            wrong[field][path] = json!(replacement);
+            assert!(compare(&head, &wrong).is_err(), "{field} {path}");
+        }
+        for paths in [json!([]), json!([target, target]), json!(["src/lib.rs"])] {
+            let mut wrong = base.clone();
+            wrong["transplanted_paths"] = paths;
+            assert!(compare(&head, &wrong).is_err());
+        }
+        Ok(())
     }
 
     #[test]

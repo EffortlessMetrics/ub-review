@@ -11,8 +11,10 @@ use super::{
     BTreeMap, DiffContext, EVENTS, PLAN, RECEIPTS, RevisionRef, RunHealth, SNAPSHOT, Sources,
     TERMINAL, digest, evidence, identifier, rows,
 };
+use crate::revision_identity::RevisionIdentity;
 use crate::{RequiredProofPolicy, ToolPolicy, proof::proof_policy_requester};
 
+mod comparison;
 mod proofs;
 mod sensors;
 
@@ -20,6 +22,7 @@ type Observation = std::result::Result<(String, Verdict), Gap>;
 
 pub(super) struct Run<'a> {
     pub(super) revision: &'a RevisionRef,
+    identity: &'a RevisionIdentity,
     pub(super) plan: &'a Value,
     pub(super) proofs: Value,
     pub(super) requests: Value,
@@ -35,6 +38,7 @@ impl<'a> Run<'a> {
     pub(super) fn read(
         sources: &mut Sources<'_>,
         revision: &'a RevisionRef,
+        identity: &'a RevisionIdentity,
         plan: &'a Value,
         accounting: &'a Value,
     ) -> Result<Self> {
@@ -104,6 +108,7 @@ impl<'a> Run<'a> {
         );
         Ok(Self {
             revision,
+            identity,
             plan,
             proofs,
             requests,
@@ -255,7 +260,7 @@ impl<'a> Run<'a> {
                     .is_none(),
                 "duplicate proof policy {id}"
             );
-            let result = self.proof(sources, &id, &command, &cost, timeout)?;
+            let result = self.proof(sources, &id, &command, &cost, timeout, diff)?;
             checks.insert(
                 id,
                 Check {

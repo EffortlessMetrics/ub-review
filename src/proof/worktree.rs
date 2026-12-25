@@ -13,7 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::*;
 
@@ -22,7 +22,8 @@ mod integration;
 pub(crate) const BASE_PLUS_TESTS_SELECTION_SCHEMA: &str = "ub-review.base_plus_tests_selection.v1";
 
 /// What the base+tests patch builder decided about one changed file.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct BasePlusTestsFileSelection {
     pub(crate) path: String,
     /// `whole-file`, `hunk-split`, `legacy-path-filter`, or `excluded`.
@@ -34,7 +35,8 @@ pub(crate) struct BasePlusTestsFileSelection {
 
 /// Receipt of how the base+tests patch was assembled, written next to the patch
 /// so a reader can see which changes reached the base run and which did not.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct BasePlusTestsSelection {
     pub(crate) schema: String,
     pub(crate) base: String,
@@ -44,11 +46,11 @@ pub(crate) struct BasePlusTestsSelection {
     /// into `base_patch_failed` rather than run a misleading base proof.
     pub(crate) refusal: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    proof_id: Option<String>,
+    pub(crate) proof_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    cargo_integration: Option<String>,
+    pub(crate) cargo_integration: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    patch_sha256: Option<String>,
+    pub(crate) patch_sha256: Option<String>,
     #[serde(skip)]
     mixed_rust: bool,
     #[serde(skip)]

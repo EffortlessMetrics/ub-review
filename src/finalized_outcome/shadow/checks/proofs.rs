@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
-use super::{BTreeMap, Gap, Observation, Run, Sources, Verdict, digest, identifier, rows, sensors};
+use super::comparison::Comparison;
+use super::{
+    BTreeMap, DiffContext, Gap, Observation, Run, Sources, Verdict, digest, identifier, rows,
+    sensors,
+};
 
 const LANE: &str = "intelligent-ci-policy";
 
@@ -19,6 +23,7 @@ impl Run<'_> {
         command: &str,
         cost: &str,
         timeout: u64,
+        diff: &DiffContext,
     ) -> Result<Observation> {
         // IDs attached by model proposals and a shared receipt's first owner
         // cannot stand in for the configured consumer of this exact command.
@@ -96,6 +101,7 @@ impl Run<'_> {
         let commands = rows(&proof["commands"])?;
         // Capture every attempted side, including compiler errors and
         // non-discriminating comparisons which cannot earn proof credit.
+        let mut comparison = Comparison::default();
         for execution in commands {
             let side = execution["side"].as_str().context("missing proof side")?;
             ensure!(
@@ -113,19 +119,7 @@ impl Run<'_> {
                 );
                 sources.raw(&path)?;
             }
-            if let Some(expected) = execution.get("cargo_test_inputs_sha256") {
-                let path = format!("{prefix}/cargo-test-inputs.json");
-                sources.raw(&path)?;
-                ensure!(*expected == sources.run[&path], "changed Cargo inputs");
-            }
-            if side == "base-plus-tests" {
-                for name in ["base-plus-tests.patch", "base-plus-tests-selection.json"] {
-                    let path = format!("{prefix}/{name}");
-                    if sources.present(&path)? {
-                        sources.raw(&path)?;
-                    }
-                }
-            }
+            comparison.capture(sources, pid, side, execution)?;
         }
         let result = proof["result"].as_str().context("invalid result")?;
         let verdict = match result {
@@ -152,8 +146,8 @@ impl Run<'_> {
         {
             return Ok(Err(Gap::InvalidReceipt));
         }
-        let test =
-            cost == "focused-test" && crate::focused_cargo_test_command_spec(command).is_some();
+        let spec = crate::focused_cargo_test_command_spec(command);
+        let test = cost == "focused-test" && spec.is_some();
         let build = cost == "focused-build" && crate::focused_build_command_spec(command).is_some();
         if !(test
             && matches!(
@@ -201,8 +195,12 @@ impl Run<'_> {
             let stderr = format!("{prefix}/stderr.txt");
             let output = sources.raw(&stdout)?;
             let diagnostics = sources.raw(&stderr)?;
-            if test && !sensors::cargo_cases(command, &output, &diagnostics, success) {
-                return Ok(Err(Gap::InvalidReceipt));
+            if test {
+                let Some(cases) = sensors::cargo_cases(command, &output, &diagnostics, success)
+                else {
+                    return Ok(Err(Gap::InvalidReceipt));
+                };
+                comparison.witness(side, cases);
             }
             if build
                 && success
@@ -237,6 +235,9 @@ impl Run<'_> {
         }
         if !receipt.contains_key("head") {
             return Ok(Err(Gap::InvalidReceipt));
+        }
+        if result == "discriminating" {
+            comparison.verify(self, diff, &spec.context("missing comparison command")?)?;
         }
         Ok(Ok((
             digest(&json!({"result":result, "commands":receipt}))?,

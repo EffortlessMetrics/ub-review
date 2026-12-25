@@ -53,7 +53,8 @@ impl Run<'_> {
             return Ok(Err(Gap::InvalidReceipt));
         }
         let mut threshold = Value::Null;
-        let verdict = if id == "cargo-test" && !cargo_cases(command, &output, &diagnostics, success)
+        let verdict = if id == "cargo-test"
+            && cargo_cases(command, &output, &diagnostics, success).is_none()
         {
             return Ok(Err(if success {
                 Gap::InvalidReceipt
@@ -250,7 +251,12 @@ fn compiler_error(diagnostics: &[u8]) -> bool {
     false
 }
 
-pub(super) fn cargo_cases(command: &str, output: &[u8], diagnostics: &[u8], success: bool) -> bool {
+pub(super) fn cargo_cases(
+    command: &str,
+    output: &[u8],
+    diagnostics: &[u8],
+    success: bool,
+) -> Option<std::collections::BTreeSet<(String, String)>> {
     let argv = command
         .split_whitespace()
         .map(str::to_owned)
@@ -259,7 +265,7 @@ pub(super) fn cargo_cases(command: &str, output: &[u8], diagnostics: &[u8], succ
         std::str::from_utf8(output),
         std::str::from_utf8(diagnostics),
     ) else {
-        return false;
+        return None;
     };
-    crate::proof::red_green::libtest_cases(stdout, success, stderr, &argv).is_some()
+    crate::proof::red_green::libtest_cases(stdout, success, stderr, &argv)
 }

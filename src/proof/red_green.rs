@@ -10,11 +10,12 @@ use crate::task_ledger::TaskNonExecutionDisposition;
 use crate::*;
 
 mod inputs;
+pub(crate) use inputs::recorded::RecordedInputs;
 
 /// Cargo returns 101 for both compilation errors and failing tests, and
 /// returns zero when a filter selected nothing. Keep the process outcome in
 /// the command receipt. A test verdict additionally requires completed cases.
-enum CargoWitness {
+pub(crate) enum CargoWitness {
     NotApplicable,
     Unproven,
     Cases(BTreeSet<(String, String)>),
@@ -54,7 +55,7 @@ impl CargoWitness {
         matches!(self, Self::Unproven)
     }
 
-    fn comparable_to(&self, head: &Self) -> bool {
+    pub(crate) fn comparable_to(&self, head: &Self) -> bool {
         match (self, head) {
             (Self::Cases(base), Self::Cases(head)) => !base.is_disjoint(head),
             (Self::NotApplicable, _) => true,
@@ -64,7 +65,7 @@ impl CargoWitness {
 
     /// The executable decides whether a dependency comparison is needed,
     /// independent of how Cargo selected it or which input actually changed.
-    fn integration_root(&self) -> Option<&str> {
+    pub(crate) fn integration_root(&self) -> Option<&str> {
         let Self::Cases(cases) = self else {
             return None;
         };
@@ -75,14 +76,14 @@ impl CargoWitness {
         })
     }
 
-    fn only_harness(&self, target: &str) -> bool {
+    pub(crate) fn only_harness(&self, target: &str) -> bool {
         matches!(self, Self::Cases(cases) if !cases.is_empty() && cases.iter().all(|(name, _)| name == target))
     }
 
     /// Only an observed, single root integration harness permits limiting
     /// the test transplant to tests/. Neither a request label nor a filter
     /// proves which binary Cargo actually ran.
-    fn changed_integration_test<'a>(
+    pub(crate) fn changed_integration_test<'a>(
         &'a self,
         head: &ProofCommandSpec,
         base: &ProofCommandSpec,

@@ -289,7 +289,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
             && accounting["revision"] == json!(revision),
         "revision or plan mismatch"
     );
-    let mut run = checks::Run::read(&mut sources, &revision, &plan, &accounting)?;
+    let mut run = checks::Run::read(&mut sources, &revision, &identity, &plan, &accounting)?;
     run.check_policy(&config, &resolved, &profile, &tools, &tool_status, &metrics)?;
     let (policy, required, health) = run.classify(
         &mut sources,

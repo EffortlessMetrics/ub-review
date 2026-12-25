@@ -132,6 +132,12 @@ Check both against the intended PR before acting.
   points into `review/finalized_outcome.json`. The compatibility gate still
   controls enforcement. A green compatibility gate can coexist with
   `NOT_PROVEN`.
+- For a focused Cargo repair, compare the same harness and test on both
+  revisions. The reviewed commit must pass and the baseline must fail that
+  test. A compiler error or an empty filter supplies no repair evidence.
+  Keep the per-command streams, Cargo input records and test selection in
+  `proof/<receipt-id>/` together. A selection that applied test changes
+  also requires the exact `base-plus-tests.patch`.
 - **Publication** reports delivery separately. A prepared review still
   needs confirmation. A confirmed post can coexist with missing code proof.
   The payload and post metrics lower in the summary describe the original
