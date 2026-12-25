@@ -41,11 +41,14 @@ fn production_roots(root: &Path, tree: &str) -> Result<BTreeSet<String>> {
         "unsupported Cargo build script"
     );
     let mut roots = BTreeSet::new();
+    let automatic = |key: &str| package.get(key).and_then(toml::Value::as_bool) != Some(false);
     for path in files.split_terminator('\0') {
-        if matches!(path, "src/lib.rs" | "src/main.rs")
-            || (path.starts_with("src/bin/")
-                && path.ends_with(".rs")
-                && (path.ends_with("/main.rs") || path.matches('/').count() == 2))
+        if (path == "src/lib.rs" && automatic("autolib"))
+            || (automatic("autobins")
+                && (path == "src/main.rs"
+                    || (path.starts_with("src/bin/")
+                        && path.ends_with(".rs")
+                        && (path.ends_with("/main.rs") || path.matches('/').count() == 2))))
         {
             roots.insert(path.to_owned());
         }
@@ -62,7 +65,19 @@ fn production_roots(root: &Path, tree: &str) -> Result<BTreeSet<String>> {
                 path.starts_with("src/") && path.ends_with(".rs"),
                 "nonstandard Cargo production target"
             );
-            roots.insert(path.to_owned());
+            if entry.get("required-features").is_some() {
+                roots.remove(path);
+            } else {
+                roots.insert(path.to_owned());
+            }
+        } else if let Some(name) = entry.get("name").and_then(toml::Value::as_str)
+            && entry.get("required-features").is_some()
+        {
+            roots.remove(&format!("src/bin/{name}.rs"));
+            roots.remove(&format!("src/bin/{name}/main.rs"));
+            if package.get("name").and_then(toml::Value::as_str) == Some(name) {
+                roots.remove("src/main.rs");
+            }
         }
     }
     ensure!(!roots.is_empty(), "no supported Cargo production target");
@@ -88,7 +103,7 @@ pub(super) fn collect(root: &Path, tree: &str) -> Result<Inputs> {
         ensure!(entry.file_type()?.is_file(), "non-regular Cargo dep-info");
         bytes = bytes.saturating_add(entry.metadata()?.len());
         ensure!(bytes <= 32 * 1024 * 1024, "large Cargo dependency set");
-        let text = rule(&file)?;
+        let (text, executable) = rule(&file)?;
         let first = text
             .split(' ')
             .next()
@@ -98,7 +113,9 @@ pub(super) fn collect(root: &Path, tree: &str) -> Result<Inputs> {
         }
         let source = regular_path(&root, first)?;
         let source = source.to_str().context("non-UTF8 Cargo dependency")?;
-        if !source.starts_with("src/") && !source.contains("/src/") {
+        // A library may use a nonstandard crate root and include a fixture
+        // outside its package. Exempt only actual integration executables.
+        if executable && source.starts_with("tests/") {
             continue;
         }
         if expected.contains(source) {

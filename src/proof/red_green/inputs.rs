@@ -180,7 +180,7 @@ fn read_stream(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
-fn rule(dep: &Path) -> Result<String> {
+fn rule(dep: &Path) -> Result<(String, bool)> {
     ensure!(dep.metadata()?.len() <= 1024 * 1024, "large Cargo dep-info");
     let info = fs::read_to_string(dep)?;
     let sources = info
@@ -193,13 +193,21 @@ fn rule(dep: &Path) -> Result<String> {
         !sources.contains(['\\', '\t', '\r']),
         "unsupported Cargo dep-info escape"
     );
-    Ok(sources.to_owned())
+    // rustc names the linked executable directly in the second rule. A
+    // path dependency under tests/ produces a library instead and must count.
+    let executable = dep.with_extension("");
+    let executable = executable.to_str().context("invalid Cargo output name")?;
+    let is_executable = info.lines().nth(2).is_some_and(|row| {
+        row.strip_prefix(executable)
+            .is_some_and(|suffix| suffix.starts_with(": ") || suffix.starts_with(".exe: "))
+    });
+    Ok((sources.to_owned(), is_executable))
 }
 
 fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<Inputs> {
     let root = root.canonicalize()?;
     let dep = dep_file(&root, target, diagnostics)?;
-    let sources = rule(&dep)?;
+    let (sources, _) = rule(&dep)?;
     let mut inputs = Inputs::new();
     for item in sources.split(' ') {
         let path = regular_path(&root, item)?
@@ -434,7 +442,11 @@ mod tests {
         let set_rule = |inputs: &str| {
             fs::write(
                 &dep,
-                format!("{}: {inputs}\n\n# env-dep:FOO=private\n", dep.display()),
+                format!(
+                    "{}: {inputs}\n\n{}: {inputs}\n\n# env-dep:FOO=private\n",
+                    dep.display(),
+                    root.join(exe).display()
+                ),
             )
         };
         fs::write(&stderr, &valid)?;
@@ -467,6 +479,24 @@ mod tests {
             .production
             .insert("tests/unrelated.rs".to_owned(), "blob".to_owned());
         assert!(check(Ok(head.clone()), Some(Ok(patched))).is_err());
+        let dependency = root.join("target/debug/deps/helper-123456789abcdef0.d");
+        fs::write(
+            &dependency,
+            format!(
+                "{}: tests/unrelated.rs\n\n{}: tests/unrelated.rs\n",
+                dependency.display(),
+                root.join("target/debug/deps/libhelper-123456789abcdef0.rlib")
+                    .display()
+            ),
+        )?;
+        let with_dependency = capture(&root, target, &stderr, tree)?;
+        assert!(
+            with_dependency
+                .production
+                .contains_key("tests/unrelated.rs")
+        );
+        assert!(!with_dependency.production.contains_key(target));
+        fs::remove_file(&dependency)?;
         fs::remove_file(&production_dep)?;
         assert!(capture(&root, target, &stderr, tree).is_err());
         fs::write(

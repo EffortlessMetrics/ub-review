@@ -82,11 +82,13 @@ pub(crate) fn prepare_base_plus_tests_worktree(
     request: BasePlusTestsRequest<'_>,
 ) -> Result<PathBuf> {
     let diff = request.diff;
-    // Preserve every successful general selection, including fixtures
-    // outside tests/. Fall back only on a mixed Rust hunk, never on an
-    // unreadable diff or a missing command witness.
+    // A named integration binary does not run independent unit-test
+    // hunks. Keep those out of the compiled library even when they could
+    // be split cleanly. Preserve the general selection for other commands.
     let mut selection = base_plus_tests_selection(root, diff)?;
-    let scoped = selection.mixed_rust
+    let unit_hunks =
+        selection.refusal.is_none() && selection.files.iter().any(|row| row.mode == "hunk-split");
+    let scoped = (selection.mixed_rust || unit_hunks)
         && request.allow_test_tree_only
         && request.cargo_integration.is_some()
         && integration::supports(diff);
