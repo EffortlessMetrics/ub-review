@@ -10,6 +10,8 @@ use time::{Date, OffsetDateTime};
 use toml::Value;
 use toml::map::Map;
 
+mod authority_integration;
+
 use xtask::install_proof;
 use xtask::release_publish;
 
@@ -70,7 +72,7 @@ fn run() -> Result<()> {
             let options = RiprOptions::parse(args)?;
             run_local_ripr(&root, options)?;
         }
-        "authority-integration" => authority_integration(&root, args)?,
+        "authority-integration" => authority_integration::run(&root, args)?,
         "smoke-base" => {
             let base = parse_smoke_base_options(args)?;
             println!("{}", resolve_smoke_base(&root, &base)?);
@@ -108,73 +110,6 @@ fn run() -> Result<()> {
         }
     }
 
-    Ok(())
-}
-
-// The ordinary integration test uses Cargo's exact ub-review executable. This
-// command retains its packets and records the source around that invocation.
-fn authority_integration(root: &Path, mut args: impl Iterator<Item = String>) -> Result<()> {
-    const USAGE: &str = "usage: cargo xtask authority-integration --out <new directory>";
-    if args.next().as_deref() != Some("--out") {
-        bail!(USAGE);
-    }
-    let out = root.join(args.next().context(USAGE)?);
-    reject_extra_args(args)?;
-    if out.try_exists()? {
-        bail!("choose a new authority integration directory");
-    }
-    let source = || -> Result<JsonValue> {
-        let clean = git_bytes(root, &["status", "--porcelain", "-z"])?.is_empty();
-        let commit = String::from_utf8(git_bytes(root, &["rev-parse", "HEAD"])?)?;
-        let tree = String::from_utf8(git_bytes(root, &["rev-parse", "HEAD^{tree}"])?)?;
-        Ok(json!({"commit":commit.trim(), "tree":tree.trim(), "clean":clean}))
-    };
-    let before = source()?;
-    fs::create_dir_all(out.parent().context("missing output parent")?)?;
-    let result = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .current_dir(root)
-        .env("UB_REVIEW_AUTHORITY_INTEGRATION_OUT", &out)
-        .args([
-            "test",
-            "--locked",
-            "--offline",
-            "-p",
-            "ub-review",
-            "--test",
-            "authority_integration",
-            "--",
-            "verify_candidate_and_merge_authority_offline",
-            "--exact",
-        ])
-        .status()?;
-    let receipt = out.join("authority_integration_receipt.json");
-    if !result.success() || !receipt.is_file() {
-        bail!("authority integration did not produce a verified receipt");
-    }
-    let after = source()?;
-    if before["commit"] != after["commit"] || before["tree"] != after["tree"] {
-        bail!("workspace revision changed during authority integration");
-    }
-    use sha2::{Digest, Sha256};
-    let source_record = json!({
-        "schema":"ub-review.authority_integration_source.v1", "authority":"shadow-only",
-        "before":before, "after":after,
-        "invocation_sha256":format!("{:x}", Sha256::digest(fs::read(out.join("invocation.json"))?)),
-        "receipt_sha256":format!("{:x}", Sha256::digest(fs::read(&receipt)?))
-    });
-    fs::write(
-        out.join("source.json"),
-        serde_json::to_vec_pretty(&source_record)?,
-    )?;
-    if before["clean"] != true || after["clean"] != true {
-        eprintln!(
-            "The working tree contains changes. This exercise does not qualify the recorded commit."
-        );
-    }
-    println!(
-        "Offline shadow integration receipt at {}",
-        receipt.display()
-    );
     Ok(())
 }
 

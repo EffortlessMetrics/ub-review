@@ -221,6 +221,17 @@ records the CLI digest. The source record distinguishes a clean checkout
 from a development run with local edits. The bundle contains only the
 generated Rust project's commits.
 
+Cargo can reuse an older executable from a different checkout when they
+share a build directory. The command isolates both Cargo output directories
+by checkout and revision. Repeated runs on that source reuse the same
+build. The source record is written after checking the selected executable
+against the actual Cargo build, the invocation against the receipt and the
+five verifier files and incident manifest against the workspace. Keep the
+matching build key in both source and invocation. A dirty checkout or an
+index that hides worktree changes cannot qualify a clean revision. During
+coverage runs the instrumented CLI sends its raw profiles to the collector
+so the subject still has to pass the ordinary clean-checkout test.
+
 To replay without building or executing either subject, use the same
 verifier revision and the four expected commit IDs from the original Git
 invocation. Supply `A` and `B` as the original and updated bases, `H` as

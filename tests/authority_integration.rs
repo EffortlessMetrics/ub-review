@@ -41,6 +41,14 @@ fn local(dir: &Path, tool: &str) -> Result<Command> {
             command.env(key, value);
         }
     }
+    // An instrumented CLI writes a raw profile at exit. Preserve the
+    // coverage collector's location so it reaches LCOV without dirtying
+    // the reviewed checkout or ignoring any untracked files there.
+    if tool == BIN
+        && let Some(profile) = env::var_os("LLVM_PROFILE_FILE")
+    {
+        command.env("LLVM_PROFILE_FILE", profile);
+    }
     // Sensor subprocesses deliberately omit Rustup settings. Resolve
     // cargo and rustc from this test's toolchain without forwarding
     // unrelated environment variables or asking Rustup to install one.
@@ -291,6 +299,17 @@ fn replay(root: &Path, out: &Path, pins: &Revisions) -> Result<Vec<u8>> {
 #[test]
 fn verify_candidate_and_merge_authority_offline() -> Result<()> {
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+    ensure!(
+        workspace.canonicalize()? == env::current_dir()?.canonicalize()?,
+        "authority test harness belongs to another checkout"
+    );
+    let key = option_env!("UB_REVIEW_AUTHORITY_BUILD");
+    if env::var_os(RETAIN).is_some() {
+        ensure!(
+            key.is_some() && key == env::var("UB_REVIEW_AUTHORITY_BUILD").ok().as_deref(),
+            "authority test harness belongs to another build"
+        );
+    }
     // The profile measures the actual execution volume. Cargo provides
     // scratch on its target volume even when /tmp is a small memory disk.
     let volume = Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -502,7 +521,7 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
         out.join("invocation.json"),
         serde_json::to_vec_pretty(&json!({
             "schema":"ub-review.authority_integration_invocation.v1", "authority":"shadow-only",
-            "engine_sha256":binary, "profile_sha256":sha(&profile)?, "subject_bundle_sha256":sha(&bundle)?,
+            "build_key":key, "engine_sha256":binary, "profile_sha256":sha(&profile)?, "subject_bundle_sha256":sha(&bundle)?,
             "runs":runs, "receipt_sha256":format!("{:x}", Sha256::digest(&receipt))
         }))?,
     )?;
