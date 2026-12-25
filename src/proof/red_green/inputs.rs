@@ -479,6 +479,22 @@ mod tests {
             .production
             .insert("tests/unrelated.rs".to_owned(), "blob".to_owned());
         assert!(check(Ok(head.clone()), Some(Ok(patched))).is_err());
+        let tool = root.join("target/debug/deps/xtask-123456789abcdef0");
+        fs::create_dir_all(root.join("xtask/src"))?;
+        fs::write(root.join("xtask/src/main.rs"), "fn main() {}")?;
+        let tool_dep = tool.with_extension("d");
+        fs::write(
+            &tool_dep,
+            format!(
+                "{}: xtask/src/main.rs\n\n{}: xtask/src/main.rs\n",
+                tool_dep.display(),
+                tool.display()
+            ),
+        )?;
+        let warmed = capture(&root, target, &stderr, tree)?;
+        assert_eq!(warmed.production, head.production);
+        assert_eq!(warmed.harness, head.harness);
+        fs::remove_file(tool_dep)?;
         let dependency = root.join("target/debug/deps/helper-123456789abcdef0.d");
         fs::write(
             &dependency,
@@ -494,14 +510,26 @@ mod tests {
             root.join("tests/Cargo.toml"),
             "[package]\nname='helper'\n[lib]\npath='unrelated.rs'\n",
         )?;
-        git_text_owned(&root, &["add", "tests/Cargo.toml"])?;
+        fs::write(root.join("tests/README.md"), "shared documentation")?;
+        fs::write(
+            &production_dep,
+            format!("{}: src/lib.rs tests/README.md\n", production_dep.display()),
+        )?;
+        git_text_owned(&root, &["add", "tests/Cargo.toml", "tests/README.md"])?;
         let with_dependency = capture(&root, target, &stderr, None)?;
-        for name in ["tests/unrelated.rs", "tests/Cargo.toml"] {
+        for name in ["tests/unrelated.rs", "tests/Cargo.toml", "tests/README.md"] {
+            assert!(with_dependency.production.contains_key(name));
             assert_eq!(
                 with_dependency.harness.get(name),
                 with_dependency.production.get(name)
             );
         }
+        fs::write(root.join("tests/README.md"), "different documentation")?;
+        git_text_owned(&root, &["add", "tests/README.md"])?;
+        let changed_data = capture(&root, target, &stderr, None)?;
+        assert!(check(Ok(changed_data), Some(Ok(with_dependency.clone()))).is_err());
+        fs::write(root.join("tests/README.md"), "shared documentation")?;
+        git_text_owned(&root, &["add", "tests/README.md"])?;
         fs::write(root.join("tests/unrelated.rs"), "updated expectation")?;
         git_text_owned(&root, &["add", "tests/unrelated.rs"])?;
         let newer = capture(&root, target, &stderr, None)?;

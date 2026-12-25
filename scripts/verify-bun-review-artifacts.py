@@ -9765,10 +9765,10 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                 fail("missing cargo production inputs")
             # Local libraries can provide test expectations even when rustc
             # lists only the harness source in its own dependency rule.
-            packages = {path[:-len("Cargo.toml")] for path in compiled if path.endswith("/Cargo.toml")}
+            packages = {path.removesuffix("/Cargo.toml") for path in compiled if path.endswith("/Cargo.toml")}
             for path, oid in compiled.items():
                 if (path in ("Cargo.toml", "Cargo.lock", ".cargo/config", ".cargo/config.toml")
-                        or any(path.startswith(package) for package in packages)) and values.get(path) != oid:
+                        or any(str(parent) in packages for parent in pathlib.PurePosixPath(path).parents)) and values.get(path) != oid:
                     fail("unbound cargo harness dependency")
             production.update(compiled)
             for path, oid in (*values.items(), *compiled.items()):

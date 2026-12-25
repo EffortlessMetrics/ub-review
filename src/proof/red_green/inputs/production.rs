@@ -217,9 +217,11 @@ pub(super) fn collect(root: &Path, tree: &str, harness: &mut Inputs) -> Result<I
         }
         let source = regular_path(&root, first)?;
         let source = source.to_str().context("non-UTF8 Cargo dependency")?;
-        // A library may use a nonstandard crate root and include a fixture
-        // outside its package. Exempt only actual integration executables.
-        if executable && source.starts_with("tests/") {
+        // A warm target can also contain another workspace executable
+        // (e.g. cargo xtask). It cannot be linked into this test as a
+        // library. Keep every declared root binary, and never decide
+        // library ownership by a test-looking source path alone.
+        if executable && !expected.includes(source) {
             continue;
         }
         found.insert(source.to_owned());
@@ -250,8 +252,20 @@ pub(super) fn collect(root: &Path, tree: &str, harness: &mut Inputs) -> Result<I
     auxiliary.extend(selection.keys().cloned());
     production.extend(selection);
     verify_blobs(&root, tree, &mut production)?;
+    // The reader can see nested package paths, but not which crate
+    // included a shared file. Bind all such paths on both sides, including
+    // root-only data reads under a local dependency's package directory.
+    let packages: BTreeSet<_> = production
+        .keys()
+        .filter_map(|key| key.strip_suffix("/Cargo.toml").map(Path::new))
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect();
     for (key, value) in &production {
-        if auxiliary.contains(key)
+        let in_package = Path::new(key)
+            .ancestors()
+            .skip(1)
+            .any(|dir| packages.contains(dir));
+        if (auxiliary.contains(key) || in_package)
             && let Some(original) = harness.insert(key.clone(), value.clone())
         {
             ensure!(original == *value, "Cargo input changed during capture");
