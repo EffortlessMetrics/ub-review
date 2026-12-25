@@ -104,6 +104,113 @@ fn historical_policy_packet(dir: &Path) -> Result<()> {
 }
 
 #[test]
+fn advisory_summary_separates_applicable_policy_from_issued_requests() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    init_minimal_repo(&repo)?;
+    let config = dir.join("profile.toml");
+    write_file(
+        &config,
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "required-build"
+command = "cargo check --workspace --locked"
+reason = "Compile the affected Rust workspace."
+required = true
+[[proof.required]]
+id = "optional-docs"
+command = "cargo doc --workspace --no-deps --locked"
+reason = "Build docs if time permits."
+required = false
+[[proof.required]]
+id = "other-change"
+command = "cargo test --locked --test cli"
+reason = "Exercise CLI commands."
+languages = ["typescript"]
+required = true
+"#,
+    )?;
+    let packet = dir.join("packet");
+    run(
+        dir,
+        BIN,
+        &[
+            "run",
+            "--root",
+            path_str(&repo)?,
+            "--config",
+            path_str(&config)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&packet)?,
+            "--review-mode",
+            "advisory",
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--no-github-summary",
+            "--tools",
+            "cargo-allow",
+        ],
+    )?;
+    let gate = read_json(&packet.join("review/gate_outcome.json"))?;
+    assert_eq!(gate["required_proof"]["matched"], 0);
+    let plan = read_json(&packet.join("resolved-plan.json"))?;
+    assert_eq!(
+        json_array_field(&plan["proof_policy"], "matched_required")?.len(),
+        2
+    );
+    assert_eq!(
+        read_json(&packet.join("review/proof_requests.json"))?,
+        json!([])
+    );
+    let result = read_json(&packet.join(OUTCOME))?;
+    assert_eq!(result["ci_evidence_result"], "not_proven");
+    let expected =
+        "Advisory mode issued no requests for the `1` required proof policy matching this change.";
+    for saved in [false, true] {
+        if saved {
+            run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+        }
+        let text = fs::read_to_string(packet.join("running-summary.md"))?;
+        assert!(
+            text.contains("Required `proof-policy:required-build` · `missing`"),
+            "{text}"
+        );
+        assert!(text.contains(expected), "{text}");
+        assert!(
+            text.contains("Use the trusted intelligent CI run for this revision"),
+            "{text}"
+        );
+        assert!(
+            text.contains("`resolved-plan.json#/proof_policy/matched_required`"),
+            "{text}"
+        );
+        assert!(!text.contains("`0/0` passed"), "{text}");
+        assert!(text.contains("Shadow CI `NOT_PROVEN`"), "{text}");
+    }
+    // A changed request list must not supply policy guidance on saved replay.
+    write_file(
+        &packet.join("review/proof_requests.json"),
+        r#"[{"lane":"intelligent-ci-policy"}]"#,
+    )?;
+    run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+    let text = fs::read_to_string(packet.join("running-summary.md"))?;
+    assert!(!text.contains(expected), "{text}");
+    assert!(text.contains("Recorded evidence unavailable."), "{text}");
+    Ok(())
+}
+
+#[test]
 fn missing_required_proofs_replay_the_three_incidents_without_using_historical_authority()
 -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;

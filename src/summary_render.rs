@@ -333,7 +333,7 @@ pub(crate) fn render_review_efficiency_section(text: &mut String, out: &Path) {
     text.push_str("\n## Review efficiency\n\n");
     match read_gate_outcome(out) {
         Ok((gate, admitted, evidence)) => {
-            evidence.render(text, out, &admitted, &gate);
+            let unrequested = evidence.render(text, out, &admitted, &gate);
             // Admission below restricts the conclusion to the gate-check
             // vocabulary; calibration is never a substitute for this input.
             let conclusion = admitted.conclusion.as_deref().unwrap_or("unknown");
@@ -342,7 +342,14 @@ pub(crate) fn render_review_efficiency_section(text: &mut String, out: &Path) {
                 "- Compatibility Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`)\n"
             ));
             render_planner_required_proofs(text, &gate);
-            render_configured_required_proofs(text, &gate);
+            if let Some(count) = unrequested {
+                let noun = if count == 1 { "policy" } else { "policies" };
+                text.push_str(&format!(
+                    "- Advisory mode issued no requests for the `{count}` required proof {noun} matching this change. Use the trusted intelligent CI run for this revision to collect the evidence (`resolved-plan.json#/proof_policy/matched_required`).\n"
+                ));
+            } else {
+                render_configured_required_proofs(text, &gate);
+            }
         }
         Err(reason) => {
             text.push_str(&format!(
@@ -988,7 +995,8 @@ impl RecordedEvidence {
         out: &Path,
         admitted: &crate::gate::GateCheckOutcome,
         gate: &serde_json::Value,
-    ) {
+    ) -> Option<usize> {
+        let mut unrequested = None;
         if let Ok(recorded) = crate::finalized_outcome::shadow::recorded(out, gate)
             && self.coherent(
                 out,
@@ -1003,6 +1011,7 @@ impl RecordedEvidence {
             )
         {
             let delivery = if let Some(outcome) = &recorded {
+                unrequested = outcome.advisory_unrequested;
                 render_shadow_result(
                     text,
                     &outcome.result,
@@ -1066,6 +1075,7 @@ impl RecordedEvidence {
             "- Reviewed `{}` `{}`. This packet applies only to its recorded revision.\n",
             self.revision.semantics, self.revision.reviewed_commit
         ));
+        unrequested
     }
 }
 

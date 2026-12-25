@@ -117,6 +117,7 @@ pub(crate) fn after_run(root: &Path, seal: Seal<'_>) {
 }
 
 struct PacketOutcome {
+    advisory_unrequested: Option<usize>,
     guidance: BTreeMap<String, Guidance>,
     resolved: Value,
     gate: Value,
@@ -132,6 +133,7 @@ fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
 }
 
 pub(crate) struct RecordedOutcome {
+    pub(crate) advisory_unrequested: Option<usize>,
     pub(crate) ripr_preview: Option<(u64, &'static str)>,
     pub(crate) guidance: BTreeMap<String, Guidance>,
     pub(crate) result: Value,
@@ -176,6 +178,7 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
     let manifest: Value = serde_json::from_slice(&packet.manifest)?;
     projections::check_retained_delivery(root, gate, &manifest, posted)?;
     Ok(Some(RecordedOutcome {
+        advisory_unrequested: packet.advisory_unrequested,
         ripr_preview: recorded_ripr_preview(root, &manifest["run_sources"]),
         guidance: packet.guidance,
         result: serde_json::from_slice(&packet.outcome)?,
@@ -424,12 +427,92 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         }
     }
     Ok(PacketOutcome {
+        advisory_unrequested: advisory_unrequested(&metrics, &gate, &run.requests, &resolved),
         guidance: run.guidance,
         resolved,
         gate,
         manifest: serde_json::to_vec_pretty(&manifest)?,
         outcome: bytes,
     })
+}
+
+// Rendering only. classify() checked the exact applicable policies and
+// review() checked mode and request mirrors. Optional and planner proof
+// requests are not executions of the configured Required lane.
+fn advisory_unrequested(
+    metrics: &Value,
+    gate: &Value,
+    requests: &Value,
+    resolved: &Value,
+) -> Option<usize> {
+    if metrics["mode"] != "review-byok"
+        || gate["required_proof"] != json!(crate::gate::GateRequiredProofCounts::default())
+        || requests.as_array()?.iter().any(|request| {
+            request["lane"]
+                .as_str()
+                .is_none_or(|lane| lane == crate::gate::REQUIRED_PROOF_POLICY_LANE)
+        })
+    {
+        return None;
+    }
+    let count = resolved["proof_policy"]["matched_required"]
+        .as_array()?
+        .iter()
+        .filter(|policy| policy["required"] == true)
+        .count();
+    (count > 0).then_some(count)
+}
+
+#[cfg(test)]
+mod advisory_tests {
+    use super::*;
+
+    #[test]
+    fn advisory_unrequested_counts_only_required_policies_without_requests() {
+        let mode = json!({"mode":"review-byok"});
+        let counts = json!({"required_proof":{"matched":0,"passed":0,"failed":0,"skipped":0}});
+        let empty = json!([]);
+        let two = json!({"proof_policy":{"matched_required":[
+            {"required":true}, {"required":false}, {"required":true}
+        ]}});
+        assert_eq!(advisory_unrequested(&mode, &counts, &empty, &two), Some(2));
+        let planner = json!([{"lane":"diff", "required":true}]);
+        assert_eq!(
+            advisory_unrequested(&mode, &counts, &planner, &two),
+            Some(2)
+        );
+        for requests in [
+            json!([{"lane":"intelligent-ci-policy"}]),
+            json!([{"lane":"diff"}, {"lane":"intelligent-ci-policy"}]),
+            json!([{}]),
+            Value::Null,
+        ] {
+            assert_eq!(advisory_unrequested(&mode, &counts, &requests, &two), None);
+        }
+        let optional = json!({"proof_policy":{"matched_required":[{"required":false}]}});
+        assert_eq!(
+            advisory_unrequested(&mode, &counts, &empty, &optional),
+            None
+        );
+        assert_eq!(
+            advisory_unrequested(&mode, &counts, &empty, &Value::Null),
+            None
+        );
+        let ci = json!({"mode":"intelligent-ci"});
+        assert_eq!(advisory_unrequested(&ci, &counts, &empty, &two), None);
+        assert_eq!(
+            advisory_unrequested(&Value::Null, &counts, &empty, &two),
+            None
+        );
+        for gate in [
+            Value::Null,
+            json!({"required_proof":{"matched":0}}),
+            json!({"required_proof":{"matched":1,"passed":1,"failed":0,"skipped":0}}),
+            json!({"required_proof":{"matched":0,"passed":0,"failed":1,"skipped":0}}),
+        ] {
+            assert_eq!(advisory_unrequested(&mode, &gate, &empty, &two), None);
+        }
+    }
 }
 
 #[cfg(test)]
