@@ -180,7 +180,47 @@ fn read_stream(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
-fn rule(dep: &Path) -> Result<(String, bool)> {
+#[derive(PartialEq, Eq)]
+enum CargoOutput {
+    Executable,
+    EmptyCheck,
+    Other,
+}
+
+fn output(dep: &Path, info: &str, sources: &str) -> Result<CargoOutput> {
+    let mut lines = info.lines();
+    let Some(row) = lines.nth(2) else {
+        return Ok(CargoOutput::Other);
+    };
+    let Some(name) = row.strip_suffix(sources).and_then(|s| s.strip_suffix(": ")) else {
+        return Ok(CargoOutput::Other);
+    };
+    // An executable is a separate target, including a workspace tool.
+    let executable = dep.with_extension("");
+    if Path::new(name) == executable || Path::new(name) == executable.with_extension("exe") {
+        return Ok(CargoOutput::Executable);
+    }
+    // A prior cargo check --all-targets leaves an empty .rmeta for test
+    // executables, with no linked output. Require the exact matching rule,
+    // no other outputs and a regular empty file. A library under tests/ or
+    // an rlib with a companion metadata rule still belongs to production.
+    let stem = dep
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .context("invalid Cargo output name")?;
+    let metadata = dep.with_file_name(format!("lib{stem}.rmeta"));
+    if Path::new(name) == metadata
+        && lines.all(|s| {
+            s.is_empty() || s.starts_with("# env-dep:") || (s.ends_with(':') && !s.contains(": "))
+        })
+        && fs::symlink_metadata(metadata).is_ok_and(|m| m.is_file() && m.len() == 0)
+    {
+        return Ok(CargoOutput::EmptyCheck);
+    }
+    Ok(CargoOutput::Other)
+}
+
+fn rule(dep: &Path) -> Result<(String, CargoOutput)> {
     ensure!(dep.metadata()?.len() <= 1024 * 1024, "large Cargo dep-info");
     let info = fs::read_to_string(dep)?;
     let sources = info
@@ -193,21 +233,17 @@ fn rule(dep: &Path) -> Result<(String, bool)> {
         !sources.contains(['\\', '\t', '\r']),
         "unsupported Cargo dep-info escape"
     );
-    // rustc names the linked executable directly in the second rule. A
-    // path dependency under tests/ produces a library instead and must count.
-    let executable = dep.with_extension("");
-    let executable = executable.to_str().context("invalid Cargo output name")?;
-    let is_executable = info.lines().nth(2).is_some_and(|row| {
-        row.strip_prefix(executable)
-            .is_some_and(|suffix| suffix.starts_with(": ") || suffix.starts_with(".exe: "))
-    });
-    Ok((sources.to_owned(), is_executable))
+    Ok((sources.to_owned(), output(dep, &info, sources)?))
 }
 
 fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<Inputs> {
     let root = root.canonicalize()?;
     let dep = dep_file(&root, target, diagnostics)?;
-    let (sources, _) = rule(&dep)?;
+    let (sources, kind) = rule(&dep)?;
+    ensure!(
+        kind == CargoOutput::Executable,
+        "missing linked Cargo test executable rule"
+    );
     let mut inputs = Inputs::new();
     for item in sources.split(' ') {
         let path = regular_path(&root, item)?
@@ -479,6 +515,55 @@ mod tests {
             .production
             .insert("tests/unrelated.rs".to_owned(), "blob".to_owned());
         assert!(check(Ok(head.clone()), Some(Ok(patched))).is_err());
+        // cargo check --all-targets emits a separate dep-info file and
+        // an empty metadata placeholder for each integration executable.
+        let scratch = root.join("target/debug/deps/limit-423456789abcdef0.d");
+        let metadata = scratch.with_file_name("liblimit-423456789abcdef0.rmeta");
+        let record = |output: &Path, suffix: &str| -> Result<()> {
+            fs::write(
+                &scratch,
+                format!(
+                    "{}: {target}\n\n{}: {target}\n\n{suffix}{target}:\n",
+                    scratch.display(),
+                    output.display(),
+                ),
+            )?;
+            Ok(())
+        };
+        record(&metadata, "")?;
+        // An unknown output, a real library or mismatched inputs cannot
+        // borrow the empty integration-harness exception.
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        fs::write(&metadata, b"nonempty metadata")?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        fs::write(&metadata, b"")?;
+        let checked = capture(&root, target, &stderr, tree)?;
+        assert_eq!(checked.production, head.production);
+        assert_eq!(checked.harness, head.harness);
+        let lib = metadata.with_extension("rlib");
+        record(&metadata, &format!("{}: {target}\n\n", lib.display()))?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        record(&lib, "")?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        let wrong = metadata.with_file_name("liblimit-123456789abcdef0.rmeta");
+        fs::write(&wrong, b"")?;
+        record(&wrong, "")?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        fs::remove_file(scratch)?;
+        // Nor can the executable named in stderr borrow a check artifact.
+        let selected = dep.with_file_name("liblimit-0123456789abcdef.rmeta");
+        fs::write(&selected, b"")?;
+        let original = fs::read(&dep)?;
+        fs::write(
+            &dep,
+            format!(
+                "{}: {target}\n\n{}: {target}\n",
+                dep.display(),
+                selected.display()
+            ),
+        )?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        fs::write(&dep, original)?;
         let tool = root.join("target/debug/deps/xtask-123456789abcdef0");
         fs::create_dir_all(root.join("xtask/src"))?;
         fs::write(root.join("xtask/src/main.rs"), "fn main() {}")?;

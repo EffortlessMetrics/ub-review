@@ -2,7 +2,7 @@
 //! are not proof of isolation: a library may include fixtures as Rust or data.
 //! Use local rustc dep-info for both builds and the actual staged transplant.
 
-use super::{Inputs, regular_path, rule, verify_blobs};
+use super::{CargoOutput, Inputs, regular_path, rule, verify_blobs};
 use crate::git_text_owned;
 use anyhow::{Context, Result, ensure};
 use std::collections::BTreeSet;
@@ -235,7 +235,10 @@ pub(super) fn collect(root: &Path, tree: &str, harness: &mut Inputs) -> Result<I
         ensure!(entry.file_type()?.is_file(), "non-regular Cargo dep-info");
         bytes = bytes.saturating_add(entry.metadata()?.len());
         ensure!(bytes <= 32 * 1024 * 1024, "large Cargo dependency set");
-        let (text, executable) = rule(&file)?;
+        let (text, output) = rule(&file)?;
+        if output == CargoOutput::EmptyCheck {
+            continue;
+        }
         let first = text
             .split(' ')
             .next()
@@ -249,7 +252,7 @@ pub(super) fn collect(root: &Path, tree: &str, harness: &mut Inputs) -> Result<I
         // (e.g. cargo xtask). It cannot be linked into this test as a
         // library. Keep every declared root binary, and never decide
         // library ownership by a test-looking source path alone.
-        if executable && !expected.includes(source) {
+        if output == CargoOutput::Executable && !expected.includes(source) {
             ensure!(
                 !source.starts_with("src/"),
                 "unresolved root executable {source}"

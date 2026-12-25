@@ -9959,6 +9959,60 @@ required = true
 }
 
 #[test]
+fn cargo_check_all_targets_before_an_integration_proof_preserves_the_repair() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
+    run_required_impact_fixture(
+        dir,
+        "gh-runner-full",
+        "cargo test --locked --package impact-fixture --test smoke",
+        "focused-test",
+    )?;
+    let review = dir.join("packet/review");
+    let check = || -> Result<()> {
+        let receipts = read_json(&review.join("proof_receipts.json"))?;
+        let proof = &receipts[0];
+        assert_eq!(proof["kind"], "focused-red-green");
+        assert_eq!(proof["commands"][0]["exit_code"], 0);
+        assert_eq!(proof["commands"][1]["exit_code"], 101);
+        assert_eq!(proof["result"], "discriminating", "{}", proof["reason"]);
+        let outcome = read_json(&review.join("finalized_outcome.json"))?;
+        let policy = json_array_field(&outcome, "obligations")?
+            .iter()
+            .find(|row| row["id"] == "proof-policy:required")
+            .context("missing Required consumer")?;
+        assert_eq!(policy["result"], "satisfied");
+        Ok(())
+    };
+    check()?;
+    // The default late Cargo sensor also checks the integration harness.
+    // Keep the exact same checkout, proof policy and real test executions.
+    run(
+        &repo,
+        "cargo",
+        &[
+            "check",
+            "--locked",
+            "--offline",
+            "--workspace",
+            "--all-targets",
+            "--target-dir",
+            "target",
+        ],
+    )?;
+    run_impact_fixture_with_config(dir, &dir.join("config.toml"))?;
+    check()?;
+    assert_eq!(
+        fs::read_to_string(dir.join("test-processes"))?,
+        "42\n41\n42\n41\n"
+    );
+    Ok(())
+}
+
+#[test]
 fn terminal_execution_accounts_for_both_proof_sides_once_across_reused_runs() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
