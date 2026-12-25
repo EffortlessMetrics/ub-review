@@ -132,6 +132,7 @@ fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
 }
 
 pub(crate) struct RecordedOutcome {
+    pub(crate) ripr_preview: Option<(u64, &'static str)>,
     pub(crate) guidance: BTreeMap<String, Guidance>,
     pub(crate) result: Value,
     pub(crate) publication_head: Option<String>,
@@ -175,12 +176,52 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
     let manifest: Value = serde_json::from_slice(&packet.manifest)?;
     projections::check_retained_delivery(root, gate, &manifest, posted)?;
     Ok(Some(RecordedOutcome {
+        ripr_preview: recorded_ripr_preview(root, &manifest["run_sources"]),
         guidance: packet.guidance,
         result: serde_json::from_slice(&packet.outcome)?,
         publication_head: manifest["facts"]["delivery"]["pr_head_commit"]
             .as_str()
             .map(str::to_owned),
     }))
+}
+
+const RIPR_PREVIEWS: [(&str, &str); 3] = [
+    ("python", "Python"),
+    ("typescript", "TypeScript"),
+    ("perl", "Perl"),
+];
+
+#[derive(serde::Deserialize)]
+struct RiprCoverage {
+    preview_skipped: Vec<String>,
+}
+
+// Optional display text only. Reuse the threshold parser and the exact sources
+// just reconstructed above. A changed, absent or malformed badge gives no hint.
+fn recorded_ripr_preview(root: &Path, run: &Value) -> Option<(u64, &'static str)> {
+    const BADGE: &str = "sensors/ripr/gate-decision.json";
+    let hash = run[BADGE].as_str()?;
+    let bytes = sources::read(root, BADGE).ok()?;
+    if hash != run["sensors/ripr/stdout.txt"].as_str()? || hash != sha256_hex(&bytes) {
+        return None;
+    }
+    preview_from_badge(&bytes)
+}
+
+fn preview_from_badge(bytes: &[u8]) -> Option<(u64, &'static str)> {
+    use crate::tools::gate_receipt::{self, CountEvidence};
+    let CountEvidence::Incomplete(minimum) =
+        gate_receipt::parse(std::str::from_utf8(bytes).ok()?).ok()?
+    else {
+        return None;
+    };
+    // Use fixed names only. Analyzer text is never Markdown.
+    let coverage: RiprCoverage = serde_json::from_slice(bytes).ok()?;
+    let language = RIPR_PREVIEWS
+        .iter()
+        .find_map(|&(key, name)| (coverage.preview_skipped == [key]).then_some(name))
+        .unwrap_or("preview languages");
+    Some((minimum, language))
 }
 
 fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<PacketOutcome> {
@@ -389,4 +430,53 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         manifest: serde_json::to_vec_pretty(&manifest)?,
         outcome: bytes,
     })
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[test]
+    fn preview_requires_both_sealed_sources() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("sensors/ripr"))?;
+        let path = root.join("sensors/ripr/gate-decision.json");
+        let bytes = br#"{"schema_version":"0.6","counts":{"unsuppressed_exposure_gaps":7},"preview_skipped":["typescript"]}"#;
+        std::fs::write(&path, bytes)?;
+        let hash = sha256_hex(bytes);
+        let mut run =
+            json!({"sensors/ripr/gate-decision.json":hash, "sensors/ripr/stdout.txt":hash});
+        assert_eq!(recorded_ripr_preview(root, &run), Some((7, "TypeScript")));
+        run["sensors/ripr/stdout.txt"] = json!("changed");
+        assert_eq!(recorded_ripr_preview(root, &run), None);
+        run["sensors/ripr/gate-decision.json"] = json!("changed");
+        assert_eq!(recorded_ripr_preview(root, &run), None);
+        Ok(())
+    }
+
+    #[test]
+    fn preview_from_badge_keeps_only_known_names_and_valid_lower_bounds() -> Result<()> {
+        let python = br#"{"schema_version":"0.6","counts":{"unsuppressed_exposure_gaps":0},
+            "preview_skipped":["python"]}"#;
+        let perl = br#"{"schema_version":"0.5","counts":{"unsuppressed_exposure_gaps":1},
+            "preview_skipped":["perl"]}"#;
+        let multiple = br#"{"schema_version":"0.6","counts":{"unsuppressed_exposure_gaps":7},
+            "preview_skipped":["[link](url)","python"]}"#;
+        let full = br#"{"schema_version":"0.6","counts":{"unsuppressed_exposure_gaps":1},
+            "preview_skipped":[]}"#;
+        let unknown = br#"{"schema_version":"0.7","counts":{"unsuppressed_exposure_gaps":1},
+            "preview_skipped":["perl"]}"#;
+        let ambiguous = br#"{"schema_version":"0.6","counts":{"unsuppressed_exposure_gaps":1},
+            "preview_skipped":[],"preview_skipped":["perl"]}"#;
+        assert_eq!(preview_from_badge(python), Some((0, "Python")));
+        assert_eq!(preview_from_badge(perl), Some((1, "Perl")));
+        let partial: RiprCoverage = serde_json::from_slice(multiple)?;
+        assert_eq!(partial.preview_skipped, ["[link](url)", "python"]);
+        assert_eq!(preview_from_badge(multiple), Some((7, "preview languages")));
+        assert_eq!(preview_from_badge(full), None);
+        assert_eq!(preview_from_badge(unknown), None);
+        assert_eq!(preview_from_badge(ambiguous), None);
+        Ok(())
+    }
 }

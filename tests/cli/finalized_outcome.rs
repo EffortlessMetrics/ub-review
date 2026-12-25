@@ -1051,3 +1051,116 @@ required = true
     }
     Ok(())
 }
+
+// The sensor is a local stand-in. Exercise both CLI projections from an
+// admitted run, including the original stdout, threshold and sealed sources.
+#[cfg(unix)]
+#[test]
+fn explain_only_verified_incomplete_ripr_coverage() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    for (count, skipped, ci, explanation) in [
+        (0, json!(["python"]), "not_proven", "RIPR skipped Python."),
+        (
+            2,
+            json!(["python"]),
+            "fail",
+            "At least 2 unsuppressed exposure gaps.",
+        ),
+        (
+            0,
+            json!(["python", "[injected](url)\n# forged"]),
+            "not_proven",
+            "RIPR skipped preview languages.",
+        ),
+        (0, json!([]), "pass", ""),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let repo = dir.join("repo");
+        init_minimal_repo(&repo)?;
+        let badge = json!({
+            "schema_version":"0.6",
+            "counts":{"unsuppressed_exposure_gaps":count},
+            "preview_skipped": skipped,
+        });
+        let tool = dir.join("ripr");
+        super::write_executable_fixture(&tool, &format!("#!/bin/sh\nprintf '%s\\n' '{badge}'\n"))?;
+        let config = dir.join("profile.toml");
+        write_file(
+            &config,
+            &format!(
+                r#"profile = "gh-runner"
+[repo]
+kind = "rust"
+ledger = ""
+[tools.ripr]
+enabled = true
+command = "{}"
+default = "always"
+required = true
+[tools.ripr.gate]
+scope = "on-diff"
+max_new_unsuppressed = 0
+"#,
+                path_str(&tool)?
+            ),
+        )?;
+        let packet = dir.join("packet");
+        run(
+            dir,
+            BIN,
+            &[
+                "run",
+                "--root",
+                path_str(&repo)?,
+                "--config",
+                path_str(&config)?,
+                "--base",
+                "HEAD~1",
+                "--head",
+                "HEAD",
+                "--out",
+                path_str(&packet)?,
+                "--mode",
+                "intelligent-ci",
+                "--model-mode",
+                "off",
+                "--posting",
+                "artifact-only",
+                "--no-github-summary",
+                "--fail-on-gate",
+                "false",
+                "--tools",
+                "ripr",
+            ],
+        )?;
+        let outcome = read_json(&packet.join(OUTCOME))?;
+        assert_eq!(outcome["ci_evidence_result"], ci, "{outcome}");
+        let path = packet.join("running-summary.md");
+        let pointer = "sensors/ripr/gate-decision.json#/preview_skipped";
+        for saved in [false, true] {
+            if saved {
+                run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+            }
+            let summary = fs::read_to_string(&path)?;
+            assert!(summary.contains(explanation), "{summary}");
+            assert_eq!(summary.contains(pointer), ci != "pass", "{summary}");
+            assert_eq!(summary.contains("At least "), count > 0, "{summary}");
+            assert!(!summary.contains("[injected]"), "{summary}");
+            assert_eq!(read_json(&packet.join(OUTCOME))?, outcome);
+        }
+        if ci != "pass" {
+            let mut changed = badge;
+            changed["preview_skipped"] = json!(["perl"]);
+            write_file(
+                &packet.join("sensors/ripr/gate-decision.json"),
+                &changed.to_string(),
+            )?;
+            run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+            let summary = fs::read_to_string(&path)?;
+            assert!(!summary.contains(pointer), "{summary}");
+            assert!(!summary.contains("Shadow CI "), "{summary}");
+        }
+    }
+    Ok(())
+}

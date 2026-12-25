@@ -1003,7 +1003,12 @@ impl RecordedEvidence {
             )
         {
             let delivery = if let Some(outcome) = &recorded {
-                render_shadow_result(text, &outcome.result, &outcome.guidance);
+                render_shadow_result(
+                    text,
+                    &outcome.result,
+                    &outcome.guidance,
+                    outcome.ripr_preview,
+                );
                 gate["delivery_result"].as_str().unwrap_or("unknown")
             } else if publication == "posted" {
                 // Historical v1 wrote "posted" before a transport result existed.
@@ -1064,12 +1069,23 @@ impl RecordedEvidence {
     }
 }
 
+fn preview_gaps(minimum: u64) -> String {
+    if minimum == 0 {
+        return String::new();
+    }
+    if minimum == 1 {
+        return "At least 1 unsuppressed exposure gap. ".to_owned();
+    }
+    format!("At least {minimum} unsuppressed exposure gaps. ")
+}
+
 // Only values recomputed from the current sealed packet reach this surface.
 // Keep detailed receipts available without printing arbitrary command text.
 fn render_shadow_result(
     text: &mut String,
     outcome: &serde_json::Value,
     guidance: &BTreeMap<String, crate::finalized_outcome::shadow::Guidance>,
+    ripr_preview: Option<(u64, &'static str)>,
 ) {
     use crate::finalized_outcome::shadow::Problem;
     let ci = outcome["ci_evidence_result"]
@@ -1109,6 +1125,15 @@ fn render_shadow_result(
         text.push_str(&format!(
             "  - Required `{id}` · `{reason}` (`#/obligations/{index}`)\n"
         ));
+        if id == "sensor:ripr"
+            && matches!(reason, "analyzer_unavailable" | "violation")
+            && let Some((minimum, language)) = ripr_preview
+        {
+            let gaps = preview_gaps(minimum);
+            text.push_str(&format!(
+                "    - {gaps}RIPR skipped {language}. The sensor completed with partial coverage. Recheck this diff with the skipped analyzers enabled (`sensors/ripr/gate-decision.json#/preview_skipped`).\n"
+            ));
+        }
         if reason == "invalid_receipt"
             && let Some(hint) = guidance.get(id)
         {
@@ -1391,6 +1416,43 @@ mod tests {
     }
 
     #[test]
+    fn preview_gaps_never_promises_zero_or_an_exact_total() {
+        let none = preview_gaps(0);
+        let one = preview_gaps(1);
+        let more = preview_gaps(2);
+        assert_eq!(none, "");
+        assert_eq!(one, "At least 1 unsuppressed exposure gap. ");
+        assert_eq!(more, "At least 2 unsuppressed exposure gaps. ");
+    }
+
+    #[test]
+    fn preview_counts_only_appear_for_an_incomplete_ripr_obligation() {
+        let records = serde_json::json!({
+            "ci_evidence_result":"fail","review_result":"not_proven",
+            "obligations":[
+                {"id":"sensor:ripr","result":{"unavailable":"analyzer_unavailable"}},
+                {"id":"sensor:fmt","result":"violation"}
+            ]
+        });
+        let mut text = String::new();
+        render_shadow_result(
+            &mut text,
+            &records,
+            &BTreeMap::new(),
+            Some((1, "TypeScript")),
+        );
+        assert_eq!(
+            text,
+            concat!(
+                "- Shadow CI `FAIL` · review `not_proven` (`review/finalized_outcome.json`)\n",
+                "  - Required `sensor:fmt` · `violation` (`#/obligations/1`)\n",
+                "  - Required `sensor:ripr` · `analyzer_unavailable` (`#/obligations/0`)\n",
+                "    - At least 1 unsuppressed exposure gap. RIPR skipped TypeScript. The sensor completed with partial coverage. Recheck this diff with the skipped analyzers enabled (`sensors/ripr/gate-decision.json#/preview_skipped`).\n"
+            )
+        );
+    }
+
+    #[test]
     fn shadow_summary_keeps_the_failing_receipt_before_missing_obligations() {
         use serde_json::json;
         let mut records = vec![json!({"id":"proof:build","result":{"unavailable":"timed_out"}}); 7];
@@ -1400,6 +1462,7 @@ mod tests {
             &mut text,
             &json!({"ci_evidence_result":"fail","review_result":"disabled","obligations":records}),
             &BTreeMap::new(),
+            None,
         );
         assert!(text.starts_with("- Shadow CI `FAIL` · review `disabled`"));
         assert!(text.contains("Required `sensor:fmt` · `violation` (`#/obligations/7`)"));
