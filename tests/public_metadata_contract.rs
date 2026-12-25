@@ -339,3 +339,63 @@ fn action_exposes_publication_only_after_post_and_keeps_legacy_enforcement() -> 
     assert!(!enforce.contains("publication-result"));
     Ok(())
 }
+
+#[test]
+fn shadow_action_results_are_current_independent_and_advisory() -> Result<()> {
+    let action = include_str!("../action.yml");
+    let (definitions, steps) = action.split_once("\nruns:\n").context("Action steps")?;
+    let (prior, rest) = steps
+        .split_once("- name: Verify shadow outcome")
+        .context("shadow step")?;
+    let (shadow, enforce) = rest
+        .split_once("- name: Enforce gate outcome")
+        .context("legacy enforcement step")?;
+    assert!(prior.contains("id: review_packet"));
+    assert!(prior.contains("- name: Post grouped PR review"));
+    assert!(prior.contains("- name: Publish gate result outputs"));
+    assert!(definitions.contains("value: ${{ steps.results.outputs.gate-conclusion }}"));
+    for field in [
+        "verified",
+        "ci-evidence-result",
+        "ci-inputs-sha256",
+        "review-result",
+        "review-availability",
+        "delivery-result",
+        "run-result",
+        "conclusion-disagrees",
+    ] {
+        assert!(definitions.contains(&format!("  shadow-{field}:\n")));
+        assert!(definitions.contains(&format!(
+            "value: ${{{{ steps.shadow.outputs.shadow-{field} }}}}"
+        )));
+        assert!(shadow.contains(&format!("echo \"shadow-{field}=")));
+    }
+    for marker in [
+        "if: always()",
+        "steps.review_packet.outcome",
+        "steps.post_review.outcome",
+        "[[ \"$PACKET_OUTCOME\" == success ]] || return 1",
+        "git -C \"$REPO_ROOT\" rev-parse --verify --end-of-options",
+        "python3 -I -B \"$GITHUB_ACTION_PATH/scripts/reconcile-task-projections.py\"",
+        "--require-finalized-outcome --action-outputs",
+        "--expected-base",
+        "--expected-reviewed",
+        "--expected-pr-head",
+        "--expected-posting",
+        "--post-outcome",
+        "--expected-model-mode",
+        "shadow-verified=false",
+        "shadow-ci-evidence-result=not_proven",
+    ] {
+        assert!(shadow.contains(marker), "missing {marker}");
+    }
+    assert!(
+        !shadow
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .any(|line| line.contains("gate-check"))
+    );
+    assert!(enforce.contains("gate-check") && enforce.contains("--gate-outcome"));
+    assert!(!enforce.contains("shadow"));
+    Ok(())
+}

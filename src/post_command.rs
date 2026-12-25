@@ -568,7 +568,7 @@ fn publication_reader_bytes(reader: impl std::io::Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn publication_source(mut gate: serde_json::Value) -> Result<serde_json::Value> {
+pub(crate) fn publication_source(mut gate: serde_json::Value) -> Result<serde_json::Value> {
     let object = gate
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("gate outcome must be an object"))?;
@@ -625,6 +625,7 @@ pub(crate) fn begin_post_publication(args: &PostArgs) -> Result<Option<PostPubli
         "gate outcome reasons must be an array"
     );
     let not_needed = source["prepared_delivery"]["kind"] == "not_needed";
+    crate::finalized_outcome::shadow::invalidate_post(args);
     let mut frozen = PostPublication {
         path,
         source,
@@ -924,6 +925,7 @@ pub(crate) fn finalize_post_publication(
     }
     gate["delivery_review_sha256"] = serde_json::to_value(&publication.review_sha256)?;
     write_publication_artifact(&publication.path, &serde_json::to_vec_pretty(&gate)?)?;
+    crate::finalized_outcome::shadow::after_post(args);
     Ok(())
 }
 

@@ -364,6 +364,91 @@ def delivery_packet(root: Path, model_on: bool) -> None:
     write_json(root, "review/gate_outcome.json", gate)
 
 
+class ShadowSources(unittest.TestCase):
+    def test_diff_stream_replays_non_ascii_and_split_token_within_the_total_budget(self):
+        files = ["src/lib.rs"]
+        # Split a token and a UTF-8 code point at different chunk boundaries.
+        text = "x" * 5 + 'UNSAFE' + "x" * 2 + "⛳" + '"\\\n'
+        raw = text.encode()
+        identity = hashlib.sha256(b"ub-review.revision-identity.diff.v1\0" + raw).hexdigest()
+        flags, category, _ = subject.diff_scope(files, True)
+        self.assertEqual(category, "source-ub")
+        context = {"base": "origin/main", "head": "HEAD", "changed_files": files, "patch": text,
+                   "flags": flags, "diff_class": category}
+        data = json.dumps(context, ensure_ascii=False, indent=2).encode()
+        with tempfile.TemporaryDirectory() as directory, patch.object(subject, "MAX_FILE_BYTES", 7):
+            root = Path(directory)
+            (root / "input").mkdir()
+            (root / "input/diff.patch").write_bytes(raw)
+            path = root / "input/diff-context.json"
+            path.write_bytes(data)
+
+            def replay():
+                reader = object.__new__(subject.Finalization)
+                reader.packet = subject.Packet(root)
+                reader.plan = {"base": "origin/main", "head": "HEAD"}
+                reader.run_sources = {}
+                result = reader.diff_identity(files, identity)
+                self.assertEqual(reader.packet.total, len(raw) + len(data))
+                self.assertEqual(reader.run_sources["input/diff-context.json"], hashlib.sha256(data).hexdigest())
+                return result
+
+            self.assertEqual(replay()[1], category)
+            with self.assertRaises(subject.PacketError):
+                subject.Packet(root).read("input/diff-context.json", True)
+            with patch.object(subject, "MAX_INPUT_BYTES", len(raw) + len(data) - 1):
+                with self.assertRaisesRegex(subject.FinalizationError, "diff_input_budget"):
+                    replay()
+            path.write_bytes(data.replace(b"source-ub", b"source-general"))
+            with self.assertRaisesRegex(subject.FinalizationError, "stale_diff_context"):
+                replay()
+            (root / "input/diff.patch").write_bytes(raw + b"x")
+            with self.assertRaisesRegex(subject.FinalizationError, "stale_diff_inputs"):
+                replay()
+
+    def test_focused_commands_match_broker_quoting_and_reject_non_execution(self):
+        cases = (
+            ("cargo test --locked --test=smoke -- --exact", True, "cargo test --locked '--test=smoke' -- --exact"),
+            ("cargo check --locked --package=a", False, "cargo check --locked '--package=a'"),
+            ("cargo xtask policy-check", False, "cargo xtask policy-check"),
+            ("cargo test --locked --lib", True, None),
+            ("cargo test --test api -- --exact", True, None),
+            ("cargo test --locked --test smoke -- --list", True, None),
+            ("cargo check --locked --help", False, None),
+            ("cargo xtask policy-check --fix", False, None),
+            ("cargo run --locked -p other -- check-pr", False, None),
+        )
+        for command, test, display in cases:
+            with self.subTest(command=command):
+                self.assertEqual(subject.focused_display(command.split(), test), display)
+
+    def test_only_explicit_terminal_expiry_is_a_policy_violation(self):
+        begin = b"     Running `target/debug/xtask policy-check`\n"
+        error = b"error: /repo/policy/allow.toml exception `sample` `expires` (2026-12-22) is before the evaluation date\n"
+        self.assertTrue(subject.expired_exception(begin + error))
+        for other in (error, begin + error.replace(b"error:", b"warning:"), begin + error.replace(b"12-22", b"02-31"),
+                      begin + error + b"error: missing compiler\n", begin + b"error: cache unavailable"):
+            self.assertFalse(subject.expired_exception(other))
+
+    def test_threshold_requires_complete_pass_but_accepts_already_breached_lower_bound(self):
+        raw = {"schema_version": "0.6", "counts": {"unsuppressed_exposure_gaps": 1}, "preview_skipped": ["python"]}
+        self.assertEqual(subject.threshold_count(raw), (1, False))
+        self.assertEqual(subject.threshold_count({**raw, "preview_skipped": []}), (1, True))
+        self.assertIsNone(subject.threshold_count({**raw, "new_unsuppressed": 0}))
+        self.assertIsNone(subject.threshold_count({**raw, "schema_version": "0.8"}))
+        self.assertIsNone(subject.threshold_count({"new_unsuppressed": False}))
+        self.assertEqual(subject.threshold_count({"new_unsuppressed": 0}), (0, True))
+
+    def test_model_summaries_and_guardrail_notes_are_never_findings(self):
+        row = {"severity": "medium", "confidence": "high", "evidence": "src/lib.rs:2", "reason": "return value changed"}
+        self.assertTrue(verifier.substantive_summary_finding(row))
+        self.assertFalse(verifier.substantive_summary_finding({**row, "evidence": "Lane model summary"}))
+        for reason in ("lane is clean", "inline guard rejected line", "emission blocked by line_valid=false",
+                       "supply-chain tightening with no new scope"):
+            self.assertFalse(verifier.substantive_summary_finding({**row, "reason": reason}))
+        self.assertFalse(verifier.substantive_summary_finding({**row, "severity": "low", "confidence": "low"}))
+
+
 class Projections(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

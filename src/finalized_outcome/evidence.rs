@@ -15,7 +15,8 @@ enum PolicySchema {
 }
 
 /// Supplied independently of the results, including obligations which never ran.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
 pub struct RequiredPolicy(Policy);
 
 impl RequiredPolicy {
@@ -41,14 +42,14 @@ struct Obligation {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Verdict {
+pub(super) enum Verdict {
     Satisfied,
     Violation,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Gap {
+pub(super) enum Gap {
     Missing,
     StaleRevision,
     InvalidReceipt,
@@ -243,6 +244,44 @@ pub(super) fn freeze(
         result,
         obligations,
     })
+}
+
+/// The adapter supplies only required repository checks. No model,
+/// compatibility or posting result can enter a verified receipt.
+pub(super) struct Check {
+    pub(super) executor: String,
+    pub(super) result: std::result::Result<(String, Verdict), Gap>,
+}
+
+pub(super) fn assemble(
+    revision: &RevisionRef,
+    policy_sha256: String,
+    checks: BTreeMap<String, Check>,
+) -> (RequiredPolicy, Vec<RequiredEvidence>) {
+    let mut policy = Policy {
+        schema: PolicySchema::V1,
+        policy_sha256,
+        obligations: Vec::new(),
+    };
+    let mut required = Vec::new();
+    for (id, check) in checks {
+        policy.obligations.push(Obligation {
+            id: id.clone(),
+            executor: check.executor.clone(),
+        });
+        let terminal = match check.result {
+            Ok((receipt_sha256, verdict)) => Terminal::Receipt {
+                revision: revision.clone(),
+                policy_sha256: policy.policy_sha256.clone(),
+                executor: check.executor,
+                receipt_sha256,
+                verdict,
+            },
+            Err(reason) => Terminal::Unavailable { reason },
+        };
+        required.push(RequiredEvidence { id, terminal });
+    }
+    (RequiredPolicy(policy), required)
 }
 
 #[cfg(test)]

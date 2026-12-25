@@ -8,7 +8,9 @@ executes work nor changes a CI, review, publication, or scheduling decision.
 from __future__ import annotations
 
 import argparse
+import codecs
 import contextlib
+import datetime
 import functools
 import hashlib
 import importlib.util
@@ -1243,7 +1245,815 @@ def run_clocks(packet: Packet, verifier: Any, metrics: dict, scheduler: dict | N
             packet.issue("scheduler_missing_phase", path, stage)
 
 
-def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict:
+
+# #960. This is an independent reader. Neither the emitted policy and facts
+# nor the claimed outcome is consulted until the projection has been rebuilt.
+OUTCOME = "review/finalized_outcome.json"
+FINAL_SOURCES = "review/finalization_sources.json"
+OUTCOME_SCHEMA = "ub-review.finalized_outcome.v1"
+GATE_SOURCE = "review/gate_outcome.json"
+
+
+class FinalizationError(ValueError):
+    pass
+
+
+def require_fact(condition: bool, code: str) -> None:
+    if not condition:
+        raise FinalizationError(code)
+
+
+def json_digest(value: Any) -> str:
+    return hashlib.sha256(canonical(value)[:-1]).hexdigest()
+
+
+def component(value: str) -> str:
+    require_fact(isinstance(value, str) and value not in ("", ".", "..")
+                 and not any(c in value for c in "/\\:\0"), "invalid_finalization_path")
+    return value
+
+
+RISK_TOKENS = ("unsafe", "extern", "from_raw_parts", "as_ptr", "as_mut_ptr", "maybeuninit",
+                   "nonnull", "arraybuffer", "typedarray", "detach", "resize", "transfer",
+                   "protect", "worker", "ffi", "jsc", "stringorbuffer", "sharedarraybuffer")
+
+
+def diff_scope(files: list[str], native_token: bool) -> tuple[dict, str, dict]:
+    """Recompute policy triggers and language selectors from the admitted diff."""
+    table = {"rust": (".rs",), "typescript": (".ts", ".tsx"),
+             "javascript": (".js", ".jsx", ".mjs", ".cjs"),
+             "c-cpp": (".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"),
+             "zig": (".zig",), "go": (".go",), "python": (".py",), "shell": (".sh",),
+             "yaml": (".yml", ".yaml"), "toml": (".toml",), "json": (".json",), "markdown": (".md",)}
+    risk_paths = ("ffi", "jsc", "arraybuffer", "typedarray", "worker", "crypto", "zstd",
+                  "src/runtime/", "src/bun.js/bindings/")
+    lower = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    paths = [name.translate(lower) for name in files]
+    counts = {}
+    for name in paths:
+        for language, suffixes in table.items():
+            if name.endswith(suffixes):
+                counts[language] = counts.get(language, 0) + 1
+                break
+    mix = {"languages": sorted(counts), "primary_language": min(counts, key=lambda k: (-counts[k], k),
+                                                             default=None), "mixed_language": len(counts) > 1}
+    native = any(token in path for path in paths for token in risk_paths)
+    if {"rust", "c-cpp", "zig"}.intersection(counts):
+        native |= native_token
+    manifests = {"cargo.lock", "cargo.toml", "package.json", "bun.lock", "bun.lockb",
+                 "pnpm-lock.yaml", "yarn.lock", "package-lock.json"}
+    flags = {
+        "source_changed": any(path.endswith((".rs", ".zig", ".cpp", ".cc", ".c", ".h", ".hpp",
+                                              ".ts", ".tsx", ".js", ".jsx", ".go", ".py")) for path in paths),
+        "rust_changed": "rust" in counts,
+        "rust_tests_changed": any("test" in path and path.endswith(".rs") for path in paths),
+        "workflow_changed": any(p.startswith(".github/workflows/") or p.endswith(("action.yml", "action.yaml"))
+                                for p in paths),
+        "dependency_changed": any(p in manifests or p.endswith(("/cargo.toml", "/cargo.lock")) for p in paths),
+        "shell_changed": any(p.endswith(".sh") or p.startswith("scripts/") for p in paths),
+        "cpp_changed": "c-cpp" in counts,
+        "docs_only": bool(paths) and all(p.startswith("docs/") or p.endswith(".md") for p in paths),
+        "unsafe_or_native_risk": native,
+    }
+    tooling = all(p.startswith((".github/workflows/", ".github/actions/", "scripts/", "configs/"))
+                  or p.endswith(("action.yml", "action.yaml"))
+                  or p in ("justfile", "makefile", "dockerfile", ".github/dependabot.yml", ".github/dependabot.yaml")
+                  for p in paths)
+    tests = all(any(f"/{kind}/" in "/" + p for kind in ("test", "tests", "fixtures"))
+                or p.endswith((".snap", ".test.ts", ".test.js", "_test.rs")) for p in paths)
+    category = ("artifact-only-smoke" if not paths else "docs-only" if flags["docs_only"] else
+                "workflow/tooling" if tooling else "tests-only" if tests else "source-ub" if native
+                else "source-general")
+    return flags, category, mix
+
+
+def applies(tool: dict, flags: dict) -> bool:
+    triggers = {"always": True, "diff": True, "manual": False, "never": False,
+                "unsafe-or-native-risk-changed": flags["unsafe_or_native_risk"],
+                "rust-behavior-or-tests-changed": flags["rust_changed"] or flags["rust_tests_changed"],
+                "source-exception-changed": any(flags[key + "_changed"]
+                                                for key in ("source", "workflow", "shell", "dependency"))}
+    triggers.update({key.replace("_", "-"): flags[key] for key in
+                     ("source_changed", "workflow_changed", "dependency_changed", "shell_changed", "cpp_changed")})
+    require_fact(type(tool["required"]) is bool and type(tool["enabled"]) is bool
+                 and tool["default"] in triggers, "invalid_tool_policy")
+    return tool["required"] and triggers[tool["default"]]
+
+
+def selected_proofs(required: list[dict], category: str, mix: dict) -> list[dict]:
+    def selected(candidates: list[str], allowed: set[str]) -> bool:
+        return not candidates or any(s.strip().lower().replace("_", "-") in allowed | {"all", "*", "any"}
+                                     for s in candidates)
+    languages = set(mix["languages"]) | ({"mixed"} if mix["mixed_language"] else set())
+    return [p for p in required if p["enabled"] is True and selected(p["languages"], languages)
+            and selected(p["diff_classes"], {category})]
+
+
+def proof_cost(supplied: str | None, command: str) -> str:
+    value = (supplied or "").strip().lower()
+    if value in ("focused-test", "focused-build", "manual"):
+        return value
+    line = command.lower()
+    if "test" in value or " test " in line or line.startswith(("bun test", "cargo test", "npm test")):
+        return "focused-test"
+    if "build" in value or " build" in line or line.startswith(("cargo build", "bun build", "ninja", "cmake")):
+        return "focused-build"
+    return "manual"
+
+
+def threshold_count(raw: dict) -> tuple[int, bool] | None:
+    if integer(raw.get("new_unsuppressed")) and not set(raw).intersection(
+            ("schema_version", "counts", "preview_skipped")):
+        return raw["new_unsuppressed"], True
+    counts = raw.get("counts")
+    version = raw.get("schema_version")
+    skipped = raw.get("preview_skipped", [] if version == "0.5" else None)
+    if ("new_unsuppressed" not in raw and version in ("0.5", "0.6") and isinstance(counts, dict)
+            and integer(counts.get("unsuppressed_exposure_gaps")) and isinstance(skipped, list)
+            and all(isinstance(v, str) for v in skipped)):
+        return counts["unsuppressed_exposure_gaps"], not skipped
+    return None
+
+
+def sensor_executor(sensor: str, program: str, command: str) -> bool:
+    fixed = {"cargo-fmt": "cargo fmt --all --check", "cargo-check": "cargo check --workspace --all-targets --locked",
+             "cargo-test": "cargo test --workspace --all-targets --locked",
+             "cargo-clippy": "cargo clippy --workspace --all-targets --locked -- -D warnings",
+             "cargo-doc": "cargo doc --workspace --no-deps --locked",
+             "artifact-verifier": "python scripts/verify-bun-review-artifacts.py --self-test"}
+    prefixes = {"tokmd": "tokmd bundle analyze cockpit context --base ", "ast-grep": "ast-grep scan --config ",
+                "actionlint": "actionlint -format ", "unsafe-review": "unsafe-review first-pr --root ",
+                "cargo-allow": "cargo-allow check "}
+    if command.split()[:1] != [program] or command.endswith(" --version"):
+        return False
+    if sensor == "ripr":
+        return " check --root " in command and " --diff " in command and command.endswith(" --mode ready --format badge-json")
+    return command == fixed.get(sensor) or (sensor in prefixes and command.startswith(prefixes[sensor]))
+
+
+def violation_witness(tool: str, stdout: bytes, stderr: bytes) -> bool:
+    if tool == "cargo-test":
+        return True  # case-level evidence is required separately for either verdict
+    if tool == "cargo-fmt":
+        return any(s.startswith(b"Diff in ") for s in stdout.splitlines()) and any(
+            s.startswith((b"+", b"-")) for s in stdout.splitlines())
+    return (tool in ("cargo-check", "cargo-clippy", "cargo-doc")
+            and any(line.startswith((b"error[E", b"error: ")) for line in stderr.splitlines())
+            and any(line.lstrip().startswith(b"--> ") and b".rs:" in line for line in stderr.splitlines()))
+
+
+
+def expired_exception(stderr: bytes) -> bool:
+    try:
+        lines = stderr.decode().replace("\\", "/").splitlines()
+    except UnicodeDecodeError:
+        return False
+    if not any(re.fullmatch(r"\s*Running `.*/xtask policy-check`", row) for row in lines):
+        return False
+    match = re.fullmatch(
+        r"error: (?:.*/)?policy/allow\.toml exception `[A-Za-z0-9_.-]+` `expires` "
+        r"\(([0-9]{4}-[0-9]{2}-[0-9]{2})\) is before the evaluation date", lines[-1])
+    if match is None:
+        return False
+    try:
+        datetime.date.fromisoformat(match[1])
+    except ValueError:
+        return False
+    return True
+
+
+def focused_display(argv: list[str], test: bool) -> str | None:
+    """Independently reconstruct the strict broker argv and its quoted receipt."""
+    if not test and argv in (["cargo", "xtask", "policy-check"],
+                             ["cargo", "run", "--locked", "-p", "xtask", "--", "check-pr"]):
+        return " ".join(argv)
+    if (len(argv) < 3 or argv[0] != "cargo" or "--locked" not in argv[2:]
+            or argv[1] not in ({"test"} if test else {"build", "check", "doc"})):
+        return None
+    switches = {"--locked", "--workspace", "--all-targets", "--all-features", "--no-default-features",
+                "--tests", "--lib", "--bins", "--examples", "--offline", "--frozen"}
+    switches.update({"--doc"} if test else {"--benches", "--no-deps", "--release"})
+    values = {"--package", "--features", "--target"}
+    if test:
+        values.update({"--test", "--bin", "--example"})
+    focus = passthrough = False
+    args = iter(argv[2:])
+    for arg in args:
+        if passthrough:
+            if arg == "--test-threads":
+                count = next(args, "")
+                if not re.fullmatch(r"\+?[0-9]{1,5}", count) or int(count) > 65535:
+                    return None
+            elif arg not in ("--exact", "--nocapture", "--show-output", "--ignored", "--include-ignored"):
+                return None
+        elif test and arg == "--":
+            passthrough = True
+        elif arg not in switches:
+            key, eq, value = arg.partition("=")
+            if key in values or arg == "-p":
+                if not re.fullmatch(r"[-a-zA-Z0-9_./:,+]+", value if eq else next(args, "")):
+                    return None
+                focus |= key == "--test"
+            elif test and not arg.startswith("-") and re.fullmatch(r"[-a-zA-Z0-9_./:,+=]+", arg):
+                focus = True
+            else:
+                return None
+    if test and not focus:
+        return None
+    return " ".join(arg if re.fullmatch(r"[-a-zA-Z0-9_./:]+", arg) else f"'{arg}'" for arg in argv)
+
+
+class Finalization:
+    """Rebuild the shadow record from the same bounded snapshot as TaskLedger replay."""
+
+    def raw(self, name: str, *, publication: bool = False) -> bytes:
+        data = self.packet.read(name, True)
+        require_fact(data is not None, "missing_finalization_input")
+        (self.delivery_sources if publication else self.run_sources)[name] = hashlib.sha256(data).hexdigest()
+        return data
+
+    def data(self, name: str, *, publication: bool = False) -> Any:
+        return strict_json(self.raw(name, publication=publication))
+
+    def __init__(self, packet: Packet, binding: dict, verified_proofs: set[str]):
+        self.packet, self.revision = packet, binding
+        self.verified_proofs = verified_proofs
+        self.run_sources, self.delivery_sources = {}, {}
+        self.admission = self.data("input/revision-admission.json")
+        self.gate = self.data(GATE_SOURCE, publication=True)
+        self.plan = self.data("plan.json")
+        self.resolved = self.data("resolved-plan.json")
+        self.config = self.data("effective-config.json")
+        self.metrics = self.data("review/metrics.json")
+        self.accounting = self.data(ACCOUNTING)
+        self.proofs = self.data(PROOFS)
+        self.requests = self.data("review/proof_requests.json")
+        self.history = self.data(PORTFOLIO_PLAN)
+        self.terminal = self.data(PORTFOLIO)
+        self.gates = self.data("review/tool-gate-outcomes.json")
+        self.tasks = {t["task_id"]: t for t in self.accounting["tasks"]}
+        self.sensors = {}
+        require_fact(self.resolved["shadow_outcome"] == OUTCOME_SCHEMA and binding
+                     and all(same(doc["revision"], binding) for doc in
+                             (self.accounting, self.gate, self.history, self.terminal)),
+                     "stale_finalization_revision")
+        pins = [PORTFOLIO, PORTFOLIO_PLAN, PROOFS]
+        if self.tasks or packet.read("task_ledger_events.ndjson") is not None:
+            pins.extend(["task_ledger_events.ndjson", "review/task_ledger_snapshot.json"])
+        for sensor in self.plan["sensors"]:
+            name = component(sensor["id"])
+            path = f"sensors/{name}/ub-review-sensor-status.json"
+            self.sensors[name] = self.data(path)
+            pins.append(path)
+        require_fact(len(pins) == len(set(pins)) and same(self.accounting["source_sha256"], {
+            key: hashlib.sha256(self.raw(key)).hexdigest() for key in pins}), "stale_accounting_inputs")
+
+    def resolved_policy(self) -> None:
+        profile = self.data("resolved-profile.json")
+        tools = self.data("resolved-tools.json")
+        config, plan = self.config, self.resolved
+        selected = config["profiles"].get(config["profile"], config["profiles"].get("gh-runner"))
+        name = selected["name"]
+        require_fact(profile["schema"] == "ub-review.resolved_profile.v1"
+                     and profile["selected_profile"] == profile["selected_runtime_profile"] == name
+                     and self.plan["profile_name"] == plan["profile_name"] == plan["runtime_profile"] == name
+                     and self.metrics["runtime_profile"] == name
+                     and profile["selected_review_profile"] == plan["review_profile"] == config["review_profile"]
+                     and same(profile["profile"], selected)
+                     and all(same(profile[k], config[k]) for k in ("repo", "review", "review_body", "gate", "proof", "tools"))
+                     and all(same(selected[k], plan[k]) for k in ("guards", "limits", "budgets", "trusted_repo"))
+                     and same(plan["posting"], config["review"]) and same(plan["review_body"], config["review_body"]),
+                     "mismatched_resolved_profile")
+        status = self.data("tool-status.json")
+        require_fact(status["schema"] == "ub-review.tool_status.v1" and status["runtime_profile"] == name
+                     and same(self.data("review/tool-status.json"), status)
+                     and same(self.data("review/resolved-tools.json"), tools),
+                     "mismatched_tool_mirrors")
+        selected = capture_validation(self.packet, "tool-status.json", lambda:
+            verifier_module().queue_inventory(status["tools"], plan), "invalid_queue_selection")
+        require_fact(selected is not None and {t["id"] for t in status["tools"]} == set(config["tools"])
+                     and {t["id"] for t in selected} == set(self.sensors), "invalid_queue_selection")
+        for row in selected:
+            current = self.sensors[row["id"]]
+            require_fact(all(same(row.get(k), current.get(k)) for k in
+                             ("required", "status", "reason", "exit_code", "timed_out")), "invalid_tool_observation")
+        resolved = {entry["id"]: entry for entry in tools["tools"]}
+        sensors = {s["id"]: s for s in self.plan["sensors"]}
+        require_fact(tools["schema"] == "ub-review.resolved_tools.v1" and tools["runtime_profile"] == name
+                     and len(resolved) == len(tools["tools"]) and set(resolved) == set(config["tools"]),
+                     "mismatched_resolved_tools")
+        for key, tool in config["tools"].items():
+            entry, sensor = resolved[key], sensors.get(key, {})
+            require_fact(all(same(entry.get(k), tool.get(k)) for k in (
+                "command", "enabled", "class", "artifact_budget_mb", "requires_lease", "gate"))
+                and entry["required_if"] == tool["default"] and entry["runtime_profile"] == name
+                and entry["required"] is sensor.get("required", False)
+                and entry["planned_run"] is sensor.get("run", False)
+                and same(entry["timeout_sec"], sensor.get("timeout_sec", tool["timeout_sec"])),
+                "mismatched_resolved_sensor")
+
+    def diff_chunks(self, name: str):
+        """Stream the two large diff files without expanding the general JSON reader."""
+        packet = self.packet
+        target = packet.path(name)
+        require_fact(name in ("input/diff.patch", "input/diff-context.json") and target.is_file()
+                     and name not in packet.raw and len(packet.raw) < MAX_INPUT_FILES, "invalid_diff_stream")
+        packet.raw[name] = None  # A streamed source must not later be read as a decoded document.
+        size, sha = 0, hashlib.sha256()
+        with target.open("rb") as stream:
+            while data := stream.read(min(65536, MAX_FILE_BYTES, MAX_INPUT_BYTES - packet.total + 1)):
+                size += len(data)
+                packet.total += len(data)
+                require_fact(packet.total <= MAX_INPUT_BYTES, "diff_input_budget")
+                sha.update(data)
+                yield data
+        self.run_sources[name] = sha.hexdigest()
+        packet.sources[name] = {"path": name, "bytes": size, "sha256": sha.hexdigest()}
+        packet.coverage[name] = "read"
+
+    def diff_identity(self, files: list[str], expected: str) -> tuple[dict, str, dict]:
+        # Verify the actual patch and reproduce the exact pretty-printed
+        # DiffContext stream, including multi-byte characters across chunks.
+        prefix = {"base": self.plan["base"], "head": self.plan["head"], "changed_files": files, "patch": ""}
+        context = hashlib.sha256(json.dumps(prefix, indent=2, ensure_ascii=False).encode()[:-3])
+        decoder = codecs.getincrementaldecoder("utf-8")()
+        sha = hashlib.sha256(b"ub-review.revision-identity.diff.v1\0")
+        overlap = max(map(len, RISK_TOKENS)) - 1
+        tail, native = b"", False
+        for data in self.diff_chunks("input/diff.patch"):
+            sha.update(data)
+            context.update(json.dumps(decoder.decode(data), ensure_ascii=False)[1:-1].encode())
+            if not native:
+                text = tail + data.lower()
+                native = any(token.encode() in text for token in RISK_TOKENS)
+                tail = text[-overlap:]
+        decoder.decode(b"", final=True)
+        require_fact(expected == sha.hexdigest(), "stale_diff_inputs")
+        flags, category, mix = diff_scope(files, native)
+        suffix = json.dumps({"flags": flags, "diff_class": category}, indent=2).encode()
+        context.update(b'",' + suffix[1:])
+        path = "input/diff-context.json"
+        for _ in self.diff_chunks(path):
+            pass
+        require_fact(context.hexdigest() == self.run_sources[path], "stale_diff_context")
+        return flags, category, mix
+
+    def scope(self) -> tuple[dict, list]:
+        self.resolved_policy()
+        files = self.plan["changed_files"]
+        listing = self.raw("input/changed-files.txt")
+        fields = dict(line.split("=", 1) for line in self.admission["identity_canonical"].splitlines()[1:])
+        changed = b"".join(path.encode() + b"\0" for path in sorted(set(files)))
+        require_fact(listing == "\n".join(files).encode()
+                     and fields["changed_paths"] == hashlib.sha256(
+                         b"ub-review.revision-identity.changed-paths.v1\0" + changed).hexdigest(), "stale_diff_inputs")
+        self.publication_head = fields["head"].split()[0]
+        self.base = fields["base"].split()[0]
+        flags, category, mix = self.diff_identity(files, fields["diff"])
+        require_fact(same(self.metrics["diff_flags"], flags) and self.plan["diff_class"] == category
+                     and all(same(self.plan[key], self.resolved[key]) for key in
+                             ("base", "head", "sensors", "lanes", "diff_class", "language_mix"))
+                     and all(same(self.plan["language_mix"][k], v) for k, v in mix.items())
+                     and same(self.resolved["gate"], self.config["gate"]), "invalid_required_scope")
+        required = self.config["proof"]["required"]
+        matched = selected_proofs(required, category, mix)
+        require_fact(same(self.resolved["proof_policy"], {
+            "schema": "ub-review.proof_policy_resolution.v1", "required": required, "matched_required": matched
+        }), "proof_policy_resolution_mismatch")
+        return flags, matched
+
+    def physical(self, task_id: str, path: str, status: dict, success: bool) -> bool:
+        row = self.tasks[task_id]
+        terminal = "Succeeded" if success else "DeterministicFailure"
+        return (row["authority"] == "Required" and row["process_started"] is True
+                and row["revision_digest"] == self.revision["digest"]
+                and row["state"] == {"ResourcesReleased": terminal} and row["receipt_reference"] == path
+                and row["observation"]["path"] == path and status["timed_out"] is False
+                and integer(status["exit_code"]) and (status["exit_code"] == 0) == success
+                and all(same(row["observation"][k], status[k]) for k in ("timed_out", "status", "exit_code")))
+
+    def threshold(self, name: str, status: dict, limit: int) -> dict | None:
+        path = f"sensors/{name}/gate-decision.json"
+        entry, = [x for x in self.gates["outcomes"] if x["tool"] == name]
+        require_fact(entry["sensor_status"] == "ok" and entry["required"] is True and entry["planned_run"] is True
+                     and same(entry["policy"], status["gate"]), "invalid_threshold_policy")
+        value = None
+        if self.packet.read(path) is not None:
+            if name == "ripr":
+                require_fact(self.raw(path) == self.raw("sensors/ripr/stdout.txt"), "changed_ripr_badge")
+            try:
+                raw = self.data(path)
+                value = threshold_count(raw) if isinstance(raw, dict) else None
+            except ValueError:
+                pass
+        if value is None or (not value[1] and value[0] <= limit):
+            require_fact(entry["evaluated"] is False, "incomplete_tool_threshold")
+            return None
+        count, complete = value
+        require_fact(entry["evaluated"] is True and same(entry["metrics"]["new_unsuppressed"], count)
+                     and entry["outcome"] == ("failed" if count > limit else "passed"), "invalid_tool_threshold")
+        return {"count": count, "complete": complete}
+
+    def sensor(self, name: str, tool: dict, plan: dict | None) -> tuple[str, str] | str:
+        if plan is None:
+            return "missing"
+        status = self.sensors[name]
+        path = f"sensors/{name}/ub-review-sensor-status.json"
+        require_fact(status["required"] is True and same(status["timeout_sec"], plan["timeout_sec"])
+                     and same(status.get("gate"), plan.get("gate")), "invalid_sensor_policy")
+        if status["timed_out"] or status["status"] == "timed_out":
+            return "timed_out"
+        if not plan["run"] or status["status"] == "skipped":
+            return "deferred"
+        if status["status"] not in ("ok", "failed") or status["exit_code"] is None:
+            return "analyzer_unavailable"
+        success = status["status"] == "ok"
+        if not self.physical(f"sensor-{name}", path, status, success):
+            return "invalid_receipt"
+        command = status["command"]
+        if not tool["enabled"] or not sensor_executor(name, tool["command"], command):
+            return "executor_mismatch"
+        stdout = self.raw(f"sensors/{name}/stdout.txt")
+        stderr = self.raw(f"sensors/{name}/stderr.txt")
+        verdict, threshold = "satisfied", None
+        if name == "cargo-test" and not verifier_module().cargo_cases_in_streams(
+                stdout, stderr, command.split(), success):
+            return "invalid_receipt" if success else "runner_unavailable"
+        if not success:
+            if not violation_witness(name, stdout, stderr):
+                return "runner_unavailable"
+            verdict = "violation"
+        elif tool.get("gate") is not None:
+            limit = tool["gate"].get("max_new_unsuppressed")
+            if not integer(limit):
+                return "unsupported"
+            threshold = self.threshold(name, status, limit)
+            if threshold is None:
+                return "analyzer_unavailable"
+            if threshold["count"] > limit:
+                verdict = "violation"
+        return (json_digest({"sensor": name, "command": command, "exit_code": status["exit_code"],
+                             "stdout": hashlib.sha256(stdout).hexdigest(), "stderr": hashlib.sha256(stderr).hexdigest(),
+                             "threshold": threshold}), verdict)
+
+
+    def proof(self, name: str, policy: dict) -> tuple[str, str] | str:
+        lane = "intelligent-ci-policy"
+        matched = [request for request in self.requests
+                   if request["lane"] == lane and request["required"] is True and name in request["requested_by"]]
+        if not matched:
+            return "missing"
+        request, = matched
+        request_id = component(request["id"])
+        task = self.tasks["proof-request-" + request_id]
+        require_fact(task["authority"] == task["source"] == "Required" and lane in request["requested_by"]
+                     and all(same(request[k], policy[k]) for k in ("command", "cost", "timeout_sec")),
+                     "invalid_policy_consumer")
+        linked = [(i, row) for i, row in enumerate(self.proofs) if request_id in row["request_ids"]]
+        if not linked:
+            if request["status"] in ("invalid", "unsupported"):
+                return "unsupported"
+            return "deferred" if request["status"] in ("deferred", "skipped_profile", "skipped_budget") else "missing"
+        if len(linked) != 1:
+            return "invalid_receipt"
+        index, proof = linked[0]
+        pid = component(proof["id"])
+        require_fact(pid in self.verified_proofs and proof["revision"] == self.revision
+                     and proof["base"] == self.plan["base"] and proof["head"] == self.plan["head"]
+                     and {name, lane}.issubset(proof["requested_by"]), "invalid_proof_binding")
+        if not (any(row["required"] is True and row["task_id"] == pid and row["kind"] == proof["kind"]
+                    and request_id in row["request_ids"] for stage in self.history["rounds"] for row in stage["decisions"])
+                and any(row["id"] == pid and row["kind"] == proof["kind"] and request_id in row["request_ids"]
+                        and row["receipt_state"] == "receipt_recorded" for row in self.terminal["candidates"])):
+            return "missing"
+        result, commands = proof["result"], proof["commands"]
+        streams = {}
+        for row in commands:
+            side = row["side"]
+            require_fact(side in ("head", "base-plus-tests") and side not in streams, "invalid_proof_command_side")
+            prefix = f"proof/{pid}/{side}/"
+            streams[side] = {}
+            for stream in ("stdout", "stderr"):
+                path = prefix + stream + ".txt"
+                require_fact(row[stream].replace("\\", "/") == path, "invalid_proof_stream")
+                streams[side][stream] = self.raw(path)
+            if "cargo_test_inputs_sha256" in row:
+                require_fact(row["cargo_test_inputs_sha256"] == hashlib.sha256(
+                    self.raw(prefix + "cargo-test-inputs.json")).hexdigest(), "invalid_cargo_witness")
+            if side == "base-plus-tests":
+                for filename in ("base-plus-tests.patch", "base-plus-tests-selection.json"):
+                    if self.packet.read(prefix + filename) is not None:
+                        self.raw(prefix + filename)
+        if result == "timed_out":
+            return "timed_out"
+        if result in ("skipped_profile", "skipped_budget"):
+            return "deferred"
+        if result in ("test_execution_unproven", "non_discriminating", "base_patch_failed"):
+            return "invalid_receipt"
+        if result not in ("head_failed", "head_passed", "discriminating"):
+            return "runner_unavailable"
+        violation = result == "head_failed"
+        if (request["status"] == "satisfied") == violation or task["state"] != {"TerminallyDeclined": "Superseded"}:
+            return "invalid_receipt"
+        command = policy["command"]
+        argv = command.split()
+        test = policy["cost"] == "focused-test" and proof["kind"] in ("focused-red-green", "focused-head")
+        build = policy["cost"] == "focused-build" and proof["kind"] == "focused-build"
+        display = focused_display(argv, test)
+        if not (test or build) or display is None:
+            return "unsupported"
+        receipts = {}
+        for offset, row in enumerate(commands):
+            side = row["side"]
+            passed = side == "head" and not violation
+            if (row["command"] != display or row["env"] != {} or not integer(row["timeout_sec"])
+                    or not 0 < row["timeout_sec"] <= policy["timeout_sec"]):
+                return "executor_mismatch"
+            path = f"{PROOFS}#/{index}/commands/{offset}"
+            task_id = f"proof-command-{pid}-{side}"
+            if (not self.physical(task_id, path, row, passed)
+                    or row["status"] != ("passed" if passed else "failed")
+                    or not same(self.tasks[task_id]["observation"]["proof"],
+                                {"receipt_id": pid, "kind": proof["kind"], "side": side, "result": result})):
+                return "invalid_receipt"
+            stdout, stderr = streams[side]["stdout"], streams[side]["stderr"]
+            if test and not verifier_module().cargo_cases_in_streams(stdout, stderr, argv, passed):
+                return "invalid_receipt"
+            if build and violation:
+                expired = argv[1] == "xtask" and row["exit_code"] == 1 and expired_exception(stderr)
+                compiler = argv[1] in ("build", "check", "doc") and violation_witness("cargo-check", stdout, stderr)
+                if not (expired or compiler):
+                    return "runner_unavailable"
+            receipts[side] = {"command": command, "exit_code": row["exit_code"],
+                              "stdout": hashlib.sha256(stdout).hexdigest(), "stderr": hashlib.sha256(stderr).hexdigest(),
+                              "cargo_test_inputs_sha256": row.get("cargo_test_inputs_sha256")}
+        return json_digest({"result": result, "commands": receipts}), "violation" if violation else "satisfied"
+
+    def deterministic(self) -> tuple[dict, list, str, dict]:
+        flags, matched = self.scope()
+        inventory, executors, observations = {}, {}, {}
+        tools = self.config["tools"]
+        sensors = {s["id"]: s for s in self.plan["sensors"]}
+        require_fact(set(sensors) <= set(tools), "unregistered_sensor")
+        for key, tool in tools.items():
+            applies_here = applies(tool, flags)
+            sensor = sensors.get(key)
+            require_fact(tool["id"] == key and (sensor is None or (
+                sensor["required"] is applies_here and sensor["command"] == tool["command"]
+                and same(sensor.get("gate"), tool.get("gate")))), "inconsistent_sensor_requirement")
+            if applies_here:
+                name = "sensor:" + key
+                inventory[name] = {"command": tool["command"], "trigger": tool["default"], "enabled": tool["enabled"],
+                                   "timeout_sec": tool["timeout_sec"], "gate": tool.get("gate")}
+                executors[name] = name
+                observations[name] = self.sensor(key, tool, sensor)
+        for offset, rule in enumerate(matched):
+            if not rule["required"]:
+                continue
+            name = "proof-policy:" + (rule["id"].strip() or f"required-{offset}")
+            require_fact(name not in inventory and re.fullmatch(r"[-a-zA-Z0-9_./:@+~#]+", name) is not None,
+                         "duplicate_or_invalid_obligation")
+            command = rule["command"].strip().replace("\r", " ").replace("\n", " ")
+            cost = proof_cost(rule.get("cost"), command)
+            inventory[name] = {"command": command, "languages": rule["languages"], "diff_classes": rule["diff_classes"],
+                               "cost": cost, "timeout_sec": max(1, min(900, rule["timeout_sec"]))}
+            executors[name] = f"proof:{cost}"
+            observations[name] = self.proof(name, inventory[name])
+        if "policy_errors" in self.config:
+            inventory["policy"], executors["policy"], observations["policy"] = {"invalid": True}, "policy", "policy_mismatch"
+        if self.admission["worktree_dirty"] is not False:
+            observations = {name: "stale_revision" for name in observations}
+        sha = json_digest({"schema": "ub-review.deterministic_policy.v1", "checks": inventory})
+        obligations = dict(sorted(executors.items()))
+        policy = {"schema": "ub-review.required_policy.v1", "policy_sha256": sha,
+                  "obligations": [{"id": key, "executor": executor} for key, executor in obligations.items()]}
+        required, results, receipts, gaps = [], [], {}, set()
+        for name, executor in obligations.items():
+            item = observations[name]
+            if isinstance(item, str):
+                receipts[name] = {"state": "unavailable", "reason": item}
+                result = {"unavailable": item}
+                gaps.add(item)
+            else:
+                checksum, result = item
+                receipts[name] = {"state": "receipt", "revision": self.revision, "policy_sha256": sha,
+                                  "executor": executor, "receipt_sha256": checksum, "verdict": result}
+            required.append({"id": name, "terminal": receipts[name]})
+            results.append({"id": name, "result": result})
+        health = ("runner_unavailable" if gaps & {"runner_unavailable", "timed_out"} else
+                  "analyzer_unavailable" if gaps or not obligations else "complete")
+        ci = ("fail" if any(r["result"] == "violation" for r in results) else
+              "pass" if results and not gaps else "not_proven")
+        # Rust serializes structs in declared order and sorted maps by key.
+        # Never inherit key order from the input packet.
+        inputs = {"revision": self.revision, "policy_sha256": sha, "obligations": obligations, "receipts": receipts}
+        raw = json.dumps(inputs, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+        checksum = hashlib.sha256(b"ub-review.ci-evidence-inputs.digest.v1\0" + raw).hexdigest()
+        return policy, required, health, {"ci_inputs_sha256": checksum, "ci_evidence_result": ci, "obligations": results}
+
+
+    def review(self) -> tuple[dict, str, Any, bool]:
+        report = self.data("review/review.json")
+        state = self.data("review/terminal_state.json")
+        graph = self.data("review/claim_graph.json")
+        stages = self.data("review/model_stages.json")
+        self.raw("model_stages.ndjson")
+        lanes = report["model_lanes"]
+        require_fact(same(stages, lines(self.packet, "model_stages.ndjson"))
+                     and len(lanes) <= len(stages)
+                     and all(s["schema"] == "ub-review.model_stage.v1" and s["revision"] == self.revision
+                             for s in stages), "stale_model_stages")
+        statuses, primary, usable, inapplicable = {}, set(), 0, 0
+        observed = set()
+        for lane, stage in zip(lanes, stages):
+            require_fact(all(same(lane.get(key), stage.get(key)) for key in
+                             ("lane", "status", "reason", "provider", "model", "endpoint_kind", "duration_ms",
+                              "http_status", "response_shape", "cache_usage")), "model_stage_mismatch")
+            name = lane["lane"]
+            metadata = {"proof-planner": ("proof-planner", "primary"), "refuter": ("refuter", "tertiary")}
+            require_fact(isinstance(name, str) and name not in observed
+                         and (stage["source"], stage["stage"]) == metadata.get(name, ("model-lane", "primary")),
+                         "invalid_model_lane")
+            observed.add(name)
+            status = lane["status"]
+            statuses[status] = statuses.get(status, 0) + 1
+            if (name == "refuter" and status == "skipped" and same(lane["attempt_count"], 0)
+                    and lane["reason"] == "no inline candidates passed guardrails before refuter"
+                    and report["inline_comments"] == []):
+                inapplicable += 1
+            if status in ("ok", "degraded"):
+                usable += 1
+                if stage["source"] == "model-lane":
+                    primary.add(name)
+        models, metrics = self.metrics["models"], self.metrics
+        issues, sensors = report["missing_or_failed_model_evidence"], report["missing_or_failed_sensor_evidence"]
+        budget = sum(item["status"] == "skipped" and "budget" in item["reason"] for item in issues)
+        disabled = report["model_mode"] == "off"
+        disposition = ("disabled" if disabled else "unscheduled" if not lanes else "unavailable" if not usable else
+                       "partial" if usable < len(lanes) else "available")
+        require_fact(same(self.gate["model_coverage"], {
+            "lanes_total": len(lanes), "lanes_usable": usable, "disposition": disposition,
+            "budget_exhausted_lanes": budget, "budget_exhausted": budget > 0})
+            and same(models["model_lane_status_counts"], statuses)
+            and same(models["model_lanes"], len(lanes)) and same(state["model_lanes"], len(lanes))
+            and same(state["usable_model_lanes"], usable), "invalid_review_coverage")
+        # Metrics mirror the initial review. The terminal decision sees the
+        # reconciled final compiler input, including any follow-up evidence.
+        compiler_path = "review/final_compiler_input.json"
+        compiler = self.data(compiler_path)
+        follow_up = self.data("review/follow_up_evidence.json")
+        reconciliation = self.data("review/compiler_reconciliation.json")
+        require_fact(follow_up["schema"] == "ub-review.follow_up_evidence.v1"
+                     and all(same(compiler[k], report[k]) for k in ("model_lanes", "proof_receipts",
+                         "missing_or_failed_sensor_evidence", "missing_or_failed_model_evidence")),
+                     "invalid_compiler_sources")
+        capture_validation(self.packet, compiler_path, lambda: verifier_module().require_final_compiler_input(
+            self.packet.root, report, follow_up, graph,
+            reader=lambda path: self.data(path.relative_to(self.packet.root).as_posix())),
+            "invalid_compiler_reconciliation")
+        inline = len(compiler["inline_comments"])
+        summaries = compiler["summary_only_findings"]
+        require_fact(len(reconciliation["retained_surfaces"]) == inline + len(summaries),
+                     "invalid_compiler_counts")
+        material = sum(verifier_module().substantive_summary_finding(row) for row in summaries)
+        require_fact(same(state["substantive_summary_only_findings"], material) and same(state, report["terminal_state"])
+                     and state["status"] == self.gate["terminal_status"] == metrics["terminal_state"]
+                     and state["model_mode"] == report["model_mode"] and state["diff_class"] == self.plan["diff_class"]
+                     and graph["schema"] == "ub-review.claim_graph.v1" and graph["revision"] == self.revision
+                     and graph["head_sha"] == metrics["head"] == self.plan["head"] and metrics["base"] == self.plan["base"]
+                     and all(report[k] == metrics[k] for k in ("mode", "posting", "model_mode", "run_pass", "shared_context_id"))
+                     and same(report["proof_requests"], self.requests) and same(report["proof_receipts"], self.proofs)
+                     and same(state["proof_receipts"], len(self.proofs))
+                     and same(state["inline_comments"], inline) and same(metrics["inline_comments"], len(report["inline_comments"]))
+                     and same(state["summary_only_findings"], len(summaries))
+                     and same(metrics["summary_only_findings"], len(report["summary_only_findings"]))
+                     and same(state["evidence_gaps"], len(issues) + len(sensors))
+                     and same(metrics["missing_or_failed_model_evidence"], len(issues))
+                     and same(metrics["missing_or_failed_sensor_evidence"], len(sensors)), "invalid_review_projection")
+        if disabled:
+            require_fact(not usable and same(models["model_lane_calls_attempted"], 0), "disabled_review_has_activity")
+            return {"state": "disabled"}, "not_proven", "disabled", False
+        required = report["mode"] == "review-byok" or self.config["gate"]["review_forward"]
+        policy = "required" if required else "advisory"
+        planned = [lane["id"] for lane in self.plan["lanes"]]
+        if not primary:
+            malformed = any(row["lane"] in planned and integer(row.get("http_status"))
+                            and 200 <= row["http_status"] < 300 for row in lanes)
+            reason = ("no_applicable_lane" if not planned or not lanes else
+                      "budget_exhausted" if budget or "skipped_budget" in statuses else
+                      "malformed_response" if malformed else "provider_unavailable")
+            return ({"state": "unavailable", "policy": policy, "reason": reason}, "not_proven",
+                    {"unavailable": reason}, required)
+        limited = (reconciliation["status"] != "ok" or len(primary) != len(planned) or primary != set(planned)
+                   or usable + inapplicable != len(lanes) or "degraded" in statuses
+                   or issues or sensors or state["status"] == "failed-to-review")
+        result = "findings" if inline or material else "limited" if limited else "clean"
+        return {"state": "evaluated", "policy": policy, "result": result}, result, "evaluated", required and result == "limited"
+
+    def delivery(self) -> tuple[dict, str]:
+        # CurrentDelivery has independently replayed physical comment IDs,
+        # replies, attempt reservations, prepared bytes and response semantics.
+        state = self.packet.coverage["publication_boundary"]
+        require_fact(state in ("unknown", "failed", "confirmed", "not_needed", "prepared")
+                     and self.gate["delivery_result"] == state, "unresolved_current_delivery")
+        prepared = self.gate["prepared_delivery"]["kind"] == "prepared"
+        path = "review/github-review.json" if prepared else "review/github-review-skip.json"
+        self.data(path)
+        require_fact(self.run_sources[path] == self.gate["prepared_delivery"]["sha256"], "changed_intent")
+        current = "review/post-current.json"
+        if self.packet.read(current) is not None:
+            marker = self.data(current, publication=True)
+            chosen = marker["receipt"]["file"]
+            require_fact(chosen in ("post-result.json", "post-error.json")
+                         and marker["publication_head"] == self.publication_head, "unbound_current_receipt")
+            source = "review/" + chosen
+            selected = self.data(source, publication=True)
+            require_fact(self.delivery_sources[source] == marker["receipt"]["sha256"] and
+                         json_digest(selected) == self.gate["delivery_receipt_sha256"], "changed_current_receipt")
+            for file in ("delivery-attempt", "delivery-retry-decisions", "delivery-transaction",
+                         "delivery-revision-binding", "delivery-receipts", "delivery-reconciliation",
+                         "delivery-reply-receipts", "github-review-post-payload", "delivery-pending-review-payload",
+                         "delivery-pending-review-comments", "delivery-submit-review-payload"):
+                path = "review/" + file + ".json"
+                if self.packet.read(path) is not None:
+                    self.data(path, publication=True)
+            if state == "confirmed":
+                return {"state": "confirmed", "revision": self.revision, "pr_head_commit": self.publication_head,
+                        "receipt_sha256": self.delivery_sources[source]}, state
+        require_fact(state != "confirmed", "unbound_confirmation")
+        if state == "unknown":
+            state = "not_needed" if self.metrics["posting"] == "artifact-only" else "failed"
+        return {"state": state}, state
+
+    def verify(self) -> dict:
+        policy, required, health, deterministic = self.deterministic()
+        review, result, availability, incomplete = self.review()
+        delivery, delivered = self.delivery()
+        ci = deterministic["ci_evidence_result"]
+        run = ("code_failure" if ci == "fail" else "delivery_failure" if delivered == "failed" else
+               "evidence_unavailable" if ci == "not_proven" or health != "complete" or delivered == "prepared"
+               or incomplete else "success")
+        expected = {"schema": OUTCOME_SCHEMA, "revision": self.revision, **deterministic,
+                    "review_result": result, "review_availability": availability,
+                    "delivery_result": delivered, "run_result": run}
+        gate = self.gate
+        stable = {k: v for k, v in gate.items() if k not in {
+            "publication_result", "gate_result", "delivery_result", "delivery_attempt", "delivery_reason",
+            "delivery_receipt_sha256", "delivery_review_sha256"}}
+        stable["not_proven_reasons"] = [s for s in stable["not_proven_reasons"] if not s.startswith("publication:")]
+        facts = {"schema": "ub-review.terminal_facts.v1", "revision": self.revision,
+                 "required": required, "review": review, "delivery": delivery, "health": health}
+        compatibility = {"conclusion": gate["conclusion"], "gate_result": gate["gate_result"],
+                         "conclusion_disagrees": gate["conclusion"] != ci,
+                         "gate_result_disagrees": gate["gate_result"] != ci,
+                         "delivery_result": gate["delivery_result"],
+                         "delivery_result_disagrees": gate["delivery_result"] != delivered}
+        # Neither claimed file has influenced the expected value above.
+        raw = self.packet.read(OUTCOME, True)
+        manifest = self.packet.read(FINAL_SOURCES, True)
+        require_fact(raw is not None and manifest is not None, "missing_finalized_outcome")
+        inputs = {"schema": "ub-review.finalization_sources.v1", "authority": "shadow-only",
+                  "revision": self.revision, "run_sources": self.run_sources, "gate_source_sha256": json_digest(stable),
+                  "delivery_sources": self.delivery_sources, "policy": policy, "facts": facts,
+                  "ci_before_join": deterministic,
+                  "compatibility": compatibility, "outcome_sha256": hashlib.sha256(raw).hexdigest()}
+        supplied = strict_json(manifest)
+        require_fact(same(supplied.get("ci_before_join"), deterministic), "invalid_frozen_ci")
+        require_fact(same(supplied.get("policy"), policy)
+                     and same(supplied.get("facts", {}).get("required"), required), "invalid_deterministic_inputs")
+        require_fact(same(supplied, inputs), "finalization_sources_mismatch")
+        actual = strict_json(raw)
+        require_fact(all(same(actual.get(k), v) for k, v in deterministic.items()), "post_join_ci_mismatch")
+        require_fact(same(actual, expected), "finalized_outcome_mismatch")
+        return {**expected, "compatibility": compatibility, "base_commit": self.base,
+                "pr_head_commit": self.publication_head, "posting": self.metrics["posting"],
+                "current_post": "review/post-current.json" in self.delivery_sources, "model_mode": self.metrics["model_mode"]}
+
+
+def verify_finalization(packet: Packet, binding: dict | None, verified: set[str], required: bool) -> dict | None:
+    try:
+        declaration = packet.read("resolved-plan.json")
+        plan = strict_json(declaration) if declaration is not None else {}
+        if (not required and "shadow_outcome" not in plan and packet.read(OUTCOME) is None
+                and packet.read(FINAL_SOURCES) is None):
+            return None
+        require_fact(binding is not None and plan.get("shadow_outcome") == OUTCOME_SCHEMA,
+                     "missing_finalization_contract")
+        outcome = Finalization(packet, binding, verified).verify()
+        packet.coverage["finalized_outcome"] = "recomputed"
+        return outcome
+    except FinalizationError as error:
+        packet.issue(str(error), OUTCOME)
+    except (ValueError, OSError, TypeError, KeyError, IndexError, AttributeError, RecursionError, OverflowError):
+        packet.issue("invalid_finalization_input", OUTCOME)
+        packet.input_unavailable = True
+    packet.coverage["finalized_outcome"] = "unverified"
+    return None
+
+
+
+def reconcile(root: Path, *, legacy: bool = False, kind: str = "review",
+              require_finalized: bool = False) -> dict:
     packet = Packet(root)
     verifier = verifier_module()
     binding = None
@@ -1903,6 +2713,9 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
                 "equivalence": "unproven"} for key, refs in sorted(groups.items()) if len(refs) > 1]
     packet.coverage["canonical_execution_equivalence"] = "not_available_before_860"
     packet.coverage["model_execution"] = "outside_sensor_proof_worker_ledger"
+    shadow = verify_finalization(packet, binding, verified_proofs, require_finalized) if current else None
+    if require_finalized and not current:
+        packet.issue("missing_finalization_contract", OUTCOME)
     complete = not legacy and binding is not None and packet.coverage.get("task_ledger") == "replay_verified"
     status = "contradictory" if packet.issues or packet.overflow else ("coherent" if complete else "unverifiable")
     report = {"schema": SCHEMA, "packet_kind": kind, "mode": "legacy" if legacy else "current",
@@ -1924,6 +2737,8 @@ def reconcile(root: Path, *, legacy: bool = False, kind: str = "review") -> dict
               "source_artifacts": [packet.sources[k] for k in sorted(packet.sources)]}
     if current:
         report["reported_outcome"] = reported
+        if shadow and status == "coherent" and not packet.input_unavailable:
+            report["finalized_outcome"] = shadow
     if len(canonical(report)) > MAX_REPORT_BYTES:
         raise PacketError("reconciliation report exceeds hard byte limit")
     return report
@@ -1948,19 +2763,61 @@ def publish_report(root: Path, report: dict) -> None:
             os.unlink(temporary)
 
 
+def action_outputs(report: dict, *, base: str, reviewed: str, pr_head: str, posting: str,
+                   post_outcome: str, model_mode: str) -> bytes:
+    """Only return bounded, independently derived tokens for this invocation."""
+    if report["input_unavailable"] or report["status"] != "coherent":
+        raise PacketError("unverified report")
+    result = report["finalized_outcome"]
+    expected_head = pr_head or reviewed
+    require_fact(result["base_commit"] == base and result["revision"]["reviewed_commit"] == reviewed
+                 and result["pr_head_commit"] == expected_head, "stale_action_revision")
+    require_fact(result["posting"] == posting and result["model_mode"] == model_mode, "wrong_action_mode")
+    if posting == "review":
+        require_fact(post_outcome in ("success", "failure") and result["current_post"]
+                     and (post_outcome == "success" or result["delivery_result"] == "failed"), "missing_current_post")
+    else:
+        require_fact(posting == "artifact-only" and post_outcome == "skipped"
+                     and not result["current_post"], "unexpected_current_post")
+    availability = result["review_availability"]
+    if isinstance(availability, dict):
+        availability = availability["unavailable"]
+    tokens = {"verified": "true", "ci-evidence-result": result["ci_evidence_result"],
+              "review-result": result["review_result"], "review-availability": availability,
+              "delivery-result": result["delivery_result"], "run-result": result["run_result"],
+              "conclusion-disagrees": str(result["compatibility"]["conclusion_disagrees"]).lower(),
+              "ci-inputs-sha256": result["ci_inputs_sha256"]}
+    require_fact(all(re.fullmatch("[a-z0-9_]{1,64}", v) for v in tokens.values()), "invalid_shadow_token")
+    return "".join(f"shadow-{k}={v}\n" for k, v in tokens.items()).encode("ascii")
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packet", type=Path)
     parser.add_argument("--kind", choices=("review", "worker"), default="review")
     parser.add_argument("--legacy", action="store_true", help="inspect retained legacy contradictions; never grants current authority")
+    parser.add_argument("--action-outputs", action="store_true", help="emit verified shadow tokens for the composite Action")
+    for option in ("expected-base", "expected-reviewed", "expected-pr-head", "expected-posting",
+                   "post-outcome", "expected-model-mode"):
+        parser.add_argument("--" + option, default="")
+    parser.add_argument("--require-finalized-outcome", action="store_true",
+                        help="refuse a legacy packet, missing declaration, or missing shadow output")
     parser.add_argument("--write-report", action="store_true", help=f"atomically write only {REPORT_PATH}")
     args = parser.parse_args(argv)
+    if args.action_outputs and (args.legacy or args.kind != "review" or args.write_report):
+        parser.error("Action output verification requires a current, read-only review")
     try:
         if args.write_report:
             old_report = Packet(args.packet).path(REPORT_PATH)
             if old_report.exists():
                 old_report.unlink()
-        report = reconcile(args.packet, legacy=args.legacy, kind=args.kind)
+        report = reconcile(args.packet, legacy=args.legacy, kind=args.kind,
+                           require_finalized=args.require_finalized_outcome or args.action_outputs)
+        if args.action_outputs:
+            sys.stdout.buffer.write(action_outputs(
+                report, base=args.expected_base, reviewed=args.expected_reviewed, pr_head=args.expected_pr_head,
+                posting=args.expected_posting, post_outcome=args.post_outcome, model_mode=args.expected_model_mode))
+            return 0
         if args.write_report:
             publish_report(args.packet, report)
         sys.stdout.buffer.write(canonical(report))

@@ -5372,6 +5372,14 @@ fn model_outage_degrades_review_without_reddening_enforced_gate() -> Result<()> 
         "gate_outcome must name why nothing was proven: {gate}"
     );
     assert_eq!(gate["model_coverage"]["lanes_usable"], 0);
+    let shadow = read_json(&out.join("review/finalized_outcome.json"))?;
+    assert_eq!(
+        shadow["review_availability"],
+        serde_json::json!({"unavailable":"provider_unavailable"})
+    );
+    assert_eq!(shadow["review_result"], "not_proven");
+    assert_eq!(shadow["delivery_result"], "not_needed");
+    assert_eq!(shadow["ci_evidence_result"], "not_proven");
     Ok(())
 }
 
@@ -5471,6 +5479,16 @@ required = {required}
         )?;
         assert_eq!(join_fake_provider(provider)?.len(), 2);
         let review_dir = out.join("review");
+        let shadow = read_json(&review_dir.join("finalized_outcome.json"))?;
+        assert_eq!(shadow["review_result"], "findings");
+        assert_eq!(shadow["ci_evidence_result"], "not_proven");
+        if required {
+            assert_eq!(shadow["obligations"][0]["id"], "sensor:tokmd");
+            assert_eq!(
+                shadow["obligations"][0]["result"]["unavailable"],
+                "deferred"
+            );
+        }
         let review: serde_json::Value =
             serde_json::from_slice(&fs::read(review_dir.join("review.json"))?)?;
         assert_eq!(review["model_lanes"][0]["lane"], "correctness");
@@ -9718,6 +9736,9 @@ fn fake_setup_ci_listener_survives_handler_error() -> Result<()> {
     Ok(())
 }
 
+#[path = "cli/finalized_outcome.rs"]
+mod finalized_outcome;
+
 #[path = "cli/init_output.rs"]
 mod init_output;
 
@@ -9825,6 +9846,12 @@ required = true
             );
         }
         assert_eq!(proof["result"], "test_execution_unproven", "{proof}");
+        let shadow = read_json(&out.join("review/finalized_outcome.json"))?;
+        assert_eq!(shadow["ci_evidence_result"], "not_proven");
+        assert_eq!(
+            shadow["obligations"][0]["result"]["unavailable"],
+            "invalid_receipt"
+        );
         let gate = read_json(&out.join("review/gate_outcome.json"))?;
         assert_eq!(gate["required_proof"]["passed"], 0);
         assert_eq!(gate["required_proof"]["failed"], 0);
@@ -10154,6 +10181,11 @@ fn cli_reconciles_real_proof_and_rejects_changed_delivery() -> Result<()> {
     );
     assert_eq!(report["reported_outcome"]["model_disposition"], "disabled");
     assert_eq!(report["reported_outcome"]["gate_result"], "not_proven");
+    let shadow = &report["finalized_outcome"];
+    assert_eq!(shadow["ci_evidence_result"], "pass");
+    assert_eq!(shadow["run_result"], "success");
+    assert_eq!(shadow["review_availability"], "disabled");
+    assert_eq!(shadow["compatibility"]["gate_result_disagrees"], true);
     assert_eq!(recompute()?.1, report);
     assert!(!review.join("task_projection_reconciliation.json").exists());
 
@@ -10262,6 +10294,17 @@ required = false
     };
     let gate = || read("gate_outcome.json");
     let prepared = gate()?;
+    let initial = read("finalized_outcome.json")?;
+    let shadow = |delivery: &str| -> Result<()> {
+        let observed = read("finalized_outcome.json")?;
+        assert_eq!(observed["review_result"], "findings");
+        assert_eq!(observed["ci_evidence_result"], "not_proven");
+        assert_eq!(observed["delivery_result"], delivery);
+        assert_eq!(observed["ci_inputs_sha256"], initial["ci_inputs_sha256"]);
+        assert_eq!(observed["revision"], prepared["revision"]);
+        Ok(())
+    };
+    shadow("prepared")?;
     let payload = review.join("github-review.json");
     assert!(fs::read_to_string(&payload)?.contains(finding));
     assert_eq!(prepared["analysis_result"], "findings");
@@ -10340,6 +10383,7 @@ required = false
         assert_eq!(error["failure_tolerated"], !strict);
         let blocked = gate()?;
         verify_code(&blocked);
+        shadow("failed")?;
         assert!(legacy()?);
         assert_eq!(
             read("post-current.json")?["receipt"]["file"],
@@ -10371,6 +10415,7 @@ required = false
     assert!(requests[4].contains(finding));
     let confirmed = gate()?;
     verify_code(&confirmed);
+    shadow("confirmed")?;
     assert!(legacy()?);
     assert_eq!(
         read("post-current.json")?["receipt"]["file"],
@@ -10395,5 +10440,12 @@ required = false
         confirmed["delivery_receipt_sha256"]
     );
     assert_eq!(read("post-result.json")?["status"], "ok");
+    shadow("failed")?;
+    // Editing even a non-delivery source before another attempt must
+    // invalidate the shadow result. Legacy post and gate behavior stays intact.
+    fs::write(review.join("review.json"), b"{}")?;
+    assert!(post("http://127.0.0.1:1", &[])?.status.success());
+    assert!(!review.join("finalized_outcome.json").exists());
+    assert!(legacy()?);
     Ok(())
 }

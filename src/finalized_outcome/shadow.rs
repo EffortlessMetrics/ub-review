@@ -1,0 +1,282 @@
+//! Shadow adapter for the final, sealed generation of a normal run. Publishing
+//! this record cannot authorize a gate, create a review or dispatch any work.
+use std::{collections::BTreeMap, path::Path};
+
+use anyhow::{Context, Result, ensure};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::{Facts, FactsSchema, RunHealth, TerminalFacts, evidence, finalize};
+use crate::{
+    Config, DiffContext, Plan, PostArgs, gate::GateOutcome, post_command::publication_source,
+    revision_admission::RevisionAdmission, revision_identity::RevisionRef, sha256_hex,
+};
+use sources::Sources;
+
+mod checks;
+mod projections;
+mod sources;
+
+pub(crate) const SCHEMA: &str = "ub-review.finalized_outcome.v1";
+const MANIFEST: &str = "review/finalization_sources.json";
+const OUTCOME: &str = "review/finalized_outcome.json";
+const GATE: &str = "review/gate_outcome.json";
+const ACCOUNTING: &str = "review/execution_accounting.json";
+const ADMISSION: &str = "input/revision-admission.json";
+const RESOLVED: &str = "resolved-plan.json";
+const RECEIPTS: &str = "review/proof_receipts.json";
+const PLAN: &str = "review/proof_portfolio_plan.json";
+const TERMINAL: &str = "review/proof_portfolio_terminal.json";
+const EVENTS: &str = "task_ledger_events.ndjson";
+const SNAPSHOT: &str = "review/task_ledger_snapshot.json";
+
+fn digest(value: &impl Serialize) -> Result<String> {
+    Ok(sha256_hex(&serde_json::to_vec(value)?))
+}
+
+fn rows(value: &Value) -> Result<&[Value]> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .context("expected array")
+}
+
+fn identifier(value: &Value) -> Result<&str> {
+    let name = value.as_str().context("expected id")?;
+    ensure!(
+        !name.is_empty() && name != "." && name != ".." && !name.contains(['\\', '/', ':']),
+        "invalid path component"
+    );
+    Ok(name)
+}
+
+pub(crate) fn invalidate_run(root: &Path) {
+    for name in [OUTCOME, MANIFEST] {
+        if let Err(error) = sources::remove(root, name) {
+            eprintln!("ub-review shadow outcome invalidation failed for {name}: {error:#}");
+        }
+    }
+}
+
+// Manual post files have no authority over a neighboring packet. Only update
+// the managed, colocated run. A different --out cannot create a confirmation.
+fn post_root(args: &PostArgs) -> Option<&Path> {
+    let review = args.review_json.parent()?;
+    let root = review.parent()?;
+    (review.ends_with("review")
+        && args.review_json.ends_with("github-review.json")
+        && sources::present(root, MANIFEST).ok()?
+        && sources::present(root, RESOLVED).ok()?)
+    .then_some(root)
+}
+
+pub(crate) fn invalidate_post(args: &PostArgs) {
+    if let Some(root) = post_root(args)
+        && let Err(error) = sources::remove(root, OUTCOME)
+    {
+        eprintln!("ub-review shadow outcome invalidation failed: {error:#}");
+    }
+}
+
+pub(crate) fn after_post(args: &PostArgs) {
+    if let Some(root) = post_root(args)
+        && args.out == root.join("review")
+        && let Err(error) = publish(root, None)
+    {
+        eprintln!("ub-review shadow post outcome unavailable: {error:#}");
+    }
+}
+
+pub(crate) struct Seal<'a> {
+    pub(crate) admission: &'a RevisionAdmission,
+    pub(crate) plan: &'a Plan,
+    pub(crate) diff: &'a DiffContext,
+    pub(crate) config: &'a Config,
+    pub(crate) gate: &'a GateOutcome,
+    pub(crate) accounting: &'a str,
+}
+
+pub(crate) fn after_run(root: &Path, seal: Seal<'_>) {
+    if let Err(error) = publish(root, Some(seal)) {
+        eprintln!("ub-review shadow run outcome unavailable: {error:#}");
+    }
+}
+
+fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
+    let mut sources = Sources::new(root);
+    let admission: RevisionAdmission = serde_json::from_slice(&sources.raw(ADMISSION)?)?;
+    let identity = admission.validate()?;
+    let revision = identity.revision_ref();
+    let gate = sources.publication(GATE)?;
+    let resolved = sources.json(RESOLVED)?;
+    let plan = sources.json("plan.json")?;
+    sources.diff_streams(seal.as_ref().map(|s| s.diff))?;
+    let config = sources.json("effective-config.json")?;
+    let accounting = sources.json(ACCOUNTING)?;
+    let tools = sources.json("resolved-tools.json")?;
+    let profile = sources.json("resolved-profile.json")?;
+    let tool_status = sources.json("tool-status.json")?;
+    ensure!(
+        tool_status["schema"] == "ub-review.tool_status.v1"
+            && tool_status == sources.json("review/tool-status.json")?
+            && tools == sources.json("review/resolved-tools.json")?,
+        "mismatched tool status mirrors"
+    );
+    if let Some(current) = &seal {
+        let selected = current.config.selected_profile()?;
+        ensure!(
+            tools
+                == serde_json::to_value(crate::resolved_tools_artifact(
+                    current.config,
+                    selected,
+                    current.plan
+                ))?
+                && profile
+                    == crate::plan_artifacts::resolved_profile_artifact(current.config, selected),
+            "mismatched resolved policy"
+        );
+        ensure!(
+            current.accounting == sources.run[ACCOUNTING]
+                && current.admission.validate()? == identity
+                && current.admission.worktree_dirty == admission.worktree_dirty
+                && serde_json::to_value(current.plan)? == plan
+                && identity.matches_diff_bytes(current.diff.patch.as_bytes())
+                && json!(current.diff.flags)
+                    == json!(crate::classify_diff(
+                        &current.diff.changed_files,
+                        &current.diff.patch
+                    ))
+                && serde_json::to_value(current.config)? == config
+                && serde_json::to_value(current.gate)? == gate,
+            "current run source mismatch"
+        );
+    }
+    let metrics = sources.json("review/metrics.json")?;
+    // The policy selectors need only the admitted paths, flags and class.
+    // Never allocate a second copy of the patch when joining a post.
+    let diff = DiffContext {
+        base: serde_json::from_value(plan["base"].clone())?,
+        head: serde_json::from_value(plan["head"].clone())?,
+        changed_files: serde_json::from_value(plan["changed_files"].clone())?,
+        patch: String::new(),
+        diff_class: serde_json::from_value(plan["diff_class"].clone())?,
+        flags: serde_json::from_value(metrics["diff_flags"].clone())?,
+    };
+    ensure!(
+        resolved["shadow_outcome"] == SCHEMA
+            && seal
+                .as_ref()
+                .is_none_or(|current| current.diff.base == diff.base
+                    && current.diff.head == diff.head
+                    && current.diff.changed_files == diff.changed_files
+                    && current.diff.diff_class == diff.diff_class
+                    && json!(current.diff.flags) == json!(diff.flags))
+            && admission.identity_canonical.lines().any(|line| line
+                == format!(
+                    "changed_paths={}",
+                    crate::revision_identity::RevisionIdentity::changed_paths_digest(
+                        &diff.changed_files
+                    )
+                ))
+            && sources.raw("input/changed-files.txt")? == diff.changed_files.join("\n").as_bytes()
+            && diff.diff_class == crate::classify_diff_class(&diff.changed_files, &diff.flags)
+            && plan["language_mix"] == json!(crate::classify_language_mix(&diff.changed_files))
+            && [
+                "base",
+                "head",
+                "sensors",
+                "lanes",
+                "diff_class",
+                "language_mix"
+            ]
+            .iter()
+            .all(|key| plan[*key] == resolved[*key])
+            && gate["revision"] == json!(revision)
+            && accounting["revision"] == json!(revision),
+        "revision or plan mismatch"
+    );
+    let mut run = checks::Run::read(&mut sources, &revision, &plan, &accounting)?;
+    let (policy, required, health) = run.classify(
+        &mut sources,
+        &config,
+        &diff,
+        &resolved,
+        admission.worktree_dirty,
+    )?;
+    // Freeze before observing model or publication state. Recompute from the
+    // joined inputs below, then retain both sides of that comparison for replay.
+    let frozen = evidence::freeze(&revision, &policy, &required)?;
+    let review = projections::review(&mut sources, &gate, &metrics, &run)?;
+    let delivery = projections::delivery(
+        &mut sources,
+        &identity,
+        &gate,
+        seal.is_none(),
+        metrics["posting"] == "artifact-only",
+    )?;
+    let source_hash = digest(&publication_source(gate.clone())?)?;
+    let facts = TerminalFacts(Facts {
+        schema: FactsSchema::V1,
+        revision: revision.clone(),
+        required,
+        review,
+        delivery,
+        health,
+    });
+    let outcome = finalize(&admission.identity_canonical, &policy, &facts)?;
+    ensure!(
+        frozen.digest == outcome.0.ci_inputs_sha256
+            && frozen.result == outcome.0.ci_evidence_result
+            && frozen.obligations == outcome.0.obligations,
+        "post_join_ci_mismatch"
+    );
+    let ci = serde_json::to_value(outcome.0.ci_evidence_result)?;
+    let bytes = serde_json::to_vec_pretty(&outcome)?;
+    let manifest = json!({
+        "schema": "ub-review.finalization_sources.v1",
+        "authority": "shadow-only",
+        "revision": revision,
+        "run_sources": sources.run,
+        "gate_source_sha256": source_hash,
+        "delivery_sources": sources.publication,
+        "policy": policy,
+        "ci_before_join": {
+            "ci_inputs_sha256": frozen.digest, "ci_evidence_result": frozen.result,
+            "obligations": frozen.obligations,
+        },
+        "facts": facts,
+        "compatibility": {
+            "conclusion": gate["conclusion"], "gate_result": gate["gate_result"],
+            "conclusion_disagrees": gate["conclusion"] != ci,
+            "gate_result_disagrees": gate["gate_result"] != ci,
+            "delivery_result": gate["delivery_result"],
+            "delivery_result_disagrees": gate["delivery_result"] != json!(outcome.0.delivery_result),
+        },
+        "outcome_sha256": sha256_hex(&bytes),
+    });
+    if seal.is_none() {
+        let previous: Value = serde_json::from_slice(&sources::read(root, MANIFEST)?)?;
+        for key in [
+            "schema",
+            "authority",
+            "revision",
+            "run_sources",
+            "gate_source_sha256",
+            "ci_before_join",
+            "policy",
+        ] {
+            ensure!(
+                previous[key] == manifest[key],
+                "run changed since preparation: {key}"
+            );
+        }
+        for key in ["schema", "revision", "required", "review", "health"] {
+            ensure!(
+                previous["facts"][key] == manifest["facts"][key],
+                "terminal facts changed since preparation: {key}"
+            );
+        }
+    }
+    sources::persist(root, MANIFEST, &serde_json::to_vec_pretty(&manifest)?)?;
+    sources::persist(root, OUTCOME, &bytes)
+}

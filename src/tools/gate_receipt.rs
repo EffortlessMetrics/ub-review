@@ -24,7 +24,7 @@ struct BadgeCounts {
     unsuppressed_exposure_gaps: u64,
 }
 
-pub(super) enum CountEvidence {
+pub(crate) enum CountEvidence {
     Complete(u64),
     Incomplete(u64),
 }
@@ -64,7 +64,7 @@ where
     deserializer.deserialize_map(CountsVisitor).map(Some)
 }
 
-pub(super) fn parse(text: &str) -> Result<CountEvidence, String> {
+pub(crate) fn parse(text: &str) -> Result<CountEvidence, String> {
     if !text.trim_start().starts_with('{') {
         return Err("gate-decision receipt must be a JSON object".to_owned());
     }

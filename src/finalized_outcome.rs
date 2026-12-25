@@ -14,6 +14,7 @@ use crate::{
 };
 
 mod evidence;
+pub(crate) mod shadow;
 
 pub use evidence::RequiredPolicy;
 use evidence::{CiEvidenceResult, ObligationResult, RequiredEvidence};
@@ -52,6 +53,8 @@ enum ReviewPolicy {
 enum ReviewGap {
     ProviderUnavailable,
     MalformedResponse,
+    BudgetExhausted,
+    NoApplicableLane,
     RunnerUnavailable,
 }
 
@@ -174,7 +177,8 @@ fn decode<T: DeserializeOwned + Serialize>(bytes: &[u8]) -> Result<T> {
 }
 
 /// Every field is mandatory. An empty receipt list cannot erase an obligation.
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
+#[serde(transparent)]
 pub struct TerminalFacts(Facts);
 
 impl TerminalFacts {

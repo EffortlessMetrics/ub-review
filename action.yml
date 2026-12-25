@@ -275,6 +275,30 @@ outputs:
   gate-outcome-path:
     description: Path to the deterministic gate verdict artifact.
     value: ${{ steps.paths.outputs.gate-outcome-path }}
+  shadow-verified:
+    description: Whether the independent reader recomputed the shadow outcome for this invocation.
+    value: ${{ steps.shadow.outputs.shadow-verified }}
+  shadow-ci-evidence-result:
+    description: Shadow deterministic evidence for applicable Required checks. Values are pass, fail and not_proven.
+    value: ${{ steps.shadow.outputs.shadow-ci-evidence-result }}
+  shadow-review-result:
+    description: Shadow review judgment. Check shadow-review-availability before interpreting not_proven.
+    value: ${{ steps.shadow.outputs.shadow-review-result }}
+  shadow-review-availability:
+    description: Disabled, evaluated or the reason model review was unavailable. Unknown if verification failed.
+    value: ${{ steps.shadow.outputs.shadow-review-availability }}
+  shadow-delivery-result:
+    description: Shadow delivery state for the current transaction. Unknown if verification failed.
+    value: ${{ steps.shadow.outputs.shadow-delivery-result }}
+  shadow-run-result:
+    description: Shadow run completion including evidence, code and delivery failures.
+    value: ${{ steps.shadow.outputs.shadow-run-result }}
+  shadow-conclusion-disagrees:
+    description: Whether shadow CI evidence differs from the enforced legacy conclusion. Unknown if unverified.
+    value: ${{ steps.shadow.outputs.shadow-conclusion-disagrees }}
+  shadow-ci-inputs-sha256:
+    description: Digest of the admitted deterministic inputs. Empty if verification failed.
+    value: ${{ steps.shadow.outputs.shadow-ci-inputs-sha256 }}
   gate-conclusion:
     description: 'Legacy single gate verdict read from review/gate_outcome.json: pass, fail, or inconclusive. Unchanged in meaning; this is the value the Enforce gate outcome step acts on.'
     value: ${{ steps.results.outputs.gate-conclusion }}
@@ -678,6 +702,7 @@ runs:
         write_path_output "$prior_file"
 
     - name: Build UB review packet
+      id: review_packet
       shell: bash
       env:
         UB_REVIEW_PROFILE: ${{ inputs.profile }}
@@ -884,6 +909,60 @@ runs:
           echo "not-proven-reasons=$reasons"
           echo "sensor-coverage=$coverage"
         } >> "$GITHUB_OUTPUT"
+
+    # Shadow diagnostics are optional. A failed packet build, a stale target
+    # or missing independent verification cannot publish a positive result.
+    - name: Verify shadow outcome
+      id: shadow
+      if: always()
+      shell: bash
+      env:
+        PACKET_OUTCOME: ${{ steps.review_packet.outcome }}
+        POST_OUTCOME: ${{ steps.post_review.outcome }}
+        PACKET_PATH: ${{ inputs.out }}
+        REPO_ROOT: ${{ inputs.root }}
+        BASE_REF: ${{ inputs.base }}
+        REVIEW_REF: ${{ inputs.head }}
+        PR_HEAD: ${{ inputs['pr-head-sha'] }}
+        TRUSTED_HEAD: ${{ inputs['trusted-head-sha'] }}
+        TRUSTED_TREE: ${{ inputs['trusted-base-tree'] }}
+        POSTING: ${{ inputs.posting }}
+        MODEL_MODE: ${{ inputs['model-mode'] }}
+      run: |
+        set -euo pipefail
+        shadow_results() {
+          [[ "$PACKET_OUTCOME" == success ]] || return 1
+          local base reviewed tree
+          if [[ -n "$TRUSTED_HEAD" ]]; then
+            base="$(git -C "$REPO_ROOT" rev-parse --verify 'HEAD^{commit}')" || return 1
+            tree="$(git -C "$REPO_ROOT" rev-parse --verify 'HEAD^{tree}')" || return 1
+            [[ "$tree" == "$TRUSTED_TREE" ]] || return 1
+            reviewed="$TRUSTED_HEAD"
+          else
+            base="$(git -C "$REPO_ROOT" rev-parse --verify --end-of-options "${BASE_REF}^{commit}")" || return 1
+            reviewed="$(git -C "$REPO_ROOT" rev-parse --verify --end-of-options "${REVIEW_REF}^{commit}")" || return 1
+          fi
+          python3 -I -B "$GITHUB_ACTION_PATH/scripts/reconcile-task-projections.py" \
+            --require-finalized-outcome --action-outputs --expected-base "$base" \
+            --expected-reviewed "$reviewed" --expected-pr-head "$PR_HEAD" \
+            --expected-posting "$POSTING" --post-outcome "$POST_OUTCOME" \
+            --expected-model-mode "$MODEL_MODE" -- "$PACKET_PATH"
+        }
+        if records="$(shadow_results)"; then
+          printf '%s\n' "$records" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::Shadow outcome unavailable or unverified for this revision"
+          {
+            echo "shadow-verified=false"
+            echo "shadow-ci-evidence-result=not_proven"
+            echo "shadow-review-result=not_proven"
+            echo "shadow-review-availability=unknown"
+            echo "shadow-delivery-result=unknown"
+            echo "shadow-run-result=evidence_unavailable"
+            echo "shadow-conclusion-disagrees=unknown"
+            echo "shadow-ci-inputs-sha256="
+          } >> "$GITHUB_OUTPUT"
+        fi
 
     # `ub-review gate-check` is the single source of the FailOnGate::resolved
     # semantics; this step only forwards inputs. The binary is always present

@@ -40,6 +40,16 @@ If the summary reports an unavailable gate, keep the original packet together
 and check its admission and gate receipt. Recomputing a digest cannot repair
 contradictory revision fields.
 
+## Separate CI evidence, review, delivery and run status
+
+Check the [shadow outcome](FINALIZED_OUTCOME.md) with
+`scripts/reconcile-task-projections.py --require-finalized-outcome`. It
+recomputes the four results and compares the pre-join CI digest with
+`review/finalization_sources.json` and `review/finalized_outcome.json`.
+A successful verification can report a deterministic failure or missing
+evidence. Inspect the individual obligations. The legacy gate remains
+responsible for enforcement.
+
 ## Trace a proof across broker passes
 
 Start with `review/proof_portfolio_terminal.json` for the admitted revision.
@@ -192,6 +202,8 @@ target/ub-review/
     proof_portfolio_plan.json
     proof_portfolio_terminal.json
     execution_accounting.json
+    finalization_sources.json
+    finalized_outcome.json
     proof_receipts.json
     proof_plan.md
     receipt_routes.json

@@ -1005,3 +1005,88 @@ fn config_reading_subcommands_reject_explicit_missing_paths() -> Result<()> {
     assert!(!temp.path().join("packet").exists());
     Ok(())
 }
+
+#[test]
+fn a_new_plan_retires_shadow_evidence_before_the_next_run() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    init_minimal_repo(&repo)?;
+    let out = temp.path().join("packet");
+    let bin = env!("CARGO_BIN_EXE_ub-review");
+    let config = temp.path().join("checks.toml");
+    write_file(
+        &config,
+        "[tools.cargo-test]\nrequired = true\ndefault = \"always\"\n",
+    )?;
+    let common = [
+        "--root",
+        path_str(&repo)?,
+        "--base",
+        "HEAD~1",
+        "--head",
+        "HEAD",
+        "--config",
+        path_str(&config)?,
+        "--out",
+        path_str(&out)?,
+    ];
+    let outcome = out.join("review/finalized_outcome.json");
+    let manifest = out.join("review/finalization_sources.json");
+    let mut previous = None;
+    for pass in 0..2 {
+        let mut args = vec!["run"];
+        args.extend(common);
+        args.extend([
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--mode",
+            "intelligent-ci",
+            "--fail-on-gate",
+            "false",
+            "--dry-run",
+            "--no-github-summary",
+        ]);
+        run(temp.path(), bin, &args)?;
+        assert!(
+            outcome.is_file() && manifest.is_file(),
+            "a completed run must publish both shadow records"
+        );
+        let current: serde_json::Value = serde_json::from_slice(&fs::read(&outcome)?)?;
+        let sources: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        assert_eq!(current["schema"], "ub-review.finalized_outcome.v1");
+        assert_eq!(current["ci_evidence_result"], "not_proven");
+        assert_eq!(current["review_availability"], "disabled");
+        assert_eq!(current["revision"], sources["revision"]);
+        assert_eq!(
+            current["ci_inputs_sha256"],
+            sources["ci_before_join"]["ci_inputs_sha256"]
+        );
+        if let Some(old) = previous {
+            assert_ne!(current["revision"], old);
+        }
+        previous = Some(current["revision"].clone());
+        if pass == 0 {
+            write_file(
+                &repo.join("src/lib.rs"),
+                "pub fn answer() -> usize { 43 }\n",
+            )?;
+            run(&repo, "git", &["add", "src/lib.rs"])?;
+            run(&repo, "git", &["commit", "-m", "another change"])?;
+            let mut args = vec!["plan"];
+            args.extend(common);
+            run(temp.path(), bin, &args)?;
+            assert!(
+                outcome.is_file() && manifest.is_file(),
+                "plan without --write is read-only"
+            );
+            args.push("--write");
+            run(temp.path(), bin, &args)?;
+            assert!(!outcome.exists());
+            assert!(!manifest.exists());
+        }
+    }
+    Ok(())
+}

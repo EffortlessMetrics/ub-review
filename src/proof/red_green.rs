@@ -149,7 +149,7 @@ fn changed_integration_target<'a>(
 // multiple harnesses, some of which match zero tests. Require a completed
 // harness and an actual case consistent with the exit status. Decline credit
 // for incomplete output, an unsupported harness, or a zero/ignored-only run.
-fn libtest_cases(
+pub(crate) fn libtest_cases(
     output: &str,
     success: bool,
     diagnostics: &str,

@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::*;
 
-mod gate_receipt;
+pub(crate) mod gate_receipt;
 
 pub(crate) fn write_resolved_tools_artifacts(
     out: &Path,

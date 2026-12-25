@@ -2881,7 +2881,7 @@ struct ReviewInlineComment {
     suggestion: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct SummaryOnlyFinding {
     lane: String,
     severity: String,
@@ -4751,7 +4751,19 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     let observed = sensor_task_ledger
         .recorder()
         .seal_and_write(&args.review.out)?;
-    execution_accounting::publish(&args.review.out, &revision_ref, &plan, observed)?;
+    let accounting =
+        execution_accounting::publish(&args.review.out, &revision_ref, &plan, observed)?;
+    finalized_outcome::shadow::after_run(
+        &args.review.out,
+        finalized_outcome::shadow::Seal {
+            admission: &revision,
+            plan: &plan,
+            diff: &diff,
+            config: &config,
+            gate: &gate_outcome,
+            accounting: &accounting,
+        },
+    );
     let summary = render_summary(&args.review.out, &plan, &diff)?;
     fs::write(args.review.out.join("running-summary.md"), &summary)?;
     if config.review.github_summary && !args.no_github_summary {
@@ -19803,6 +19815,7 @@ index 1111111..2222222 100644
             SummaryOnlyBodyPolicy::PostSubstantive,
         );
         assert_eq!(receipt.review_payload_status, "skipped_artifact_only_body");
+        assert_eq!(receipt.summary_only_findings, 10);
         assert_eq!(
             receipt.reason,
             "summary_only_body = `post_substantive` withheld the PR-facing body as no-value boilerplate: 10 summary-only findings, 0 substantive; diagnostics remain in artifacts."
@@ -19818,6 +19831,7 @@ index 1111111..2222222 100644
             &suppress_review,
             SummaryOnlyBodyPolicy::Suppress,
         );
+        assert_eq!(suppress_receipt.summary_only_findings, 3);
         assert_eq!(
             suppress_receipt.reason,
             "summary_only_body = `suppress` withheld the PR-facing body as no-value boilerplate: 3 summary-only findings, 2 substantive; diagnostics remain in artifacts."

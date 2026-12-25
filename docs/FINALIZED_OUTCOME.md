@@ -1,10 +1,81 @@
-# Finalized outcome reducer
+# Verify the shadow outcome
 
 The pure [reducer](../src/finalized_outcome.rs) implements the value contract
 from [#958]. It has no I/O, command, provider, scheduler or enforcement path.
-The CLI and Action still use their existing compatibility fields. Use this
-contract only with an independently admitted integrated run. A standalone
-source review owns no CI decision.
+The CLI [adapter](../src/finalized_outcome/shadow.rs) writes two files after
+a normal admitted run. A colocated [#959] post updates the pair. [#960]
+leaves the enforced Action step on `ub-review gate-check`.
+
+## Read one packet
+
+Run the trusted checkout's verifier against the retained directory. Select
+the matching profile and repository kind for your packet. The second command
+also checks the existing full artifact and posting contract.
+
+```sh
+packet=target/ub-review
+python3 -I -B scripts/reconcile-task-projections.py --require-finalized-outcome "$packet"
+python3 -I -B scripts/verify-bun-review-artifacts.py --expected-repo-kind rust \
+  --require-finalized-outcome "$packet"
+```
+
+Read the first report's `finalized_outcome` only on a successful, coherent
+read with available inputs. Verification can succeed for a verified failure.
+Compare the base, reviewed commit and PR head with independently trusted
+commits. In a merge review the reviewed commit is the synthetic merge and
+the publication target is the original PR head. A historical packet has no
+authority over a later run, even on an identical tree.
+
+- `review/finalized_outcome.json` holds the four independent results and
+  per-obligation status. A check can pass during a provider outage. A
+  failed assertion remains a failure when another check is missing.
+- `review/finalization_sources.json` binds the admitted revision, raw input
+  hashes, stable gate fields, Required policy, typed facts, pre-join CI
+  result, outcome digest and compatibility disagreements. The independent
+  reader derives the expected outcome from the underlying records before
+  comparing either claim. Moving, editing or losing a required source
+  invalidates the join. The hashes prove internal consistency. They do
+  not authenticate an untrusted producer or grant merge authority.
+- Use `--require-finalized-outcome` for current evidence. The default
+  readers still accept older packet formats for inspection. A missing
+  declaration or missing pair fails the explicit check. Reusing an output
+  directory retires the old outcome. A post invalidates it before writing
+  the next receipt. A changed run or detached post cannot confirm delivery.
+
+The Action reports `shadow-verified`, `shadow-ci-evidence-result`,
+`shadow-ci-inputs-sha256`, `shadow-review-result`,
+`shadow-review-availability`, `shadow-delivery-result`, `shadow-run-result`
+and `shadow-conclusion-disagrees`. If verification fails, expect
+`shadow-verified=false`, an empty digest and `not_proven` for CI and review.
+Inspect `compatibility` for the legacy conclusion, combined gate, original
+delivery state and their disagreements. Existing required checks still
+apply independently.
+
+## Coverage and limits
+
+The adapter derives the Required sensor inventory before selector filtering
+and matches repository proof policies against the admitted diff. It joins
+the terminal ledger and execution accounting to physical receipts. Supported
+Cargo tests require completed harness cases. A failed test command without
+such evidence, a timeout, an unsupported command or a skipped Required task
+can leave an obligation unavailable. Threshold gates need a valid count.
+An incomplete count can prove a breach only when it already exceeds the
+limit. No model verdict adds a Required consumer.
+
+Review describes current compatibility evidence. Clean requires usable
+coverage of the planned primary lanes. Planner, refuter and follow-up work
+cannot stand in for those lanes. Availability distinguishes model-off from
+an unavailable provider or exhausted budget. These records alone cannot
+establish live provider quality or reviewer usefulness. A no-payload
+artifact-only run with unknown legacy delivery needs no post. For a prepared
+payload use the current receipt and its transaction to establish confirmation.
+
+The adapter reads regular sources under a bounded inventory of 256 files,
+4 MiB per decoded record and 32 MiB combined. The raw patch and its escaped
+copy in the diff context are hashed as streams within the same total. A
+larger or malformed packet may have
+no verified shadow result. Keep its original evidence and inspect the
+diagnostic. The compatibility path still runs.
 
 ## Producer boundary
 
@@ -56,13 +127,15 @@ other results.
 
 ```sh
 cargo test --locked --bin ub-review finalized_outcome::
+cargo test --locked --test cli finalized_outcome::
+cargo test --locked --test public_metadata_contract
 ```
 
 The suite covers all 48 review, CI and delivery combinations, model-off,
 provider loss, receipt ordering, missing or mixed-revision inputs and forged
-output. No production artifact is written. [#959] owns the post transaction
-adapter. [#960] owns evidence assembly, shadow output and independent packet
-verification. [#1277] owns the live non-interference guard.
+output. The CLI tests replay the missing Required proofs seen in #915, #916
+and #921 on new admitted commits. Frozen incident packets remain historical.
+[#1277] owns the separate live authority guard.
 
 [#958]: https://github.com/EffortlessMetrics/ub-review/issues/958
 [#959]: https://github.com/EffortlessMetrics/ub-review/issues/959

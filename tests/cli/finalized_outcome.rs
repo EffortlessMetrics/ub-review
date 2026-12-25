@@ -1,0 +1,596 @@
+//! CLI tests for #960. Use real admitted commits and retain the independent
+//! Action, publication, ledger and artifact readers in the test path.
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{
+    cli_subprocess_test_lock, init_minimal_repo, isolated_command, json_array_field,
+    json_str_field, path_str, read_json, run, run_required_impact_fixture, write_file,
+};
+
+const BIN: &str = env!("CARGO_BIN_EXE_ub-review");
+const TASKS: &str = "reconcile-task-projections.py";
+const PACKET: &str = "verify-bun-review-artifacts.py";
+const OUTCOME: &str = "review/finalized_outcome.json";
+const MANIFEST: &str = "review/finalization_sources.json";
+
+fn verify(packet: &Path, script: &str, expected: bool) -> Result<Value> {
+    let mut command = Command::new("python3");
+    command
+        .args(["-I", "-B"])
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("scripts")
+                .join(script),
+        )
+        .arg("--require-finalized-outcome");
+    if script == PACKET {
+        command.args(["--expected-repo-kind", "rust"]);
+    }
+    let output = command.arg(packet).output()?;
+    let report = if script == TASKS {
+        serde_json::from_slice(&output.stdout).context("task projection report")?
+    } else {
+        Value::Null
+    };
+    assert_eq!(
+        output.status.success(),
+        expected,
+        "{script} {} {}",
+        report["issues"],
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if script == TASKS {
+        assert_eq!(report.get("finalized_outcome").is_some(), expected);
+    }
+    Ok(report)
+}
+
+fn historical_policy_packet(dir: &Path) -> Result<()> {
+    let repo = dir.join("repo");
+    init_minimal_repo(&repo)?;
+    let policy = include_str!("../../.ub-review.toml");
+    let start = policy.find("[[proof.required]]").context("self policy")?;
+    let (required, _) = policy[start..]
+        .split_once("\n[gate]")
+        .context("end of proof policy")?;
+    let config = dir.join("profile.toml");
+    write_file(
+        &config,
+        &format!(
+            "profile = \"gh-runner-full\"\n[repo]\nkind = \"rust\"\nledger = \"\"\n{required}"
+        ),
+    )?;
+    run(
+        dir,
+        BIN,
+        &[
+            "run",
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&dir.join("packet"))?,
+            "--config",
+            path_str(&config)?,
+            "--mode",
+            "intelligent-ci",
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--dry-run",
+            "--no-github-summary",
+        ],
+    )
+}
+
+#[test]
+fn missing_required_proofs_replay_the_three_incidents_without_using_historical_authority()
+-> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    historical_policy_packet(temp.path())?;
+    let packet = temp.path().join("packet");
+    let gate = read_json(&packet.join("review/gate_outcome.json"))?;
+    let actual = read_json(&packet.join(OUTCOME))?;
+    let requests = read_json(&packet.join("review/proof_requests.json"))?;
+    let receipts = read_json(&packet.join("review/proof_receipts.json"))?;
+    let manifest = read_json(&packet.join(MANIFEST))?;
+    assert_eq!(actual["ci_evidence_result"], "not_proven");
+    assert_eq!(actual["review_availability"], "disabled");
+    assert_eq!(actual["run_result"], "evidence_unavailable");
+    assert_eq!(manifest["authority"], "shadow-only");
+    assert_eq!(manifest["compatibility"]["conclusion_disagrees"], true);
+    let obligations = json_array_field(&actual, "obligations")?;
+    assert_eq!(obligations.len(), 3);
+    assert!(
+        obligations
+            .iter()
+            .all(|item| item["result"] == json!({"unavailable":"deferred"}))
+    );
+    let ids = |rows: &Value| -> Result<BTreeSet<String>> {
+        rows.as_array()
+            .context("rows")?
+            .iter()
+            .map(|r| json_str_field(r, "id").map(str::to_owned))
+            .collect()
+    };
+    let observed = ids(&receipts)?;
+    let consumers = ids(&requests)?;
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/authority-incidents");
+    for incident in ["915", "916", "921"] {
+        let previous = corpus.join(incident).join("review");
+        let old_gate = read_json(&previous.join("gate_outcome.json"))?;
+        assert_eq!(old_gate["conclusion"], "pass");
+        assert_eq!(gate["conclusion"], old_gate["conclusion"]);
+        assert_eq!(gate["required_proof"], old_gate["required_proof"]);
+        let plan = read_json(&previous.join("proof_portfolio.json"))?;
+        let mut required = BTreeSet::new();
+        for candidate in json_array_field(&plan, "candidate_tasks")? {
+            if candidate["required"] == true {
+                required.insert(json_str_field(candidate, "id")?.to_owned());
+                assert!(
+                    candidate["request_ids"]
+                        .as_array()
+                        .context("consumer IDs")?
+                        .iter()
+                        .any(|id| id.as_str().is_some_and(|v| consumers.contains(v)))
+                );
+            }
+        }
+        assert_eq!(observed, required);
+        assert!(ids(&read_json(&previous.join("proof_receipts.json"))?)?.is_disjoint(&required));
+    }
+    let report = verify(&packet, TASKS, true)?;
+    assert_eq!(
+        report["finalized_outcome"]["ci_inputs_sha256"],
+        actual["ci_inputs_sha256"]
+    );
+    assert_eq!(
+        report["finalized_outcome"]["ci_evidence_result"],
+        "not_proven"
+    );
+    verify(&packet, PACKET, true)?;
+    run(
+        temp.path(),
+        BIN,
+        &[
+            "gate-check",
+            "--gate-outcome",
+            path_str(&packet.join("review/gate_outcome.json"))?,
+            "--mode",
+            "intelligent-ci",
+            "--fail-on-gate",
+            "true",
+        ],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn forged_sources_and_a_rehashed_outcome_cannot_pass_either_reader() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    historical_policy_packet(temp.path())?;
+    let packet = temp.path().join("packet");
+    let original = fs::read(packet.join(MANIFEST))?;
+    let manifest = read_json(&packet.join(MANIFEST))?;
+    for (file, pointer, value) in [
+        (OUTCOME, "/ci_evidence_result", json!("pass")),
+        (OUTCOME, "/delivery_result", json!("confirmed")),
+        (OUTCOME, "/review_result", json!("clean")),
+        (OUTCOME, "/run_result", json!("success")),
+        (OUTCOME, "/ci_inputs_sha256", json!("0".repeat(64))),
+        (
+            "review/terminal_state.json",
+            "/usable_model_lanes",
+            json!(1),
+        ),
+        (
+            "review/execution_accounting.json",
+            "/tasks/0/authority",
+            json!("Advisory"),
+        ),
+        ("review/proof_requests.json", "/0/required", json!(false)),
+        (
+            "review/claim_graph.json",
+            "/revision/reviewed_commit",
+            json!("e".repeat(40)),
+        ),
+        (
+            "resolved-plan.json",
+            "/proof_policy/matched_required",
+            json!([]),
+        ),
+        ("resolved-profile.json", "/proof/required", json!([])),
+        (
+            "resolved-plan.json",
+            "/selectors/except_tools",
+            json!(["cargo-fmt"]),
+        ),
+        ("tool-status.json", "/tools/0/required", json!(true)),
+        ("resolved-tools.json", "/tools/0/required_if", json!("all")),
+        (
+            "effective-config.json",
+            "/tools/cargo-test/required",
+            json!(true),
+        ),
+        (MANIFEST, "/policy/obligations", json!([])),
+        (
+            MANIFEST,
+            "/ci_before_join/ci_evidence_result",
+            json!("pass"),
+        ),
+        (MANIFEST, "/ci_before_join/obligations", json!([])),
+        (
+            MANIFEST,
+            "/ci_before_join/ci_inputs_sha256",
+            json!("a".repeat(64)),
+        ),
+        (MANIFEST, "/facts/required", json!([])),
+        (MANIFEST, "/facts/delivery", json!({"state":"confirmed"})),
+        (
+            MANIFEST,
+            "/compatibility/conclusion_disagrees",
+            json!(false),
+        ),
+    ] {
+        let path = packet.join(file);
+        let before = fs::read(&path)?;
+        let mut altered = read_json(&path)?;
+        let field = altered
+            .pointer_mut(pointer)
+            .with_context(|| format!("missing {file}{pointer}"))?;
+        assert_ne!(*field, value, "{file}{pointer}");
+        *field = value;
+        let changed = serde_json::to_vec(&altered)?;
+        fs::write(&path, &changed)?;
+        if file != MANIFEST {
+            let mut resealed = manifest.clone();
+            let digest = json!(format!("{:x}", Sha256::digest(changed)));
+            if file == OUTCOME {
+                resealed["outcome_sha256"] = digest;
+            } else {
+                resealed["run_sources"][file] = digest;
+            }
+            fs::write(packet.join(MANIFEST), serde_json::to_vec(&resealed)?)?;
+        }
+        for reader in [TASKS, PACKET] {
+            verify(&packet, reader, false)?;
+        }
+        fs::write(&path, before)?;
+        fs::write(packet.join(MANIFEST), &original)?;
+    }
+    for file in [
+        OUTCOME,
+        MANIFEST,
+        "review/task_ledger_snapshot.json",
+        "review/model_stages.json",
+        "model_stages.ndjson",
+        "resolved-tools.json",
+        "resolved-profile.json",
+    ] {
+        let path = packet.join(file);
+        let before = fs::read(&path)?;
+        fs::remove_file(&path)?;
+        for reader in [TASKS, PACKET] {
+            verify(&packet, reader, false)?;
+        }
+        fs::write(path, before)?;
+    }
+    verify(&packet, TASKS, true)?;
+    verify(&packet, PACKET, true)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn action_only_projects_verified_current_revision_and_legacy_gate_stays_separate() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    run_required_impact_fixture(
+        temp.path(),
+        "gh-runner-full",
+        "cargo test --locked --package impact-fixture --test smoke",
+        "focused-test",
+    )?;
+    let packet = temp.path().join("packet");
+    let verified = verify(&packet, TASKS, true)?;
+    assert_eq!(verified["finalized_outcome"]["ci_evidence_result"], "pass");
+    assert_eq!(
+        verified["finalized_outcome"]["review_availability"],
+        "disabled"
+    );
+    let action = include_str!("../../action.yml");
+    let (_, rest) = action
+        .split_once("- name: Verify shadow outcome")
+        .context("shadow step")?;
+    let (_, script) = rest.split_once("      run: |\n").context("shell")?;
+    let (script, _) = script.split_once("    # ").context("next step")?;
+    let out = temp.path().join("shadow-output");
+    for (build, head, positive) in [
+        ("success", "HEAD", true),
+        ("failure", "HEAD", false),
+        ("success", "HEAD~1", false),
+    ] {
+        let result = isolated_command("bash", temp.path())
+            .args(["-c", script])
+            .env("PACKET_OUTCOME", build)
+            .env("POST_OUTCOME", "skipped")
+            .env("PACKET_PATH", &packet)
+            .env("REPO_ROOT", temp.path().join("repo"))
+            .env("BASE_REF", "HEAD~1")
+            .env("REVIEW_REF", head)
+            .env("PR_HEAD", "")
+            .env("TRUSTED_HEAD", "")
+            .env("TRUSTED_TREE", "")
+            .env("POSTING", "artifact-only")
+            .env("MODEL_MODE", "off")
+            .env("GITHUB_ACTION_PATH", env!("CARGO_MANIFEST_DIR"))
+            .env("GITHUB_OUTPUT", &out)
+            .output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let data = fs::read_to_string(&out)?;
+        assert_eq!(data.lines().count(), 8);
+        assert!(
+            data.contains(&format!("shadow-verified={positive}\n")),
+            "{data}"
+        );
+        assert!(data.contains(if positive {
+            "shadow-ci-evidence-result=pass\n"
+        } else {
+            "shadow-ci-evidence-result=not_proven\n"
+        }));
+        fs::remove_file(&out)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn current_failing_assertion_survives_missing_evidence_and_legacy_check_enforcement() -> Result<()>
+{
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"required-case\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"required-case\"\nversion = \"0.1.0\"\n",
+    )?;
+    write_file(
+        &repo.join("tests/case.rs"),
+        "#[test]\nfn stable_value() { assert_eq!(required_case::answer(), 41); }\n",
+    )?;
+    init_minimal_repo(&repo)?;
+    let config = dir.join("profile.toml");
+    write_file(
+        &config,
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[tools.cargo-test]
+required = true
+default = "always"
+[[proof.required]]
+id = "answer"
+command = "cargo test --locked --offline --test=case stable_value -- --exact"
+reason = "Require the committed value."
+cost = "focused-test"
+required = true
+"#,
+    )?;
+    let packet = dir.join("packet");
+    run(
+        dir,
+        BIN,
+        &[
+            "run",
+            "--root",
+            path_str(&repo)?,
+            "--config",
+            path_str(&config)?,
+            "--head",
+            "HEAD",
+            "--base",
+            "HEAD~1",
+            "--out",
+            path_str(&packet)?,
+            "--model-mode",
+            "off",
+            "--mode",
+            "intelligent-ci",
+            "--posting",
+            "artifact-only",
+            "--no-github-summary",
+            "--fail-on-gate",
+            "false",
+            "--tools",
+            "cargo-allow",
+        ],
+    )?;
+    let outcome = read_json(&packet.join(OUTCOME))?;
+    assert_eq!(outcome["ci_evidence_result"], "fail");
+    assert_eq!(outcome["run_result"], "code_failure");
+    assert_eq!(
+        outcome["obligations"],
+        json!([
+            {"id":"proof-policy:answer","result":"violation"},
+            {"id":"sensor:cargo-test","result":{"unavailable":"missing"}}
+        ])
+    );
+    let report = verify(&packet, TASKS, true)?;
+    assert_eq!(
+        report["finalized_outcome"]["obligations"],
+        outcome["obligations"]
+    );
+    let status = isolated_command(BIN, dir)
+        .args([
+            "gate-check",
+            "--gate-outcome",
+            path_str(&packet.join("review/gate_outcome.json"))?,
+            "--mode",
+            "intelligent-ci",
+            "--fail-on-gate",
+            "true",
+        ])
+        .output()?;
+    assert_eq!(status.status.code(), Some(1));
+    Ok(())
+}
+
+#[test]
+fn final_follow_up_surfaces_and_model_availability_do_not_rewrite_missing_ci() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    init_minimal_repo(&repo)?;
+    let config = dir.join("profile.toml");
+    let tools = "tokmd,cargo-allow,ripr,unsafe-review,ast-grep,actionlint,coverage";
+    let mut policy = String::from(
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[review]
+enable_default_lanes = false
+[review_body]
+summary_only_body = "post_all"
+[[lanes]]
+id = "correctness"
+role = "Correctness"
+focus = "Inspect the changed answer"
+[tools.cargo-fmt]
+enabled = true
+required = true
+default = "always"
+"#,
+    );
+    // This selector omits a Required tool. The configured obligation must
+    // survive even when a model supplies an otherwise usable clean review.
+    for tool in tools.split(',') {
+        policy.push_str(&format!(
+            "[tools.{tool}]\nenabled = false\nrequired = false\n"
+        ));
+    }
+    write_file(&config, &policy)?;
+    let empty =
+        json!({"summary":"fake provider ok","inline_comments":[],"summary_only_findings":[]});
+    let reason = "Add a regression test for the changed answer";
+    let finding = json!({"summary":reason,"inline_comments":[],"summary_only_findings":[{
+        "severity":"medium","confidence":"high","reason":reason,
+        "evidence":"src/lib.rs changes answer from 41 to 42 without updating a test."
+    }]});
+    let mut frozen = BTreeSet::new();
+    for (expected, calls, budget, content) in [
+        ("not_proven", 0, "6", &empty),
+        ("limited", 2, "1", &empty),
+        ("clean", 5, "6", &empty),
+        ("findings", 6, "6", &finding),
+    ] {
+        let packet = dir.join(expected);
+        let mut args = vec![
+            "run",
+            "--root",
+            path_str(&repo)?,
+            "--config",
+            path_str(&config)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&packet)?,
+            "--mode",
+            "intelligent-ci",
+            "--posting",
+            "artifact-only",
+            "--run-pass",
+            "opened",
+            "--fail-on-gate",
+            "false",
+            "--no-github-summary",
+            "--tools",
+            tools,
+            "--provider-policy",
+            "minimax-only",
+            "--minimax-provider-kind",
+            "openai",
+            "--lanes",
+            "correctness",
+            "--model-concurrency",
+            "1",
+            "--model-timeout-sec",
+            "5",
+            "--max-model-calls",
+            budget,
+            "--model-mode",
+        ];
+        if calls == 0 {
+            args.push("off");
+            run(dir, BIN, &args)?;
+        } else {
+            args.push("auto");
+            let mut responses = vec![content.to_string(); calls];
+            responses[0] = empty.to_string();
+            let (url, provider) = super::spawn_fake_openai_provider_with_contents(responses)?;
+            super::run_with_env(
+                dir,
+                BIN,
+                &args,
+                &[
+                    ("UB_REVIEW_MINIMAX_API_KEY", "local-test-only"),
+                    ("UB_REVIEW_MINIMAX_API_URL", &url),
+                ],
+            )?;
+            assert_eq!(super::join_fake_provider(provider)?.len(), calls);
+        }
+        let manifest = read_json(&packet.join(MANIFEST))?;
+        let outcome = read_json(&packet.join(OUTCOME))?;
+        assert_eq!(outcome["ci_evidence_result"], "not_proven");
+        assert_eq!(
+            outcome["obligations"],
+            json!([{"id":"sensor:cargo-fmt","result":{"unavailable":"missing"}}])
+        );
+        assert_eq!(outcome["review_result"], expected);
+        assert_eq!(
+            outcome["ci_inputs_sha256"],
+            manifest["ci_before_join"]["ci_inputs_sha256"]
+        );
+        frozen.insert(serde_json::to_vec(&manifest["ci_before_join"])?);
+        let report = verify(&packet, TASKS, true)?;
+        assert_eq!(report["finalized_outcome"]["review_result"], expected);
+        if expected == "clean" {
+            let review = packet.join("review");
+            let metrics = read_json(&review.join("metrics.json"))?;
+            let terminal = read_json(&review.join("terminal_state.json"))?;
+            let skipped = read_json(&review.join("github-review-skip.json"))?;
+            assert_eq!(metrics["summary_only_findings"], 1);
+            assert_eq!(terminal["summary_only_findings"], 2);
+            assert_eq!(terminal["substantive_summary_only_findings"], 0);
+            assert_eq!(skipped["summary_only_findings"], 2);
+            verify(&packet, PACKET, true)?;
+        }
+    }
+    assert_eq!(frozen.len(), 1);
+    Ok(())
+}

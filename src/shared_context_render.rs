@@ -57,8 +57,10 @@ pub(crate) fn build_github_review_skip_receipt(
         github_review_json: None,
         run_pass: review.run_pass.clone(),
         model_mode: args.model_mode.key().to_owned(),
-        inline_comments: review.inline_comments.len(),
-        summary_only_findings: review.summary_only_findings.len(),
+        // The skip decision saw the reconciled compiler input, including
+        // follow-up evidence and any removed candidates.
+        inline_comments: review.terminal_state.inline_comments,
+        summary_only_findings: review.terminal_state.summary_only_findings,
         missing_or_failed_sensor_evidence: review.missing_or_failed_sensor_evidence.len(),
         missing_or_failed_model_evidence: review.missing_or_failed_model_evidence.len(),
     }

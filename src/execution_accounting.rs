@@ -350,6 +350,7 @@ fn read_source(out: &Path, path: &str, digests: &mut BTreeMap<String, String>) -
 }
 
 pub(crate) fn clear(out: &Path) -> Result<()> {
+    crate::finalized_outcome::shadow::invalidate_run(out);
     remove_stale_file(&out.join(OUTPUT))?;
     remove_stale_file(&out.join(TEMP))
 }
@@ -359,7 +360,7 @@ pub(crate) fn publish(
     revision: &RevisionRef,
     plan: &Plan,
     mut observed: BTreeMap<String, String>,
-) -> Result<()> {
+) -> Result<String> {
     clear(out)?;
     revision.validate()?;
     let mut digests = BTreeMap::new();
@@ -441,7 +442,7 @@ pub(crate) fn publish(
     file.write_all(&bytes)?;
     drop(file);
     fs::rename(staged, out.join(OUTPUT))?;
-    Ok(())
+    Ok(sha256_hex(&bytes))
 }
 
 #[cfg(test)]

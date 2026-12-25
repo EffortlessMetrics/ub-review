@@ -18,6 +18,7 @@ pub(crate) fn resolved_plan_artifact(
         .unwrap_or("plan-default");
     serde_json::json!({
         "schema": RESOLVED_PLAN_SCHEMA,
+        "shadow_outcome": run_args.map(|_| crate::finalized_outcome::shadow::SCHEMA),
         "base": &plan.base,
         "head": &plan.head,
         "run_pass": run_pass,

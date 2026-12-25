@@ -4745,6 +4745,37 @@ def is_model_only_failed_objection(observation: dict) -> bool:
     return bool(sources) and all(source == "model-failed-objection" for source in sources)
 
 
+def substantive_summary_finding(row: dict) -> bool:
+    """Independent terminal count. A confident lane note is still telemetry."""
+    if row["severity"] not in ("blocker", "high", "medium") and row["confidence"] not in ("high", "medium-high"):
+        return False
+    lower = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+    reason, evidence = (row[key].translate(lower) for key in ("reason", "evidence"))
+    text = reason + " " + evidence
+    return not (
+        reason.startswith("inline guard rejected ") or evidence == "lane model summary"
+        or any(marker in reason for marker in (
+            "severity_allowed=", "confidence_allowed=", "line_valid=", "body_present=", "evidence_present=",
+            "repo_relative=", "lane model summary", "lane is clean", "worth a one-line note for future audits",
+        ))
+        or ("no token-scope" in reason and "no new" in reason)
+        or ("no permissions" in reason and ("no new auth surface" in reason or "no new attack surface" in reason))
+        or ("supply-chain tightening" in reason and ("no new scope" in reason or "not widening" in reason))
+        or ("passes core opposition tests" in reason and "remaining concerns" in reason)
+        or is_unchanged_workflow_trust_posture_noise(text)
+        or is_no_finding_workflow_pin_summary_noise(text)
+        or is_stale_external_bot_objection_noise(text)
+        or is_workflow_tool_status_artifact_gap_noise(text)
+        or is_workflow_paths_ignore_no_posture_noise(text)
+        or is_actionlint_semantic_skip_proof_noise(text)
+        or is_non_workflow_verifier_scope_noise(text)
+        or is_self_test_meta_review_noise(text)
+        or is_current_pin_consistency_followup_noise(text)
+        or is_workflow_pin_lockstep_no_value_summary_noise(text)
+        or is_pr_body_meta_review_noise(text)
+    )
+
+
 def is_pr_body_artifact_only_observation(observation: dict) -> bool:
     text = observation_text(observation)
     return (
@@ -5720,11 +5751,45 @@ def require_proof_task_schema(task: dict) -> None:
         fail(f"proof task lease timeout_sec does not match deadline_sec: {task!r}")
 
 
+def queue_inventory(tools: list[dict], resolved: dict) -> list[dict]:
+    """Registry rows survive selection. Only selected tools own queue tasks."""
+    if resolved.get("shadow_outcome") != "ub-review.finalized_outcome.v1":
+        return tools
+    selectors = resolved.get("selectors")
+    sensors = resolved.get("sensors")
+    if not isinstance(selectors, dict) or not isinstance(sensors, list):
+        fail("missing resolved queue selection")
+    names = {row.get("id") for row in tools if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    if len(names) != len(tools):
+        fail("invalid queue registry")
+    for key in ("tools", "except_tools"):
+        items = selectors.get(key)
+        if (not isinstance(items, list) or not all(isinstance(i, str) and i in names for i in items)
+                or items != sorted(set(items))):
+            fail("unknown or duplicate queue selector")
+    selected = set(selectors["tools"] or names) - set(selectors["except_tools"])
+    planned = {row.get("id") for row in sensors if isinstance(row, dict) and isinstance(row.get("id"), str)}
+    if planned != selected or len(planned) != len(sensors):
+        fail("selected queue tools differ from resolved sensors")
+    for tool in tools:
+        if tool["id"] not in selected:
+            if (tool.get("status") != "not_planned" or tool.get("reason") != "not present in resolved plan"
+                    or tool.get("planned_run") is not False or tool.get("required") is not False
+                    or tool.get("timed_out") is not False or tool.get("exit_code") is not None):
+                fail("omitted queue tool claims work")
+        elif tool.get("status") == "not_planned":
+            fail("selected queue tool lacks a status")
+    return [row for row in tools if row["id"] in selected]
+
+
 def require_work_queue_artifacts(root: pathlib.Path, proof_tasks: list[dict]) -> None:
     tool_status = load_json(root / "tool-status.json")
     tools = tool_status.get("tools")
     if not isinstance(tools, list):
         fail("tool-status.json tools is not an array")
+    plan = root / "resolved-plan.json"
+    if plan.is_file():
+        tools = queue_inventory(tools, load_unique_json(plan, "resolved-plan"))
     queue = load_json(root / "work_queue.json")
     if queue.get("schema") != "ub-review.work_queue.v1":
         fail("work_queue.json has wrong schema")
@@ -6711,8 +6776,8 @@ def require_resolved_candidate_artifacts(
         require_resolved_candidate_schema(parsed)
 
 
-def require_prior_resolved_candidate_artifact(root: pathlib.Path) -> list[dict]:
-    prior = load_json(root / "review/prior_resolved_candidates.json")
+def require_prior_resolved_candidate_artifact(root: pathlib.Path, *, reader=load_json) -> list[dict]:
+    prior = reader(root / "review/prior_resolved_candidates.json")
     if not isinstance(prior, list):
         fail("review/prior_resolved_candidates.json is not an array")
     for record in prior:
@@ -7337,8 +7402,9 @@ def require_compiler_reconciliation(
     follow_up_evidence: dict,
     final_input: dict,
     claim_graph: dict,
+    *, reader=load_json,
 ) -> None:
-    receipt = load_json(root / "review/compiler_reconciliation.json")
+    receipt = reader(root / "review/compiler_reconciliation.json")
     if not isinstance(receipt, dict):
         fail("review/compiler_reconciliation.json is not an object")
     if receipt.get("schema") != COMPILER_RECONCILIATION_SCHEMA:
@@ -7356,7 +7422,7 @@ def require_compiler_reconciliation(
             fail("failed compiler reconciliation must not expose compiler surfaces")
         return
     resolved_away = final_input.get("follow_up_resolved_candidate_ids", [])
-    candidates = load_json(root / "review/candidates.json")
+    candidates = reader(root / "review/candidates.json")
     if not isinstance(candidates, list):
         fail("review/candidates.json is not an array")
     expected_input = compiler_input_surface_records(
@@ -7536,8 +7602,9 @@ def require_final_compiler_input(
     review: dict,
     follow_up_evidence: dict,
     claim_graph: dict | None = None,
+    *, reader=load_json,
 ) -> None:
-    final_input = load_json(root / "review/final_compiler_input.json")
+    final_input = reader(root / "review/final_compiler_input.json")
     if not isinstance(final_input, dict):
         fail("review/final_compiler_input.json is not an object")
     if final_input.get("schema") != "ub-review.final_compiler_input.v2":
@@ -7584,13 +7651,13 @@ def require_final_compiler_input(
     # v2 contract: the final compiler input excludes review surfaces for
     # candidates the follow-up pass resolved to refuted or dropped, and it
     # must name exactly those candidate ids.
-    candidates = load_json(root / "review/candidates.json")
+    candidates = reader(root / "review/candidates.json")
     if not isinstance(candidates, list):
         fail("review/candidates.json is not an array")
-    resolved_candidates = load_json(root / "review/resolved_candidates.json")
+    resolved_candidates = reader(root / "review/resolved_candidates.json")
     if not isinstance(resolved_candidates, list):
         fail("review/resolved_candidates.json is not an array")
-    require_prior_resolved_candidate_artifact(root)
+    require_prior_resolved_candidate_artifact(root, reader=reader)
     expected_resolved_away = follow_up_resolved_away_candidate_ids(resolved_candidates)
     if final_input.get("follow_up_resolved_candidate_ids") != expected_resolved_away:
         fail(
@@ -7610,9 +7677,9 @@ def require_final_compiler_input(
             "review.json plus follow_up_evidence"
         )
     if claim_graph is None:
-        claim_graph = load_json(root / "review/claim_graph.json")
+        claim_graph = reader(root / "review/claim_graph.json")
     require_compiler_reconciliation(
-        root, review, follow_up_evidence, final_input, claim_graph
+        root, review, follow_up_evidence, final_input, claim_graph, reader=reader
     )
 
 
@@ -9828,7 +9895,17 @@ def cargo_test_cases(root: pathlib.Path, command: dict) -> set[tuple[str, str]]:
         diagnostics = read_cargo_stream(root, command["stderr"])
     except UnicodeDecodeError:
         return set()
-    argv = cargo_test_argv(command)
+    return cargo_cases_in_streams(output.encode(), diagnostics.encode(), cargo_test_argv(command),
+                                  command["status"] == "passed")
+
+
+def cargo_cases_in_streams(stdout: bytes, stderr: bytes, argv: list[str], passing: bool) -> set[tuple[str, str]]:
+    """Apply the same independent case oracle to bounded sensor and proof streams."""
+    try:
+        output = stdout.decode("utf-8").replace("\r\n", "\n")
+        diagnostics = stderr.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError:
+        return set()
     requested = cargo_test_filter(argv)
     exact = "--exact" in argv
     targets = []
@@ -9843,7 +9920,6 @@ def cargo_test_cases(root: pathlib.Path, command: dict) -> set[tuple[str, str]]:
     if len(set(targets)) != len(targets):
         return set()
     harness = iter(targets)
-    passing = command["status"] == "passed"
     expected = None
     passed, failed, cases = [], [], set()
     for line in output.split("\n"):
@@ -11033,6 +11109,29 @@ def require_no_model_evidence_failures(review: dict) -> None:
     failures = review.get("missing_or_failed_model_evidence", [])
     if failures:
         fail(f"missing_or_failed_model_evidence is not empty: {failures!r}")
+
+
+def require_finalized_outcome(root: pathlib.Path, required: bool = False) -> None:
+    """Never use the shadow claim to authenticate a legacy gate or vice versa."""
+    declared = root / "resolved-plan.json"
+    names = (root / "review" / name for name in ("finalized_outcome.json", "finalization_sources.json"))
+    if not required and not any(p.exists() or p.is_symlink() for p in names):
+        if not declared.exists() or "shadow_outcome" not in load_unique_json(declared, "resolved-plan"):
+            return
+    path = pathlib.Path(__file__).resolve().with_name("reconcile-task-projections.py")
+    spec = importlib.util.spec_from_file_location("task_projection_checker", path)
+    if spec is None or spec.loader is None or not path.is_file():
+        fail("shadow finalization verifier unavailable")
+    checker = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(checker)
+    try:
+        report = checker.reconcile(root, require_finalized=True)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError, RecursionError, RuntimeError):
+        fail("shadow finalization verification input unavailable")
+    if (report["status"] != "coherent" or report["input_unavailable"]
+            or "finalized_outcome" not in report):
+        codes = [item["code"] for item in report["issues"]]
+        fail(f"shadow finalization unresolved: {', '.join(codes[:5])}")
 
 
 def current_post_report(root: pathlib.Path) -> dict | None:
@@ -19135,6 +19234,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("root", nargs="?", default="target/ub-review")
     parser.add_argument("--min-ok-model-lanes", type=int, default=0)
     parser.add_argument("--max-inline-comments", type=int)
+    parser.add_argument("--require-finalized-outcome", action="store_true",
+                        help="require independently recomputed shadow evidence for this packet")
     parser.add_argument("--require-no-model-evidence-failures", action="store_true")
     parser.add_argument("--expected-review-profile", default="bun-ub-v0")
     parser.add_argument("--expected-repo-kind", default="bun")
@@ -19144,6 +19245,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                        help="check source badge0.8/raw0.2 compatibility only; not installed-tool qualification")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv[1:])
+    if args.require_finalized_outcome and (args.ci_audit_only or args.self_test):
+        parser.error("--require-finalized-outcome needs a full review packet")
     if args.ripr_source_comparison:
         if any(arg.startswith("-") and arg not in {"--ripr-source-comparison", "--"}
                for arg in argv[1:]):
@@ -19201,6 +19304,7 @@ def main(argv: list[str]) -> int:
     require_post_receipt(root)
     require_delivery_transaction_artifacts(root)
     require_no_secret_markers(root)
+    require_finalized_outcome(root, args.require_finalized_outcome)
 
     usable_lanes = [
         lane.get("lane")
