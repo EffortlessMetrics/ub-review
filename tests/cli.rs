@@ -6182,6 +6182,32 @@ required = {policy_required}
             );
         }
     }
+    // A later consumer can extend a settled task without creating a
+    // broker round. Both the live and saved summaries must retain it.
+    for saved in [false, true] {
+        if saved {
+            run(
+                root,
+                env!("CARGO_BIN_EXE_ub-review"),
+                &["summary", "--run-dir", path_str(&out)?],
+            )?;
+        }
+        let summary = fs::read_to_string(out.join("running-summary.md"))?;
+        assert!(
+            summary.contains(&format!(
+                "Required planner proofs: `0/{expected_planner}` proven"
+            )),
+            "policy={policy_required} model={model_required} follow_up={follow_up} build={new_build} saved={saved}\n{summary}"
+        );
+        assert!(
+            !summary.contains("The proof totals could not be verified"),
+            "{summary}"
+        );
+        assert_eq!(
+            summary.matches("Required planner proof unproven:").count(),
+            expected_planner as usize
+        );
+    }
     Ok(gate)
 }
 

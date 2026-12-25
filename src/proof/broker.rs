@@ -1618,6 +1618,23 @@ struct ProofPortfolioDiskView {
     metadata: BTreeMap<String, serde_json::Value>,
 }
 
+/// Apply a consumer-only planner update, including those with no new
+/// broker round. The disk writer and summary replay must use the same
+/// order, Required join and refusal to shrink a request set.
+pub(crate) fn extend_portfolio_consumers(
+    request_ids: &mut Vec<String>,
+    required: &mut bool,
+    planned: &[String],
+    requests: &BTreeMap<&str, &ProofRequest>,
+) -> bool {
+    if request_ids == planned || !request_ids.iter().all(|id| planned.contains(id)) {
+        return false;
+    }
+    planned.clone_into(request_ids);
+    *required |= portfolio_required(request_ids, requests);
+    true
+}
+
 /// A model can ask only for tasks that have already finished. That needs
 /// no broker execution, but the planner now has additional consumers.
 /// Extend exact current-head identities in planner order. Leave dispatch,
@@ -1652,13 +1669,8 @@ pub(crate) fn refresh_portfolio_consumers(
         .map(|row| (&row.task_id, &mut row.request_ids, &mut row.required));
     for (id, ids, required) in candidates.chain(decisions) {
         if let Some(task) = tasks.iter().find(|task| &task.id == id)
-            && *ids != task.request_ids
-            && ids.iter().all(|request| task.request_ids.contains(request))
+            && extend_portfolio_consumers(ids, required, &task.request_ids, &request_by_id)
         {
-            ids.clone_from(&task.request_ids);
-            // Match a broker replan. Required planner consumers affect
-            // advisory accounting, while the gate still checks policy lanes.
-            *required |= portfolio_required(ids, &request_by_id);
             changed = true;
         }
     }
@@ -3129,6 +3141,46 @@ mod tests {
             result: result.to_owned(),
             reason: "test receipt".to_owned(),
         }
+    }
+
+    #[test]
+    fn extend_portfolio_consumers_preserves_prior_ids_and_promotes_late_requirements() {
+        let seed = proof_request("seed", false);
+        let late = proof_request("late", true);
+        let requests = BTreeMap::from([("seed", &seed), ("late", &late)]);
+        let mut ids = vec!["seed".to_owned()];
+        let mut required = false;
+        let planned = ["late".to_owned(), "seed".to_owned()];
+        assert!(!extend_portfolio_consumers(
+            &mut ids,
+            &mut required,
+            &planned[..1],
+            &requests
+        ));
+        assert_eq!(ids, ["seed"]);
+        assert!(!required);
+        assert!(extend_portfolio_consumers(
+            &mut ids,
+            &mut required,
+            &planned,
+            &requests
+        ));
+        assert_eq!(ids, ["late", "seed"]);
+        assert!(required);
+        assert!(!extend_portfolio_consumers(
+            &mut ids,
+            &mut required,
+            &planned,
+            &requests
+        ));
+        assert!(!extend_portfolio_consumers(
+            &mut ids,
+            &mut required,
+            &[],
+            &requests
+        ));
+        assert_eq!(ids, ["late", "seed"]);
+        assert!(required);
     }
 
     #[test]

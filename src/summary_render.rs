@@ -379,14 +379,14 @@ fn render_compatibility_gate(
             "- Unverified compatibility Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`). Recover the full packet before relying on this result.\n"
         ));
         if matches!(scope, ProofSummary::Partial) {
-            render_planner_required_proofs(text, gate);
+            render_planner_required_proofs(text, gate, false);
         }
         return;
     }
     text.push_str(&format!(
         "- Compatibility Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`)\n"
     ));
-    render_planner_required_proofs(text, gate);
+    render_planner_required_proofs(text, gate, true);
     if let ProofSummary::Admitted(Some(count)) = scope {
         let noun = if count == 1 { "policy" } else { "policies" };
         text.push_str(&format!(
@@ -765,7 +765,7 @@ fn render_configured_required_proofs(text: &mut String, gate: &serde_json::Value
 /// `sanitize_planner_summary_text` for the reason) so portfolio text can
 /// never forge trusted summary output. Only unproven tasks render per-task
 /// lines; nothing here ever claims a task is satisfied.
-fn render_planner_required_proofs(text: &mut String, gate: &serde_json::Value) {
+fn render_planner_required_proofs(text: &mut String, gate: &serde_json::Value, verified: bool) {
     let Some(accounting) = gate.get("planner_required_proofs") else {
         return;
     };
@@ -781,9 +781,11 @@ fn render_planner_required_proofs(text: &mut String, gate: &serde_json::Value) {
         .get("unproven")
         .and_then(serde_json::Value::as_u64)
         .unwrap_or(0);
-    text.push_str(&format!(
+    if verified || proven == 0 {
+        text.push_str(&format!(
         "- Required planner proofs: `{proven}/{total}` proven (`{unproven}` unproven; planner/broker denominator from `review/proof_portfolio.json`, distinct from gate-required `[[proof.required]]` requests)\n"
     ));
+    }
     let digest = crate::init_markdown_inline_code(
         gate.get("revision")
             .and_then(|revision| revision.get("digest"))
@@ -1032,7 +1034,7 @@ impl RecordedEvidence {
         let mut scope = if matches!(recorded, Ok(None)) {
             ProofSummary::Admitted(None)
         } else if let Ok(planner) = shadow::check_summary_proofs(out, gate) {
-            if planner.proven == 0 && planner.unproven > 0 {
+            if planner.unproven > 0 {
                 ProofSummary::Partial
             } else {
                 ProofSummary::PolicyOnly
@@ -1991,6 +1993,32 @@ mod tests {
             )
         );
         Ok(())
+    }
+
+    #[test]
+    fn unproven_tasks_remain_visible_with_partial_telemetry_and_mixed_results() {
+        let gate = serde_json::json!({
+            "revision":{"digest":"abc123"},
+            "planner_required_proofs":{"total":2,"proven":1,"unproven":1,"unproven_tasks":[{
+                "task_id":"outstanding","kind":"focused-test","status":"skipped","reason":"time",
+                "request_ids":["request-one"],"receipt_ids":[],"receipts_present":false
+            }]}
+        });
+        let admitted = crate::gate::GateCheckOutcome {
+            schema: None,
+            conclusion: Some("pass".to_owned()),
+            reasons: Vec::new(),
+        };
+        let mut text = String::new();
+        render_compatibility_gate(&mut text, &admitted, &gate, ProofSummary::Partial);
+        assert!(!text.contains("`1/2` proven"));
+        assert_eq!(text.matches("Required planner proof unproven:").count(), 1);
+        assert!(text.contains("`outstanding` (focused-test, skipped)"));
+        assert!(text.contains("requests: `request-one`"));
+        text.clear();
+        render_compatibility_gate(&mut text, &admitted, &gate, ProofSummary::Invalid);
+        assert!(!text.contains("`outstanding`"));
+        assert!(!text.contains("`pass`"));
     }
 
     #[test]

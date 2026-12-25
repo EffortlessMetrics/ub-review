@@ -6,10 +6,12 @@ use crate::gate::{
     build_planner_required_proof_accounting, proof_request_is_gate_required,
     required_proof_receipt_class,
 };
-use crate::proof::{ProofReceipt, ProofRequest, merge_proof_portfolio_decisions};
+use crate::proof::{
+    ProofReceipt, ProofRequest, extend_portfolio_consumers, merge_proof_portfolio_decisions,
+};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 
 fn configured_counts(
     requests: &[ProofRequest],
@@ -49,6 +51,7 @@ fn configured_counts(
 
 fn planner_counts(
     history: &Value,
+    requests: &[ProofRequest],
     receipts: &[ProofReceipt],
     required: usize,
     revision: &RevisionRef,
@@ -59,6 +62,20 @@ fn planner_counts(
     for round in rows(&history["rounds"])? {
         let fresh = serde_json::from_value(round["decisions"].clone())?;
         decisions = merge_proof_portfolio_decisions(decisions, fresh);
+    }
+    let consumers: BTreeMap<String, Vec<String>> =
+        serde_json::from_value(history["planner_request_ids"].clone())?;
+    let by_id: BTreeMap<_, _> = requests.iter().map(|r| (r.id.as_str(), r)).collect();
+    ensure!(by_id.len() == requests.len(), "duplicate planner request");
+    for task in &mut decisions {
+        if let Some(ids) = consumers.get(&task.task_id)
+            && extend_portfolio_consumers(&mut task.request_ids, &mut task.required, ids, &by_id)
+        {
+            ensure!(
+                ids.iter().all(|id| by_id.contains_key(id.as_str())),
+                "unrecorded late consumer"
+            );
+        }
     }
     let portfolio = serde_json::from_value(json!({"decisions":decisions}))?;
     let planner =
@@ -99,7 +116,7 @@ pub(crate) fn check_summary_proofs(
         "configured proof counts changed"
     );
 
-    let planner = planner_counts(&history, &receipts, counts.matched, &revision)?;
+    let planner = planner_counts(&history, &requests, &receipts, counts.matched, &revision)?;
     ensure!(
         gate["planner_required_proofs"] == json!(planner),
         "planner proof counts changed"
@@ -112,7 +129,6 @@ mod tests {
     use super::super::GATE;
     use super::*;
     use crate::sha256_hex;
-    use std::collections::BTreeMap;
 
     #[test]
     fn check_summary_proofs_counts_distinct_requests_and_rejects_ambiguous_receipts() -> Result<()>
@@ -160,11 +176,36 @@ mod tests {
         };
         let history = json!({
             "schema":"ub-review.proof_portfolio_plan.v1",
-            "revision":revision, "rounds":[
+            "revision":revision, "planner_request_ids":{"shared":["one","two"]}, "rounds":[
                 {"decisions":[decision(true,"one","first")]},
                 {"decisions":[decision(false,"two","follow-up")]}
             ]
         });
+        let mut settled = history.clone();
+        settled["rounds"] = json!([{"decisions":[decision(false,"one","settled")]}]);
+        let mut early = request("one");
+        early.required = false;
+        let late = request("two");
+        let only_early = std::slice::from_ref(&early);
+        assert_eq!(
+            planner_counts(&settled, only_early, &[], 0, &revision)
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("unrecorded late consumer")
+        );
+        assert_eq!(
+            planner_counts(&settled, &[early.clone(), early.clone()], &[], 0, &revision)
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("duplicate planner request")
+        );
+        let planner = planner_counts(&settled, &[early, late], &[], 0, &revision)?;
+        assert_eq!(planner.total, 1);
+        assert_eq!(planner.unproven, 1);
+        assert_eq!(planner.unproven_tasks[0].request_ids, ["one", "two"]);
+        assert_eq!(planner.unproven_tasks[0].reason, "settled");
         let write = |receipts: Value| -> Result<()> {
             let mut run = BTreeMap::new();
             for (name, data) in [
@@ -196,6 +237,7 @@ mod tests {
         assert_eq!(
             json!(planner_counts(
                 &history,
+                &requests,
                 std::slice::from_ref(&shared),
                 counts.matched,
                 &revision
@@ -205,7 +247,7 @@ mod tests {
         let mut compared = crate::tests::test_red_green_proof_receipt("discriminating", "failed");
         compared.revision = Some(revision.clone());
         compared.request_ids = vec!["two".to_owned()];
-        let planner = planner_counts(&history, &[compared], counts.matched, &revision)?;
+        let planner = planner_counts(&history, &requests, &[compared], counts.matched, &revision)?;
         assert_eq!(planner.total, 1);
         assert_eq!(planner.proven, 1);
         assert_eq!(planner.unproven, 0);
