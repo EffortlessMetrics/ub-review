@@ -428,6 +428,8 @@ mod tests {
             PASSED.to_owned(),
             both.repeat(2),
             format!("running 1 test\n{both}"),
+            format!("running nested tests\n{both}"),
+            format!("running 184467440737095516160 tests\n{both}"),
             both.replace("1 passed", "0 passed"),
         ] {
             assert!(!witness(&status, COMMAND, &output, DIAGNOSTICS));
