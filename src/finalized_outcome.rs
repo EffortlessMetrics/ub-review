@@ -143,7 +143,9 @@ impl Delivery {
                 pr_head_commit,
                 receipt_sha256,
             } if *revision == identity.revision_ref()
-                && pr_head_commit == identity.candidate_head_commit()
+                && identity
+                    .candidate_head_commit()
+                    .is_ok_and(|head| pr_head_commit == head)
                 && evidence::valid_digest(receipt_sha256) =>
             {
                 DeliveryResult::Confirmed

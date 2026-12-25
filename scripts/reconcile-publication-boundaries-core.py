@@ -252,7 +252,7 @@ def parse_revision_canonical(text: Any) -> dict[str, Any]:
         values[key] = value
 
     semantics = values["semantics"]
-    if semantics not in {"candidate_head", "merge_result"}:
+    if semantics not in {"candidate_head", "merge_result", "merge_group"}:
         raise ValueError("unknown review semantics")
     base = parse_pair(values["base"])
     head = parse_pair(values["head"])
@@ -268,6 +268,9 @@ def parse_revision_canonical(text: Any) -> dict[str, Any]:
     if semantics == "candidate_head":
         if merge is not None or reviewed != head:
             raise ValueError("candidate-head identity is contradictory")
+    elif semantics == "merge_group":
+        if merge != reviewed or head != reviewed or base[0] == reviewed[0]:
+            raise ValueError("merge-group identity is contradictory")
     elif merge is None or reviewed != merge:
         raise ValueError("merge-result identity is contradictory")
 
@@ -310,17 +313,24 @@ def revision_binding(packet: Packet, admission: Any) -> dict[str, str] | None:
     except ValueError:
         packet.unavailable("invalid_revision_canonical", path)
         return None
+    group = parsed["semantics"] == "merge_group"
+    # A group may prove that no PR delivery took place. Keep the head
+    # absent, including when the group happens to have just one parent.
+    pr_head = None if group else parsed["head_commit"]
     valid = True
     for code, observed, expected in (
         ("revision_digest_mismatch", admission.get("identity_digest"), parsed["digest"]),
         ("revision_semantics_mismatch", admission.get("semantics"), parsed["semantics"]),
         ("reviewed_commit_mismatch", admission.get("reviewed_commit_oid"), parsed["reviewed_commit"]),
-        ("pr_head_commit_mismatch", admission.get("pr_head_commit"), parsed["head_commit"]),
+        ("pr_head_commit_mismatch", admission.get("pr_head_commit"), pr_head),
     ):
         if observed != expected:
             packet.unavailable(code, path)
             valid = False
-    if not valid_oid(admission.get("pr_head_commit")):
+    if group and admission.get("worktree_dirty") is not False:
+        packet.unavailable("unverified_merge_group_checkout", path)
+        valid = False
+    if not group and not valid_oid(admission.get("pr_head_commit")):
         packet.unavailable("pr_head_commit_mismatch", path)
         valid = False
     if not valid:
@@ -329,7 +339,7 @@ def revision_binding(packet: Packet, admission: Any) -> dict[str, str] | None:
         "digest": parsed["digest"],
         "semantics": parsed["semantics"],
         "reviewed_commit": parsed["reviewed_commit"],
-        "pr_head_commit": parsed["head_commit"],
+        "pr_head_commit": pr_head,
     }
 
 
@@ -1261,7 +1271,18 @@ def reconcile(root: Path) -> dict[str, Any]:
     if post_xor:
         packet.issue("post_receipt_xor_violation", "review")
 
-    if preparation_xor or post_xor:
+    group = binding is not None and binding["semantics"] == "merge_group"
+    if group and (not current or any(packet.read(name) is not None for name in (
+        CURRENT_POST, ATTEMPT, DECISIONS, RESULT, ERROR, "review/github-review-post-payload.json",
+        "review/post-stdout.json", "review/pending-review-stdout.json",
+        "review/delivery-transaction.json", "review/delivery-reconciliation.json",
+        "review/delivery-receipts.json", "review/delivery-reply-receipts.json",
+        "review/delivery-revision-binding.json", "review/delivery-pending-review-comments.json",
+        "review/delivery-pending-review-payload.json", "review/delivery-reply-payload.json",
+        "review/delivery-submit-review-payload.json",
+    ))):
+        packet.unavailable("merge_group_has_no_pr_delivery_head", "input/revision-admission.json")
+    elif preparation_xor or post_xor:
         pass
     elif current:
         if binding is not None and publication is not None and terminal is not None:

@@ -147,6 +147,18 @@ review_after = "2027-01-12"
 expires = "2027-03-12"
 
 [[exception]]
+id = "queue-integration-contract-tests"
+kind = "non-rust-file"
+path = "scripts/test-integration-workflows.py"
+category = "verification"
+language = "python"
+owner = "release/ci"
+reason = "The offline #1465 contract tests run the actual finalizer from workflow YAML with controlled GitHub results. Keep the tests beside the bootstrap regressions until a Rust harness covers the same wrong-run, missing-member and stale-revision cases."
+created = "2026-12-24"
+review_after = "2027-01-12"
+expires = "2027-03-12"
+
+[[exception]]
 id = "task-projection-shadow-scripts"
 kind = "non-rust-file"
 glob = "scripts/{reconcile-task-projections,test-task-projections}.py"

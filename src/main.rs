@@ -7630,13 +7630,14 @@ mod tests {
         );
         assert!(
             workflow.contains(
-                "base: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.event.pull_request.base.ref) || 'origin/main' }}"
-            ),
-            "self gate must diff against the PR's declared base branch so stacked PRs measure only their layer"
+                "base: ${{ github.event_name == 'merge_group' && inputs.base_sha || github.event_name == 'pull_request' && format('origin/{0}', github.event.pull_request.base.ref) || 'origin/main' }}"
+            ) && workflow.contains("head: ${{ github.event_name == 'merge_group' && inputs.group_sha || 'HEAD' }}")
+                && workflow.contains("merge-group: ${{ github.event_name == 'merge_group' && 'true' || 'false' }}"),
+            "retain the declared PR base for stacked heads and the event B/G for integration"
         );
         assert!(
-            workflow.contains("cancel-in-progress: true"),
-            "synchronize passes must collapse push storms via concurrency"
+            workflow.contains("cancel-in-progress: ${{ github.event_name != 'merge_group' }}"),
+            "superseded PR runs must cancel without cancelling the admitted group"
         );
         assert!(
             workflow.contains("model-mode: off"),
@@ -25777,6 +25778,7 @@ index 1111111..2222222 100644
                 base: "HEAD~1".to_owned(),
                 head: "HEAD".to_owned(),
                 pr_head_sha: None,
+                merge_group: false,
                 trusted_base_tree: None,
                 trusted_head_sha: None,
                 trusted_changed_files: None,

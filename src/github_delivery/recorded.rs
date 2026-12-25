@@ -50,7 +50,7 @@ impl Records<'_> {
             .with_context(|| format!("missing delivery input {file}"))
     }
 
-    fn head(&self) -> &str {
+    fn head(&self) -> Result<&str> {
         self.identity.candidate_head_commit()
     }
 
@@ -65,7 +65,7 @@ impl Records<'_> {
         let review: GitHubReview = serde_json::from_value(intent)?;
         let payload = github_review_post_payload(&review)?;
         let count = review.comments.len();
-        let head = self.head();
+        let head = self.head()?;
         let response = &receipt["response"];
         let confirmation = &response["delivery_confirmation"];
         let kind = &confirmation["kind"];
@@ -242,7 +242,7 @@ impl Records<'_> {
                     && !host.ends_with('/')
                     && !host.contains(['?', '#', '@'])
                     && !host.contains(char::is_whitespace)
-                    && *attempt == delivery_attempt(api, repo, pull, self.head(), payload)?,
+                    && *attempt == delivery_attempt(api, repo, pull, self.head()?, payload)?,
                 "delivery attempt mismatch"
             );
         } else {
@@ -276,7 +276,7 @@ impl Records<'_> {
         for (receipt, (item, id)) in receipts.iter().zip(expected) {
             let mut value = json!(item);
             value["schema"] = json!(REPLY_DELIVERY_RECEIPT_SCHEMA);
-            value["confirmed_head_sha"] = json!(self.head());
+            value["confirmed_head_sha"] = json!(self.head()?);
             value["comment_id"] = json!(id);
             if let Some(review_id) = receipt.get("review_id") {
                 ensure!(
@@ -297,7 +297,7 @@ impl Records<'_> {
         grouped: bool,
     ) -> Result<()> {
         let plan: Vec<_> = expected.iter().map(|(item, _)| (*item).clone()).collect();
-        let head = self.head();
+        let head = self.head()?;
         let mut transaction = json!(DeliveryTransaction::new(head, plan.clone())?);
         transaction["state"] = json!(DeliveryTransactionState::ReceiptsPersisted);
         let decisions = expected
@@ -340,7 +340,7 @@ impl Records<'_> {
         plan: &[PlannedDelivery],
         body: &str,
     ) -> Result<()> {
-        let head = self.head();
+        let head = self.head()?;
         let response = &receipt["response"];
         let id = json_identifier(response, "id", "submitted review")?;
         let created = self.get("pending-review-stdout.json")?;

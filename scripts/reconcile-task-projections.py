@@ -1680,7 +1680,7 @@ class Finalization:
         require_fact(listing == "\n".join(files).encode()
                      and fields["changed_paths"] == hashlib.sha256(
                          b"ub-review.revision-identity.changed-paths.v1\0" + changed).hexdigest(), "stale_diff_inputs")
-        self.publication_head = fields["head"].split()[0]
+        self.publication_head = None if fields["semantics"] == "merge_group" else fields["head"].split()[0]
         self.base = fields["base"].split()[0]
         flags, category, mix = self.diff_identity(files, fields["diff"])
         require_fact(same(self.metrics["diff_flags"], flags) and self.plan["diff_class"] == category
@@ -2095,7 +2095,7 @@ class Finalization:
         if self.packet.read(current) is not None:
             marker = self.data(current, publication=True)
             chosen = marker["receipt"]["file"]
-            require_fact(chosen in ("post-result.json", "post-error.json")
+            require_fact(self.publication_head is not None and chosen in ("post-result.json", "post-error.json")
                          and marker["publication_head"] == self.publication_head, "unbound_current_receipt")
             source = "review/" + chosen
             selected = self.data(source, publication=True)
@@ -2896,12 +2896,19 @@ def publish_report(root: Path, report: dict) -> None:
 
 
 def action_outputs(report: dict, *, base: str, reviewed: str, pr_head: str, posting: str,
-                   post_outcome: str, model_mode: str) -> bytes:
+                   post_outcome: str, model_mode: str, merge_group: bool = False) -> bytes:
     """Only return bounded, independently derived tokens for this invocation."""
     if report["input_unavailable"] or report["status"] != "coherent":
         raise PacketError("unverified report")
     result = report["finalized_outcome"]
-    expected_head = pr_head or reviewed
+    # B and G can name the very same objects as a candidate packet. The
+    # caller must independently select group semantics. Never infer it from
+    # an absent PR head, a successful outcome or the stored packet itself.
+    require_fact((result["revision"]["semantics"] == "merge_group") == merge_group,
+                 "wrong_action_semantics")
+    if merge_group:
+        require_fact(not pr_head and posting == "artifact-only", "unexpected_group_publication")
+    expected_head = None if merge_group else pr_head or reviewed
     require_fact(result["base_commit"] == base and result["revision"]["reviewed_commit"] == reviewed
                  and result["pr_head_commit"] == expected_head, "stale_action_revision")
     require_fact(result["posting"] == posting and result["model_mode"] == model_mode, "wrong_action_mode")
@@ -2928,6 +2935,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("packet", type=Path)
     parser.add_argument("--kind", choices=("review", "worker"), default="review")
     parser.add_argument("--legacy", action="store_true", help="inspect retained legacy contradictions; never grants current authority")
+    parser.add_argument("--expected-merge-group", action="store_true",
+                        help="bind Action outputs to an exact B/G integration without PR delivery")
     parser.add_argument("--action-outputs", action="store_true", help="emit verified shadow tokens for the composite Action")
     for option in ("expected-base", "expected-reviewed", "expected-pr-head", "expected-posting",
                    "post-outcome", "expected-model-mode"):
@@ -2936,6 +2945,8 @@ def main(argv: list[str]) -> int:
                         help="refuse a legacy packet, missing declaration, or missing shadow output")
     parser.add_argument("--write-report", action="store_true", help=f"atomically write only {REPORT_PATH}")
     args = parser.parse_args(argv)
+    if args.expected_merge_group and not args.action_outputs:
+        parser.error("--expected-merge-group requires --action-outputs")
     if args.action_outputs and (args.legacy or args.kind != "review" or args.write_report):
         parser.error("Action output verification requires a current, read-only review")
     try:
@@ -2948,7 +2959,8 @@ def main(argv: list[str]) -> int:
         if args.action_outputs:
             sys.stdout.buffer.write(action_outputs(
                 report, base=args.expected_base, reviewed=args.expected_reviewed, pr_head=args.expected_pr_head,
-                posting=args.expected_posting, post_outcome=args.post_outcome, model_mode=args.expected_model_mode))
+                posting=args.expected_posting, post_outcome=args.post_outcome, model_mode=args.expected_model_mode,
+                merge_group=args.expected_merge_group))
             return 0
         if args.write_report:
             publish_report(args.packet, report)

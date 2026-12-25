@@ -485,9 +485,7 @@ impl std::fmt::Display for PublicationFailure {
 
 impl std::error::Error for PublicationFailure {}
 
-fn admitted_publication_head(args: &PostArgs, source: &serde_json::Value) -> Result<String> {
-    let revision: RevisionRef = serde_json::from_value(source["revision"].clone())?;
-    revision.validate()?;
+pub(crate) fn packet_root(args: &PostArgs) -> Result<&Path> {
     let directory = args
         .review_json
         .parent()
@@ -497,6 +495,13 @@ fn admitted_publication_head(args: &PostArgs, source: &serde_json::Value) -> Res
     } else {
         directory
     };
+    Ok(packet)
+}
+
+fn admitted_publication_head(args: &PostArgs, source: &serde_json::Value) -> Result<String> {
+    let revision: RevisionRef = serde_json::from_value(source["revision"].clone())?;
+    revision.validate()?;
+    let packet = packet_root(args)?;
     let admission: crate::revision_admission::RevisionAdmission = serde_json::from_slice(
         &publication_bytes(&packet.join("input/revision-admission.json"))?,
     )?;
@@ -505,7 +510,7 @@ fn admitted_publication_head(args: &PostArgs, source: &serde_json::Value) -> Res
         revision == identity.revision_ref(),
         "gate revision disagrees with admission"
     );
-    Ok(identity.candidate_head_commit().to_owned())
+    Ok(identity.candidate_head_commit()?.to_owned())
 }
 
 impl PostPublication {

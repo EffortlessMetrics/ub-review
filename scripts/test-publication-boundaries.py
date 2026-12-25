@@ -35,6 +35,8 @@ def revision_identity(semantics: str = "merge_result") -> dict[str, str]:
     base = ("1" * 40, "2" * 40)
     head = ("3" * 40, "4" * 40)
     merge = ("5" * 40, "6" * 40)
+    if semantics == "merge_group":
+        head = merge
     reviewed = head if semantics == "candidate_head" else merge
     canonical_text = "\n".join(
         [
@@ -94,7 +96,7 @@ def base_packet(
             "identity_digest": identity["digest"],
             "semantics": identity["semantics"],
             "reviewed_commit_oid": identity["reviewed_commit"],
-            "pr_head_commit": identity["pr_head_commit"],
+            "pr_head_commit": None if semantics == "merge_group" else identity["pr_head_commit"],
             "worktree_dirty": False,
         },
     )
@@ -545,6 +547,37 @@ class PublicationBoundaries(unittest.TestCase):
         self.assertEqual(report["delivery_state"], "not_needed")
         self.assertEqual(report["gate_publication_result"], "not_needed")
         self.assertEqual(report["authority"], "shadow-only")
+
+    def test_merge_group_is_artifact_only_and_has_no_pr_delivery_head(self) -> None:
+        base_packet(self.root, semantics="merge_group")
+        # Legacy packets do not establish the current no-post contract.
+        self.assertNotEqual(self.report()["status"], "coherent")
+        path = "review/github-review-skip.json"
+        terminal = "review/terminal_state.json"
+        write_json(self.root, terminal, dict(read_json(self.root, terminal), inline_comments=0,
+                   summary_only_findings=0, substantive_summary_only_findings=0))
+        gate = "review/gate_outcome.json"
+        write_json(self.root, gate, dict(read_json(self.root, gate),
+                   prepared_delivery={"kind": "not_needed", "sha256": hashlib.sha256((self.root / path).read_bytes()).hexdigest()},
+                   code_gate_result="pass", delivery_result="not_needed", delivery_attempt="not_attempted",
+                   delivery_reason="public_value_not_needed"))
+        current = self.report()
+        self.assertEqual(current["status"], "coherent", current["issues"])
+        self.assertIsNone(current["revision"]["pr_head_commit"])
+        self.assertEqual(current["delivery_state"], "not_needed")
+        for item in ["post-result", "post-error", "post-current", "delivery-attempt",
+                     "delivery-revision-binding", "delivery-pending-review-comments",
+                     "delivery-reply-payload", "delivery-submit-review-payload"]:
+            with self.subTest(item=item):
+                artifact = "review/" + item + ".json"
+                write_json(self.root, artifact, read_json(self.root, path))
+                self.assertIn("merge_group_has_no_pr_delivery_head", self.codes(self.report()))
+                (self.root / artifact).unlink()
+        admission = "input/revision-admission.json"
+        original = read_json(self.root, admission)
+        for change in [dict(pr_head_commit=original["reviewed_commit_oid"]), dict(worktree_dirty=True)]:
+            write_json(self.root, admission, dict(original, **change))
+            self.assertNotEqual(self.report()["status"], "coherent")
 
     def test_candidate_head_identity_is_coherent(self) -> None:
         base_packet(self.root, semantics="candidate_head")

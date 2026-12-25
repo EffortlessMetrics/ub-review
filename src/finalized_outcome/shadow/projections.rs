@@ -309,7 +309,7 @@ pub(super) fn delivery(
         marker["schema"] == "ub-review.current_post.v1"
             && marker["revision"] == gate["revision"]
             && marker["prepared_delivery"] == *snapshot
-            && marker["publication_head"] == identity.candidate_head_commit()
+            && marker["publication_head"] == identity.candidate_head_commit()?
             && matches!(name.as_str(), Some("post-result.json" | "post-error.json")),
         "missing or stale current post receipt"
     );
@@ -368,7 +368,7 @@ pub(super) fn delivery(
     );
     Ok(Delivery::Confirmed {
         revision: identity.revision_ref(),
-        pr_head_commit: identity.candidate_head_commit().to_owned(),
+        pr_head_commit: identity.candidate_head_commit()?.to_owned(),
         receipt_sha256: hash,
     })
 }

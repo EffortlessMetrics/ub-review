@@ -356,22 +356,106 @@ fn action_only_projects_verified_current_revision_and_legacy_gate_stays_separate
         .split_once("- name: Verify shadow outcome")
         .context("shadow step")?;
     let (_, script) = rest.split_once("      run: |\n").context("shell")?;
-    let (script, _) = script.split_once("    # ").context("next step")?;
+    let (script, _) = script.split_once("\n    # ").context("next step")?;
     let out = temp.path().join("shadow-output");
-    for (build, head, positive) in [
-        ("success", "HEAD", true),
-        ("failure", "HEAD", false),
-        ("success", "HEAD~1", false),
+    let dir = temp.path();
+    // The first run built into its own checkout. Group admission must
+    // start on a clean copy of the same objects, including untracked files.
+    run(
+        dir,
+        "git",
+        &[
+            "clone",
+            "--local",
+            "--no-hardlinks",
+            "--quiet",
+            "repo",
+            "integration",
+        ],
+    )?;
+    let repo = dir.join("integration");
+    let object = |revision: &str| -> Result<String> {
+        let output = isolated_command("git", &repo)
+            .args(["rev-parse", "--verify", revision])
+            .output()?;
+        assert!(output.status.success());
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    let b = object("HEAD~1")?;
+    let g = object("HEAD")?;
+    let group = dir.join("group");
+    // Keep the full verifier's six diagnostic receipts in the miniature
+    // packet, independent of which optional programs happen to be installed.
+    let tools = "tokmd,cargo-allow,ripr,unsafe-review,ast-grep,actionlint,coverage";
+    let mut config = fs::read_to_string(dir.join("config.toml"))?;
+    for tool in tools.split(',') {
+        config.push_str(&format!(
+            "[tools.{tool}]
+enabled = false
+required = false
+"
+        ));
+    }
+    let group_config = dir.join("group.toml");
+    write_file(&group_config, &config)?;
+    run(
+        dir,
+        BIN,
+        &[
+            "run",
+            "--config",
+            path_str(&group_config)?,
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            &b,
+            "--head",
+            &g,
+            "--merge-group",
+            "--out",
+            path_str(&group)?,
+            "--mode",
+            "intelligent-ci",
+            "--no-github-summary",
+            "--model-mode",
+            "off",
+            "--posting",
+            "artifact-only",
+            "--tools",
+            tools,
+        ],
+    )?;
+    let replay = verify(&group, TASKS, true)?;
+    verify(&group, PACKET, true)?;
+    let result = &replay["finalized_outcome"];
+    assert_eq!(result["revision"]["semantics"], "merge_group");
+    assert_eq!(result["revision"]["reviewed_commit"], g);
+    assert_eq!(result["base_commit"], b);
+    assert_eq!(result.get("pr_head_commit"), Some(&Value::Null));
+    assert_eq!(result["ci_evidence_result"], "pass");
+    // The exact same base, commit and tree are admissible on either side.
+    // A prior candidate pass must never discharge actual group evidence.
+    for (input, build, grouping, base, head, pr, positive) in [
+        (&packet, "success", "false", "HEAD~1", "HEAD", "", true),
+        (&packet, "failure", "false", "HEAD~1", "HEAD", "", false),
+        (&packet, "success", "false", "HEAD~1", "HEAD~1", "", false),
+        (&packet, "success", "true", &b, &g, "", false),
+        (&group, "success", "true", &b, &g, "", true),
+        (&group, "success", "true", &g, &g, "", false),
+        (&group, "success", "true", &b, "HEAD", "", false),
+        (&group, "success", "true", &b, &g, &g, false),
+        (&group, "success", "false", &b, &g, "", false),
     ] {
         let result = isolated_command("bash", temp.path())
             .args(["-c", script])
             .env("PACKET_OUTCOME", build)
             .env("POST_OUTCOME", "skipped")
-            .env("PACKET_PATH", &packet)
-            .env("REPO_ROOT", temp.path().join("repo"))
-            .env("BASE_REF", "HEAD~1")
+            .env("PACKET_PATH", input)
+            .env("REPO_ROOT", &repo)
+            .env("BASE_REF", base)
             .env("REVIEW_REF", head)
-            .env("PR_HEAD", "")
+            .env("PR_HEAD", pr)
+            .env("MERGE_GROUP", grouping)
             .env("TRUSTED_HEAD", "")
             .env("TRUSTED_TREE", "")
             .env("POSTING", "artifact-only")

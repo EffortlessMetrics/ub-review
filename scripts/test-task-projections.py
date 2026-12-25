@@ -1767,7 +1767,7 @@ def current_run(root: Path, expected: tuple, inventory: dict) -> tuple[dict, dic
     outcome = report["finalized_outcome"]
     canonical = frozen_json(root, "input/revision-admission.json")["identity_canonical"]
     semantics, base, head, reviewed = expected
-    check_integration(verifier._canonical_revision_sides(canonical) == (semantics, head, reviewed)
+    check_integration(verifier._canonical_revision_sides(canonical) == (semantics, base, head, reviewed)
                       and outcome["base_commit"] == base and outcome["pr_head_commit"] == head
                       and outcome["revision"] == report["revision"] and outcome["current_post"] is False,
                       "packet does not match declared revision")

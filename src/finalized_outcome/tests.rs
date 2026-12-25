@@ -51,9 +51,11 @@ fn facts(revision: &RevisionIdentity) -> Value {
     })
 }
 
-fn confirmation(revision: &RevisionIdentity) -> Value {
-    json!({"state":"confirmed","revision":revision.revision_ref(),
-        "pr_head_commit":revision.candidate_head_commit(),"receipt_sha256":"f".repeat(64)})
+fn confirmation(revision: &RevisionIdentity) -> Result<Value> {
+    Ok(
+        json!({"state":"confirmed","revision":revision.revision_ref(),
+        "pr_head_commit":revision.candidate_head_commit()?,"receipt_sha256":"f".repeat(64)}),
+    )
 }
 
 fn reduce(revision: &RevisionIdentity, config: &Value, work: &Value) -> Result<Value> {
@@ -103,7 +105,7 @@ fn all_review_ci_delivery_combinations_preserve_frozen_evidence() -> Result<()> 
             work["review"] = json!({"state":"evaluated","policy":"advisory","result":review});
             for delivery in ["not_needed", "prepared", "confirmed", "failed"] {
                 work["delivery"] = if delivery == "confirmed" {
-                    confirmation(&revision)
+                    confirmation(&revision)?
                 } else {
                     json!({"state":delivery})
                 };
@@ -217,11 +219,39 @@ fn stale_or_mismatched_receipts_supply_neither_pass_nor_violation() -> Result<()
 }
 
 #[test]
+fn exact_group_ci_never_authorizes_delivery_to_a_constituent_pr() -> Result<()> {
+    let group = CommitTree::new("group", &"5".repeat(40), &"6".repeat(40))?;
+    let revision = RevisionIdentity::new(
+        CommitTree::new("base", &"1".repeat(40), &"2".repeat(40))?,
+        group.clone(),
+        group.clone(),
+        Some(group),
+        ReviewSemantics::MergeGroup,
+        &"a".repeat(64),
+        &"b".repeat(64),
+    )?;
+    let mut work = facts(&revision);
+    let frozen = reduce(&revision, &policy(), &work)?;
+    assert_eq!(frozen["delivery_result"], "not_needed");
+    assert_eq!(frozen["run_result"], "success");
+    assert!(confirmation(&revision).is_err());
+    for claimed in ["3".repeat(40), "5".repeat(40)] {
+        work["delivery"] = json!({"state":"confirmed","revision":revision.revision_ref(),
+            "pr_head_commit":claimed,"receipt_sha256":"f".repeat(64)});
+        let changed = reduce(&revision, &policy(), &work)?;
+        assert_eq!(changed["ci_inputs_sha256"], frozen["ci_inputs_sha256"]);
+        assert_eq!(changed["delivery_result"], "failed");
+        assert_eq!(changed["run_result"], "delivery_failure");
+    }
+    Ok(())
+}
+
+#[test]
 fn only_the_admitted_merge_and_its_actual_pr_head_can_confirm_delivery() -> Result<()> {
     let revision = identity(true)?;
     let config = policy();
     let mut work = facts(&revision);
-    work["delivery"] = confirmation(&revision);
+    work["delivery"] = confirmation(&revision)?;
     let confirmed = reduce(&revision, &config, &work)?;
     assert_eq!(confirmed["delivery_result"], "confirmed");
     assert_eq!(confirmed["run_result"], "success");
@@ -233,7 +263,7 @@ fn only_the_admitted_merge_and_its_actual_pr_head_can_confirm_delivery() -> Resu
         ),
         ("receipt_sha256", json!("not-a-digest")),
     ] {
-        work["delivery"] = confirmation(&revision);
+        work["delivery"] = confirmation(&revision)?;
         work["delivery"][key] = value;
         let failed = reduce(&revision, &config, &work)?;
         assert_eq!(failed["delivery_result"], "failed");
@@ -317,7 +347,7 @@ fn incomplete_malformed_or_injected_inputs_fail_closed() -> Result<()> {
     let revision = identity(false)?;
     let config = policy();
     let mut work = facts(&revision);
-    work["delivery"] = confirmation(&revision);
+    work["delivery"] = confirmation(&revision)?;
     for field in [
         "schema", "revision", "required", "review", "delivery", "health",
     ] {

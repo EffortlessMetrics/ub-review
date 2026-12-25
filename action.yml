@@ -97,6 +97,10 @@ inputs:
     description: 'Pull-request head SHA from hosted event metadata (github.event.pull_request.head.sha). Required to admit a GitHub-style synthetic merge checkout as merge_result; without it a two-parent reviewed checkout fails admission instead of being relabeled.'
     default: ''
     required: false
+  merge-group:
+    description: 'Review actual integration B/G with explicit merge-group semantics. B and G must be exact commits and B an ancestor of G. This does not establish queue membership or PR delivery authority.'
+    default: 'false'
+    required: false
   trusted-base-tree:
     description: 'Trusted-base admission tree SHA for the clean base-owned root. Requires trusted-head-sha, trusted-changed-files, and trusted-diff-patch.'
     default: ''
@@ -713,6 +717,7 @@ runs:
         UB_REVIEW_OPENCODE_API_URL: ${{ inputs['opencode-api-url'] }}
         UB_REVIEW_GITHUB_EVENT_ACTION: ${{ github.event.action }}
         UB_REVIEW_PR_HEAD_SHA: ${{ inputs['pr-head-sha'] }}
+        UB_REVIEW_MERGE_GROUP: ${{ inputs['merge-group'] }}
         UB_REVIEW_ACTION_GITHUB_TOKEN: ${{ inputs['github-token'] }}
         UB_REVIEW_ACTION_TRUSTED_BASE_TREE: ${{ inputs['trusted-base-tree'] }}
         UB_REVIEW_ACTION_TRUSTED_HEAD_SHA: ${{ inputs['trusted-head-sha'] }}
@@ -924,6 +929,7 @@ runs:
         BASE_REF: ${{ inputs.base }}
         REVIEW_REF: ${{ inputs.head }}
         PR_HEAD: ${{ inputs['pr-head-sha'] }}
+        MERGE_GROUP: ${{ inputs['merge-group'] }}
         TRUSTED_HEAD: ${{ inputs['trusted-head-sha'] }}
         TRUSTED_TREE: ${{ inputs['trusted-base-tree'] }}
         POSTING: ${{ inputs.posting }}
@@ -933,7 +939,18 @@ runs:
         shadow_results() {
           [[ "$PACKET_OUTCOME" == success ]] || return 1
           local base reviewed tree
-          if [[ -n "$TRUSTED_HEAD" ]]; then
+          local -a semantics=()
+          if [[ "$MERGE_GROUP" == true ]]; then
+            [[ -z "$PR_HEAD" && -z "$TRUSTED_HEAD" && -z "$TRUSTED_TREE" ]] || return 1
+            # Group admission rejects symbolic labels. Keep the event's
+            # exact B/G and select group semantics outside the packet.
+            base="$BASE_REF"
+            reviewed="$REVIEW_REF"
+            [[ "$(git -C "$REPO_ROOT" --no-replace-objects rev-parse --verify 'HEAD^{commit}')" == "$reviewed" ]] || return 1
+            semantics=(--expected-merge-group)
+          elif [[ "$MERGE_GROUP" != false ]]; then
+            return 1
+          elif [[ -n "$TRUSTED_HEAD" ]]; then
             base="$(git -C "$REPO_ROOT" rev-parse --verify 'HEAD^{commit}')" || return 1
             tree="$(git -C "$REPO_ROOT" rev-parse --verify 'HEAD^{tree}')" || return 1
             [[ "$tree" == "$TRUSTED_TREE" ]] || return 1
@@ -943,7 +960,7 @@ runs:
             reviewed="$(git -C "$REPO_ROOT" rev-parse --verify --end-of-options "${REVIEW_REF}^{commit}")" || return 1
           fi
           python3 -I -B "$GITHUB_ACTION_PATH/scripts/reconcile-task-projections.py" \
-            --require-finalized-outcome --action-outputs --expected-base "$base" \
+            --require-finalized-outcome --action-outputs "${semantics[@]}" --expected-base "$base" \
             --expected-reviewed "$reviewed" --expected-pr-head "$PR_HEAD" \
             --expected-posting "$POSTING" --post-outcome "$POST_OUTCOME" \
             --expected-model-mode "$MODEL_MODE" -- "$PACKET_PATH"

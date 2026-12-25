@@ -271,3 +271,30 @@ reducer joins, bounded report contract, and parity corpus into Rust before the
 current policy review date. Its exit condition includes a retained-packet
 parity window and deletion of `scripts/reconcile-task-projections.py` and
 `scripts/test-task-projections.py`; policy expiry is not an implicit migration.
+
+## Check an integration group (#1465)
+
+A group has an exact event base `B` and integration commit `G`. Its reviewed
+commit, head and merge fields all identify `G`. There is no PR delivery
+head. A successful candidate packet for the same Git objects still belongs
+to the candidate. Take the two commits from the native event.
+
+For a retained model-off, artifact-only run, check both readers offline.
+
+```sh
+python3 -I -B scripts/verify-bun-review-artifacts.py \
+  --expected-repo-kind ub-review --expected-review-profile ub-review-self \
+  --expected-merge-group "$B" "$G" --require-finalized-outcome "$packet"
+python3 -I -B scripts/reconcile-task-projections.py \
+  --require-finalized-outcome --action-outputs --expected-merge-group \
+  --expected-base "$B" --expected-reviewed "$G" \
+  --expected-posting artifact-only --post-outcome skipped \
+  --expected-model-mode off -- "$packet"
+```
+
+The Action selects the group from its input before reading the packet.
+An absent PR head alone does not select a group. Either source mismatch
+withholds the verified output. A matching receipt can still describe a
+failed or incomplete run. Read `shadow-ci-evidence-result` separately.
+The shadow check never supplies queue membership, current run selection,
+independent baseline proof, PR publication or landing authority.
