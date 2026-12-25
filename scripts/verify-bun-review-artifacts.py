@@ -9724,13 +9724,17 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
         return read(path, value)
 
     inputs = []
+    production = set()
+    transplanted = set()
     for command in commands:
         base_side = command["side"] == "base-plus-tests"
         directory = f"proof/{receipt['id']}/{command['side']}/"
         record = obj(bound(directory + "cargo-test-inputs.json", command, "cargo_test_inputs_sha256"))
         expected_keys = {"inputs", "target"} | ({"selection_sha256"} if base_side else set())
         if record.get("inputs") is not None:
-            expected_keys.update(("stdout_sha256", "stderr_sha256", "tree"))
+            expected_keys.update(("stdout_sha256", "stderr_sha256", "tree", "production_inputs"))
+            if base_side:
+                expected_keys.add("transplanted_paths")
         if set(record) != expected_keys or record["target"] != target:
             fail("wrong cargo comparison input target or shape")
         values = record["inputs"]
@@ -9755,7 +9759,12 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                 fail("cargo executable does not match selected test")
             if not isinstance(values, dict) or target not in values:
                 fail("cargo comparison omits the selected test")
-            for path, oid in values.items():
+            compiled = record["production_inputs"]
+            if (not isinstance(compiled, dict) or not compiled
+                    or not any(path.startswith("src/") and path.endswith(".rs") for path in compiled)):
+                fail("missing cargo production inputs")
+            production.update(compiled)
+            for path, oid in (*values.items(), *compiled.items()):
                 if (any(part in ("", ".", "..", ".git") for part in path.split("/"))
                         or "\\" in path or "\x00" in path or not isinstance(oid, str)
                         or not re.fullmatch("[0-9a-f]+", oid) or len(oid) != len(tree) or not oid.strip("0")):
@@ -9780,6 +9789,15 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
             selected = any(row.get("path") == target and row.get("mode") == "whole-file" for row in files)
             if reviewed_tree is not None and selected != changed:
                 fail("cargo comparison does not select the changed integration root")
+            if values is not None:
+                applied = record["transplanted_paths"]
+                expected = [row.get("path") for row in files if row.get("mode") != "excluded"]
+                if (not isinstance(applied, list) or not all(isinstance(p, str) for p in expected)
+                        or len(set(expected)) != len(expected) or applied != sorted(expected)
+                        or any(not p or any(part in ("", ".", "..", ".git") for part in p.split("/"))
+                               or "\\" in p or "\x00" in p for p in applied)):
+                    fail("unaccounted cargo test transplant")
+                transplanted.update(applied)
             patch_path = directory + "base-plus-tests.patch"
             if "patch_sha256" in selection:
                 if not bound(patch_path, selection, "patch_sha256"):
@@ -9788,7 +9806,9 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                   or (read_extra(patch_path) is not None if read_extra else
                       (root / patch_path).exists() or (root / patch_path).is_symlink())):
                 fail("missing or unexpected cargo comparison patch")
-    return (inputs[0] is not None and inputs[0] == inputs[1]
+    # A fixture imported by the library or binary is production code, even
+    # if the other revision no longer includes it or the harness is unchanged.
+    return (inputs[0] is not None and inputs[0] == inputs[1] and production.isdisjoint(transplanted)
             and all({harness for harness, _ in side} == {target} for side in cases))
 
 
@@ -12181,11 +12201,30 @@ def self_test_cargo_comparison_bindings(root: pathlib.Path, receipt: dict) -> No
                 row["selection_sha256"] = anchor
             if values is not None:
                 row["tree"] = ("d" if directory == head else "e") * 40
+                row["production_inputs"] = {"src/lib.rs": "2" * 40}
+                if directory == base:
+                    row["transplanted_paths"] = sorted(
+                        f["path"] for f in decision["files"] if f["mode"] != "excluded")
                 for name in ("stdout", "stderr"):
                     row[name + "_sha256"] = hashlib.sha256((directory / (name + ".txt")).read_bytes()).hexdigest()
             command["cargo_test_inputs_sha256"] = write(directory / "cargo-test-inputs.json", row)
 
     original = {target: "1" * 40, "src/limit.rs": "2" * 40}
+    for index, directory in enumerate((head, base)):
+        bind(original, original)
+        path = directory / "cargo-test-inputs.json"
+        value = json.loads(path.read_bytes())
+        value["production_inputs"][target] = original[target]
+        commands[index]["cargo_test_inputs_sha256"] = write(path, value)
+        require_proof_receipt_schema(root, missing)
+        expect_self_test_failure("production fixture in patch", "matching completed cases", check)
+        del value["production_inputs"]
+        commands[index]["cargo_test_inputs_sha256"] = write(path, value)
+        expect_self_test_failure("missing production evidence", "target or shape", check)
+    bind(original, original)
+    path = base / "cargo-test-inputs.json"
+    commands[1]["cargo_test_inputs_sha256"] = write(path, dict(json.loads(path.read_bytes()), transplanted_paths=[]))
+    expect_self_test_failure("omitted transplant", "unaccounted cargo test transplant", check)
     bind(original, original)
     check()
     for command in commands:

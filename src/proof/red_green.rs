@@ -1074,30 +1074,50 @@ mod tests {
 
     #[test]
     fn explicit_cargo_integration_runs_the_changed_test_on_unmodified_base_code() -> Result<()> {
-        compare_integration_test(false, false, false)
+        compare_integration_test(IntegrationCase::Repair)
     }
 
     #[test]
     fn changed_external_expectation_cannot_turn_a_failure_into_a_repair() -> Result<()> {
-        compare_integration_test(true, false, false)
+        compare_integration_test(IntegrationCase::External)
     }
 
     #[test]
     fn updating_the_fixture_and_index_after_compilation_cannot_prove_a_repair() -> Result<()> {
-        compare_integration_test(true, true, false)
+        compare_integration_test(IntegrationCase::Refresh)
     }
 
     #[test]
     fn ordinary_package_command_compares_the_compiler_inputs_on_the_admitted_base() -> Result<()> {
-        compare_integration_test(true, false, true)
+        compare_integration_test(IntegrationCase::Package)
     }
 
-    fn compare_integration_test(external: bool, refresh: bool, package: bool) -> Result<()> {
+    #[test]
+    fn fixture_used_by_base_library_cannot_be_transplanted_as_a_test_change() -> Result<()> {
+        compare_integration_test(IntegrationCase::ProductionFixture)
+    }
+
+    enum IntegrationCase {
+        Repair,
+        External,
+        Refresh,
+        Package,
+        ProductionFixture,
+    }
+
+    fn compare_integration_test(case: IntegrationCase) -> Result<()> {
+        let external = matches!(
+            case,
+            IntegrationCase::External | IntegrationCase::Refresh | IntegrationCase::Package
+        );
+        let refresh = matches!(case, IntegrationCase::Refresh);
+        let package = matches!(case, IntegrationCase::Package);
+        let shared = matches!(case, IntegrationCase::ProductionFixture);
         let repo = tempfile::tempdir()?;
         let root = repo.path();
         let out = tempfile::tempdir()?;
-        // Same outcome pair. Only the first case changes production code.
-        // In the second a conditional module changes the expected input.
+        // Same process outcomes. A changed expectation or a production
+        // dependency hidden in the test tree can manufacture a failing base.
         same_file_fix_and_test_repo(root)?;
         let commit = |message: &str| -> Result<String> {
             run_test_command(root, "git", &["add", "-A"])?;
@@ -1122,6 +1142,20 @@ mod tests {
                 root.join("src/test_support.rs"),
                 "pub const LIMIT: u8 = 9;\n",
             )?;
+        }
+        if shared {
+            // Both commits return high for 10. Only the accidental transplant
+            // of the new threshold (10) into the old comparison (>) is red.
+            fs::create_dir_all(root.join("tests/common"))?;
+            fs::write(
+                root.join("tests/common/mod.rs"),
+                "pub const LIMIT: u8 = 9;\n",
+            )?;
+            let source = format!(
+                "#[path = \"../tests/common/mod.rs\"] mod shared;\n{}",
+                BASE_SOURCE.replace("value > 10", "value > shared::LIMIT")
+            );
+            fs::write(root.join("src/lib.rs"), source)?;
         }
         let base = commit("package")?;
         fs::create_dir_all(root.join("tests/common"))?;
@@ -1284,6 +1318,15 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
             return Ok(());
         }
         assert_eq!(inputs[0], inputs[1]);
+        if shared {
+            assert_eq!(receipt.result, "test_execution_unproven", "{receipt:?}");
+            assert!(
+                receipt
+                    .reason
+                    .contains("production input tests/common/mod.rs")
+            );
+            return Ok(());
+        }
         assert_eq!(receipt.result, "discriminating", "{receipt:?}");
         let patch = fs::read_to_string(out.path().join("proof/base-plus-tests.patch"))?;
         assert!(patch.contains("tests/boundary.rs") && patch.contains("tests/common/mod.rs"));

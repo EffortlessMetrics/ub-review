@@ -2,7 +2,7 @@
 //! harness. A module path, cfg_attr or include macro can reach outside
 //! tests/. A different helper or expected value is not a regression.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -10,7 +10,16 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::git_text_owned;
 
-pub(super) type Inputs = BTreeMap<String, String>;
+mod production;
+
+type Inputs = BTreeMap<String, String>;
+
+#[derive(Clone)]
+pub(super) struct Observed {
+    harness: Inputs,
+    production: Inputs,
+    transplant: BTreeSet<String>,
+}
 
 fn regular_path(root: &Path, path: &str) -> Result<PathBuf> {
     let mut relative = PathBuf::new();
@@ -171,11 +180,9 @@ fn read_stream(path: &Path) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 
-fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<Inputs> {
-    let root = root.canonicalize()?;
-    let dep = dep_file(&root, target, diagnostics)?;
+fn rule(dep: &Path) -> Result<String> {
     ensure!(dep.metadata()?.len() <= 1024 * 1024, "large Cargo dep-info");
-    let info = fs::read_to_string(&dep)?;
+    let info = fs::read_to_string(dep)?;
     let sources = info
         .lines()
         .next()
@@ -186,6 +193,13 @@ fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<I
         !sources.contains(['\\', '\t', '\r']),
         "unsupported Cargo dep-info escape"
     );
+    Ok(sources.to_owned())
+}
+
+fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<Inputs> {
+    let root = root.canonicalize()?;
+    let dep = dep_file(&root, target, diagnostics)?;
+    let sources = rule(&dep)?;
     let mut inputs = Inputs::new();
     for item in sources.split(' ') {
         let path = regular_path(&root, item)?
@@ -198,11 +212,16 @@ fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<I
         inputs.contains_key(target),
         "missing integration root in Cargo dep-info"
     );
+    verify_blobs(&root, tree, &mut inputs)?;
+    Ok(inputs)
+}
+
+fn verify_blobs(root: &Path, tree: &str, inputs: &mut Inputs) -> Result<()> {
     let names: Vec<_> = inputs.keys().cloned().collect();
     for chunk in names.chunks(64) {
         let mut hash = vec!["hash-object", "--no-filters", "--"];
         hash.extend(chunk.iter().map(String::as_str));
-        let objects = git_text_owned(&root, &hash)?;
+        let objects = git_text_owned(root, &hash)?;
         ensure!(
             objects.lines().count() == chunk.len(),
             "missing Cargo input digest"
@@ -212,7 +231,7 @@ fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<I
         }
         let mut show = vec!["--literal-pathspecs", "ls-tree", "-z", tree, "--"];
         show.extend(chunk.iter().map(String::as_str));
-        let listed = git_text_owned(&root, &show)?;
+        let listed = git_text_owned(root, &show)?;
         let mut count = 0;
         for record in listed.split_terminator('\0') {
             let (info, path) = record
@@ -228,7 +247,7 @@ fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<I
         }
         ensure!(count == chunk.len(), "uncommitted Cargo input");
     }
-    Ok(inputs)
+    Ok(())
 }
 
 /// Capture only repo-relative paths and blob IDs. The raw dep-info can
@@ -240,35 +259,57 @@ pub(super) fn capture(
     tree: Option<&str>,
     base: bool,
     digest: &mut Option<String>,
-) -> Result<Inputs> {
+) -> Result<Observed> {
     let mut record = serde_json::json!({"target":target,"inputs":null});
-    let result = (|| -> Result<Inputs> {
+    let selection = if base {
+        let bytes = fs::read(stderr.with_file_name("base-plus-tests-selection.json"))
+            .context("read Cargo base-plus-tests selection")?;
+        record["selection_sha256"] = crate::sha256_hex(&bytes).into();
+        Some(bytes)
+    } else {
+        None
+    };
+    let result = (|| -> Result<Observed> {
         let tree = tree.context("pre-command tree unavailable")?;
         let diagnostic_bytes = read_stream(stderr)?;
         let stdout_bytes = read_stream(&stderr.with_file_name("stdout.txt"))?;
-        let inputs = collect(root, target, std::str::from_utf8(&diagnostic_bytes)?, tree)?;
-        record["inputs"] = serde_json::to_value(&inputs)?;
+        let harness = collect(root, target, std::str::from_utf8(&diagnostic_bytes)?, tree)?;
+        let production = production::collect(root, tree)?;
+        let transplant = if let Some(selection) = &selection {
+            let actual = production::transplant(root, tree, selection)?;
+            record["transplanted_paths"] = serde_json::to_value(&actual)?;
+            actual
+        } else {
+            BTreeSet::new()
+        };
+        record["inputs"] = serde_json::to_value(&harness)?;
+        record["production_inputs"] = serde_json::to_value(&production)?;
         record["tree"] = tree.into();
         record["stdout_sha256"] = crate::sha256_hex(&stdout_bytes).into();
         record["stderr_sha256"] = crate::sha256_hex(&diagnostic_bytes).into();
-        Ok(inputs)
+        Ok(Observed {
+            harness,
+            production,
+            transplant,
+        })
     })();
-    if base {
-        let selection = fs::read(stderr.with_file_name("base-plus-tests-selection.json"))
-            .context("read Cargo base-plus-tests selection")?;
-        record["selection_sha256"] = crate::sha256_hex(&selection).into();
-    }
     let bytes = serde_json::to_vec_pretty(&record)?;
     fs::write(stderr.with_file_name("cargo-test-inputs.json"), &bytes)?;
     *digest = Some(crate::sha256_hex(&bytes));
     result
 }
 
-pub(super) fn check(head: Result<Inputs>, base: Option<Result<Inputs>>) -> Result<()> {
+pub(super) fn check(head: Result<Observed>, base: Option<Result<Observed>>) -> Result<()> {
     let head = head.context("head integration inputs unavailable")?;
     let base = base.context("base integration evidence missing")??;
-    for path in head.keys().chain(base.keys()) {
-        if base.get(path) != head.get(path) {
+    for path in &base.transplant {
+        ensure!(
+            !head.production.contains_key(path) && !base.production.contains_key(path),
+            "test transplant changes Cargo production input {path}"
+        );
+    }
+    for path in head.harness.keys().chain(base.harness.keys()) {
+        if base.harness.get(path) != head.harness.get(path) {
             bail!("Cargo integration input {path} differs between head and base plus tests");
         }
     }
@@ -279,11 +320,12 @@ pub(super) fn check(head: Result<Inputs>, base: Option<Result<Inputs>>) -> Resul
 mod tests {
     use super::*;
 
-    fn capture(root: &Path, target: &str, stderr: &Path, head: Option<&str>) -> Result<Inputs> {
+    fn capture(root: &Path, target: &str, stderr: &Path, head: Option<&str>) -> Result<Observed> {
         let mut digest = None;
         let selection = stderr.with_file_name("base-plus-tests-selection.json");
-        fs::write(&selection, b"{}")?;
         let staged = snapshot(root, None);
+        let data = serde_json::to_vec(&serde_json::json!({"base": staged, "files": []}))?;
+        fs::write(&selection, &data)?;
         let result = super::capture(
             root,
             target,
@@ -296,7 +338,7 @@ mod tests {
         assert_eq!(digest, Some(crate::sha256_hex(&bytes)));
         if head.is_none() {
             let record: serde_json::Value = serde_json::from_slice(&bytes)?;
-            assert_eq!(record["selection_sha256"], crate::sha256_hex(b"{}"));
+            assert_eq!(record["selection_sha256"], crate::sha256_hex(&data));
         }
         result
     }
@@ -379,7 +421,14 @@ mod tests {
             fs::write(root.join(path), path)?;
         }
         git_text_owned(&root, &["init", "-q"])?;
-        git_text_owned(&root, &["add", "tests", "docs", "src"])?;
+        let production_dep = root.join("target/debug/deps/example-0123456789abcdef.d");
+        fs::write(root.join("Cargo.toml"), "[package]\nname='example'\n")?;
+        fs::write(root.join("src/lib.rs"), "mod helper;")?;
+        fs::write(
+            &production_dep,
+            format!("{}: src/lib.rs\n", production_dep.display()),
+        )?;
+        git_text_owned(&root, &["add", "tests", "docs", "src", "Cargo.toml"])?;
         let tree = git_text_owned(&root, &["write-tree"])?;
         let tree = Some(tree.trim());
         let set_rule = |inputs: &str| {
@@ -395,13 +444,35 @@ mod tests {
         ))?;
         let head = capture(&root, target, &stderr, tree)?;
         assert_eq!(
-            head.keys().map(String::as_str).collect::<Vec<_>>(),
+            head.harness.keys().map(String::as_str).collect::<Vec<_>>(),
             ["docs/limit.txt", "src/helper.rs", target]
         );
         let recorded = fs::read_to_string(out.path().join("cargo-test-inputs.json"))?;
         assert!(!recorded.contains("private") && !recorded.contains(&*root.to_string_lossy()));
         let record: serde_json::Value = serde_json::from_str(&recorded)?;
-        assert_eq!(record["inputs"], serde_json::to_value(&head)?);
+        assert_eq!(record["inputs"], serde_json::to_value(&head.harness)?);
+        assert_eq!(
+            record["production_inputs"],
+            serde_json::to_value(&head.production)?
+        );
+        let mut patched = head.clone();
+        patched.transplant.insert("tests/unrelated.rs".to_owned());
+        let mut production = head.clone();
+        production
+            .production
+            .insert("tests/unrelated.rs".to_owned(), "blob".to_owned());
+        assert!(check(Ok(production), Some(Ok(patched.clone()))).is_err());
+        check(Ok(head.clone()), Some(Ok(patched.clone())))?;
+        patched
+            .production
+            .insert("tests/unrelated.rs".to_owned(), "blob".to_owned());
+        assert!(check(Ok(head.clone()), Some(Ok(patched))).is_err());
+        fs::remove_file(&production_dep)?;
+        assert!(capture(&root, target, &stderr, tree).is_err());
+        fs::write(
+            &production_dep,
+            format!("{}: src/lib.rs\n", production_dep.display()),
+        )?;
         check(Ok(head.clone()), Some(Ok(head.clone())))?;
         fs::write(root.join("src/helper.rs"), "other")?;
         assert!(capture(&root, target, &stderr, tree).is_err());
