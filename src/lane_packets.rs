@@ -1327,6 +1327,25 @@ mod tests {
         Ok(())
     }
 
+    // A nested test report on the parent process's stdout would be
+    // indistinguishable from another Cargo harness to receipt readers.
+    // Capture the child locally and also rule out a stale, zero-test filter.
+    fn verify_probe(output: &std::process::Output, name: &str) -> Result<()> {
+        let stdout = std::str::from_utf8(&output.stdout)?;
+        let passed = format!("test {name} ... ok");
+        ensure!(
+            output.status.success()
+                && stdout.lines().any(|line| line == "running 1 test")
+                && stdout.lines().any(|line| line == passed)
+                && stdout
+                    .lines()
+                    .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; ")),
+            "probe {name} did not pass exactly once: {}",
+            output.status
+        );
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn sensor_environment_preserves_native_bytes_without_panicking() -> Result<()> {
@@ -1359,23 +1378,16 @@ mod tests {
                 OsString::from_vec(vec![b'C', 0xff]),
             ),
         ] {
+            let name = "lane_packets::tests::fake_sensor_native_environment_child";
             let output = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "lane_packets::tests::fake_sensor_native_environment_child",
-                    "--nocapture",
-                ])
+                .args(["--exact", name, "--nocapture"])
                 .env_clear()
+                .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
                 .env("UB_REVIEW_NATIVE_ENV_CHILD", "1")
                 .env("LANG", lang)
                 .env(key, value)
                 .output()?;
-            ensure!(
-                output.status.success(),
-                "{label} failed: {} {}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            verify_probe(&output, name).with_context(|| format!("{label} probe"))?;
         }
         Ok(())
     }
@@ -1416,22 +1428,17 @@ mod tests {
     #[test]
     fn sensor_environment_excludes_credentials_and_keeps_execution_metadata() -> Result<()> {
         let exe = std::env::current_exe()?;
-        let status = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg("lane_packets::tests::fake_sensor_cannot_read_actual_parent_credentials")
-            .arg("--nocapture")
+        let name = "lane_packets::tests::fake_sensor_cannot_read_actual_parent_credentials";
+        let output = std::process::Command::new(exe)
+            .args(["--exact", name, "--nocapture"])
             .env("UB_REVIEW_ENV_PROBE_CHILD", "1")
             .env("UB_REVIEW_MINIMAX_API_KEY", "sentinel-minimax")
             .env("UB_REVIEW_GITHUB_TOKEN", "sentinel-github")
             .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "sentinel-oidc")
             .env("ACTIONS_RUNTIME_TOKEN", "sentinel-runner")
             .env("PATH", "sentinel-path")
-            .status()?;
-        ensure!(
-            status.success(),
-            "actual-parent probe process failed: {status}"
-        );
-        Ok(())
+            .output()?;
+        verify_probe(&output, name)
     }
 
     #[test]
@@ -1478,10 +1485,9 @@ mod tests {
     #[test]
     fn proof_environment_excludes_credentials_and_keeps_toolchain_metadata() -> Result<()> {
         let exe = std::env::current_exe()?;
-        let status = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg("lane_packets::tests::fake_proof_cannot_read_actual_parent_credentials")
-            .arg("--nocapture")
+        let name = "lane_packets::tests::fake_proof_cannot_read_actual_parent_credentials";
+        let output = std::process::Command::new(exe)
+            .args(["--exact", name, "--nocapture"])
             .env("UB_REVIEW_PROOF_ENV_PROBE_CHILD", "1")
             // Sensors can launch Cargo without any home variables. Exercise
             // both an explicit path and a derived path in the probe itself.
@@ -1496,12 +1502,8 @@ mod tests {
             .env("GH_TOKEN", "sentinel-gh-token")
             .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "sentinel-oidc")
             .env("ACTIONS_RUNTIME_TOKEN", "sentinel-runner")
-            .status()?;
-        ensure!(
-            status.success(),
-            "actual-parent proof probe process failed: {status}"
-        );
-        Ok(())
+            .output()?;
+        verify_probe(&output, name)
     }
 
     #[test]

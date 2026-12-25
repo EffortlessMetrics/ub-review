@@ -9899,7 +9899,40 @@ def cargo_test_cases(root: pathlib.Path, command: dict) -> set[tuple[str, str]]:
                                   command["status"] == "passed")
 
 
-def cargo_cases_in_streams(stdout: bytes, stderr: bytes, argv: list[str], passing: bool) -> set[tuple[str, str]]:
+def workspace_sensor_harnesses(diagnostics: str) -> list[str]:
+    """Separate package-relative unit labels for a single marked workspace run."""
+    targets = []
+    paths = set()
+    for line in diagnostics.replace("\\", "/").split("\n"):
+        line = line.lstrip()
+        if line.startswith("Doc-tests "):
+            return []
+        if not line.startswith("Running "):
+            continue
+        label, sep, binary = line[8:-1].rpartition(" (")
+        if (not line.endswith(")") or not sep or not label.strip() or "\0" in line
+                or not binary or binary in paths):
+            return []
+        paths.add(binary)
+        targets.append((label, binary))
+    counts = Counter(label for label, _ in targets)
+    parents = {}
+    labels = []
+    for label, binary in targets:
+        if counts[label] > 1:
+            match = re.fullmatch(r"(.*/debug/deps)/([A-Za-z0-9_]+)-[0-9a-f]{16}(?:\.exe)?", binary)
+            if (not label.startswith("unittests ") or not label.endswith(".rs")
+                    or not match or ".." in match[1].split("/")
+                    or parents.setdefault(label, match[1]) != match[1]):
+                return []
+            label += "\0" + match[2]
+        labels.append(label)
+    return labels
+
+
+def cargo_cases_in_streams(
+    stdout: bytes, stderr: bytes, argv: list[str], passing: bool, *, workspace_sensor: bool = False,
+) -> set[tuple[str, str]]:
     """Apply the same independent case oracle to bounded sensor and proof streams."""
     try:
         output = stdout.decode("utf-8").replace("\r\n", "\n")
@@ -9909,14 +9942,19 @@ def cargo_cases_in_streams(stdout: bytes, stderr: bytes, argv: list[str], passin
     requested = cargo_test_filter(argv)
     exact = "--exact" in argv
     targets = []
-    for line in diagnostics.split("\n"):
-        line = line.lstrip()
-        if line.startswith("Running ") and line.endswith(")"):
-            label, sep, _ = line[8:-1].rpartition(" (")
-            if sep and label.strip():
-                targets.append(label)
-        elif line.startswith("Doc-tests "):
-            targets.append(line)
+    if workspace_sensor:
+        if argv != ["cargo", "test", "--workspace", "--all-targets", "--locked"]:
+            return set()
+        targets = workspace_sensor_harnesses(diagnostics)
+    else:
+        for line in diagnostics.split("\n"):
+            line = line.lstrip()
+            if line.startswith("Running ") and line.endswith(")"):
+                label, sep, _ = line[8:-1].rpartition(" (")
+                if sep and label.strip():
+                    targets.append(label)
+            elif line.startswith("Doc-tests "):
+                targets.append(line)
     if len(set(targets)) != len(targets):
         return set()
     harness = iter(targets)

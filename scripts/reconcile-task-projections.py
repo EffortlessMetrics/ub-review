@@ -1749,9 +1749,12 @@ class Finalization:
         stdout = self.raw(f"sensors/{name}/stdout.txt")
         stderr = self.raw(f"sensors/{name}/stderr.txt")
         verdict, threshold = "satisfied", None
-        if name == "cargo-test" and not verifier_module().cargo_cases_in_streams(
-                stdout, stderr, command.split(), success):
-            return "invalid_receipt" if success else "runner_unavailable"
+        if name == "cargo-test":
+            marked = "cargo_harness_identity" in status
+            if ((marked and status["cargo_harness_identity"] != "ub-review.cargo_workspace_harnesses.v1")
+                    or not verifier_module().cargo_cases_in_streams(
+                        stdout, stderr, command.split(), success, workspace_sensor=marked)):
+                return "invalid_receipt" if success else "runner_unavailable"
         if success and name in ("cargo-check", "cargo-clippy", "cargo-doc") and not cargo_built(stderr):
             return "invalid_receipt"
         if not success:

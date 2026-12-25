@@ -804,3 +804,124 @@ required = false
     verify(&out, TASKS, false)?;
     Ok(())
 }
+
+#[test]
+fn distinct_workspace_binaries_can_run_the_same_unit_case() -> Result<()> {
+    use super::FixtureCommandExt;
+
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"alpha\", \"beta\"]\nresolver = \"2\"\n",
+    )?;
+    for name in ["alpha", "beta"] {
+        let package = repo.join(name);
+        write_file(
+            &package.join("Cargo.toml"),
+            &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )?;
+        write_file(
+            &package.join("src/main.rs"),
+            "fn main() {}\n#[test]\nfn shared() { assert_eq!(1, 1); }\n",
+        )?;
+    }
+    run(&repo, "cargo", &["generate-lockfile", "--offline"])?;
+    init_minimal_repo(&repo)?;
+    let config = dir.join("profile.toml");
+    let inventory = "tokmd,cargo-allow,ripr,unsafe-review,ast-grep,actionlint,coverage";
+    let mut profile = r#"profile = "gh-runner"
+[repo]
+kind = "rust"
+ledger = ""
+[tools.cargo-test]
+enabled = true
+required = true
+default = "always"
+"#
+    .to_owned();
+    for name in inventory.split(',') {
+        profile.push_str(&format!(
+            "\n[tools.{name}]\nenabled = false\nrequired = false\n"
+        ));
+    }
+    write_file(&config, &profile)?;
+    // Resolve the test's real toolchain without giving sensors a home directory.
+    let toolchain = Path::new(env!("CARGO")).parent().context("toolchain")?;
+    let path = std::env::var_os("PATH").context("PATH")?;
+    let tools = std::env::join_paths(
+        std::iter::once(toolchain.to_owned()).chain(std::env::split_paths(&path)),
+    )?;
+    for (value, expected, result) in [("2", "pass", "satisfied"), ("3", "fail", "violation")] {
+        write_file(
+            &repo.join("beta/src/main.rs"),
+            &format!("fn main() {{}}\n#[test]\nfn shared() {{ assert_eq!(1 + 1, {value}); }}\n"),
+        )?;
+        run(&repo, "git", &["add", "beta"])?;
+        run(&repo, "git", &["commit", "-m", "check the sum"])?;
+        let packet = dir.join(expected);
+        let output = isolated_command(BIN, dir)
+            .env("PATH", &tools)
+            .args([
+                "run",
+                "--root",
+                path_str(&repo)?,
+                "--config",
+                path_str(&config)?,
+                "--base",
+                "HEAD~1",
+                "--head",
+                "HEAD",
+                "--out",
+                path_str(&packet)?,
+                "--mode",
+                "intelligent-ci",
+                "--model-mode",
+                "off",
+                "--posting",
+                "artifact-only",
+                "--no-github-summary",
+                "--fail-on-gate",
+                "false",
+                "--tools",
+                &format!("{inventory},cargo-test"),
+            ])
+            .fixture_output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let sensor = packet.join("sensors/cargo-test");
+        let stderr = fs::read_to_string(sensor.join("stderr.txt"))?.replace('\\', "/");
+        assert_eq!(
+            stderr.matches("Running unittests src/main.rs").count(),
+            2,
+            "{} {stderr}",
+            read_json(&sensor.join("ub-review-sensor-status.json"))?
+        );
+        for name in ["alpha", "beta"] {
+            assert!(stderr.contains(&format!("debug/deps/{name}-")), "{stderr}");
+        }
+        let stdout = fs::read_to_string(sensor.join("stdout.txt"))?;
+        assert_eq!(stdout.matches("test shared ... ").count(), 2, "{stdout}");
+        let outcome = read_json(&packet.join(OUTCOME))?;
+        assert_eq!(
+            outcome["ci_evidence_result"], expected,
+            "{}",
+            outcome["obligations"]
+        );
+        assert_eq!(
+            outcome["obligations"],
+            json!([{"id":"sensor:cargo-test", "result":result}])
+        );
+        assert_eq!(outcome["review_availability"], "disabled");
+        for script in [TASKS, PACKET] {
+            verify(&packet, script, true)?;
+        }
+    }
+    Ok(())
+}

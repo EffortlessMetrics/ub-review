@@ -1157,6 +1157,10 @@ fn first_non_empty_line_from_file(path: &Path) -> Option<String> {
         .map(|line| line.chars().take(160).collect())
 }
 
+// The marked sensor may disambiguate unit labels within this single
+// workspace run. An unmarked historical receipt retains its old meaning.
+pub(crate) const CARGO_WORKSPACE_HARNESSES: &str = "ub-review.cargo_workspace_harnesses.v1";
+
 pub(crate) fn write_sensor_status(
     out: &Path,
     sensor: &SensorPlan,
@@ -1187,6 +1191,9 @@ pub(crate) fn write_sensor_status(
     });
     if let Some(gate) = &sensor.gate {
         value["gate"] = serde_json::to_value(gate)?;
+    }
+    if sensor.id == "cargo-test" && matches!(fields.status, "ok" | "failed") {
+        value["cargo_harness_identity"] = CARGO_WORKSPACE_HARNESSES.into();
     }
     // Write via temp + rename so a status receipt is never observable
     // half-written: under the pipelined scheduler (#325) late sensors write

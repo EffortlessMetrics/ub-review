@@ -174,6 +174,7 @@ fn hydrate(root: &Path, out: &Path, server: Server, budget: usize) -> Result<(Va
     )?;
     let child = Command::new(env!("CARGO_BIN_EXE_ub-review"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .args([
             "run",
@@ -263,6 +264,7 @@ fn regenerate_summary(out: &Path, receipt: &Value) -> Result<String> {
     )?;
     let output = Command::new(env!("CARGO_BIN_EXE_ub-review"))
         .env_clear()
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|path| ("LLVM_PROFILE_FILE", path)))
         .args(["summary", "--run-dir"])
         .arg(out)
         .output()?;

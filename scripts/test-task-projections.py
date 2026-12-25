@@ -440,6 +440,31 @@ class ShadowSources(unittest.TestCase):
                           error + arrow.replace(b"  |", b"  note")):
                 self.assertFalse(subject.violation_witness(tool, b"", other, 101))
 
+    def test_only_a_marked_workspace_sensor_disambiguates_repeated_unit_labels(self):
+        argv = "cargo test --workspace --all-targets --locked".split()
+        run = (b"running 1 test\ntest shared ... ok\ntest result: ok. 1 passed; 0 failed; "
+               b"0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n")
+        err = (b"    Running unittests src/main.rs (target/debug/deps/alpha-0123456789abcdef)\n"
+               b"    Running unittests src/main.rs (target/debug/deps/beta-123456789abcdef0)\n")
+
+        def marked(output, diagnostics, command=argv):
+            return verifier.cargo_cases_in_streams(output, diagnostics, command, True, workspace_sensor=True)
+
+        self.assertEqual(len(marked(run * 2, err)), 2)
+        self.assertEqual(len(marked(run * 2, err.replace(b"/", b"\\").replace(b")\n", b".exe)\r\n"))), 2)
+        self.assertFalse(verifier.cargo_cases_in_streams(run * 2, err, argv, True))
+        self.assertFalse(marked(run * 2, err, argv[:2]))
+        for old, new in [(b"alpha-", b"beta-"), (b"beta-", b"not.valid-"),
+                         (b"unittests src/main.rs", b"tests/same.rs"),
+                         (b"0123456789abcdef", b"bad"), (b"target/", b"target/../"),
+                         (b"debug/deps", b"release/deps"), (b")\n", b"\n")]:
+            with self.subTest(value=new):
+                self.assertFalse(marked(run * 2, err.replace(old, new)))
+        self.assertFalse(marked(run * 2, err.replace(b"target/", b"other/", 1)))
+        self.assertFalse(marked(run * 2, err + b" Doc-tests extra\n"))
+        for bad in [run, run * 3, b"running 1 test\n" + run * 2, (run * 2).replace(b"1 passed", b"0 passed")]:
+            self.assertFalse(marked(bad, err))
+
     def test_zero_exit_no_target_does_not_buy_build_credit(self):
         warm = b"    Finished `dev` profile [unoptimized] target(s) in 0.00s\n"
         self.assertTrue(subject.cargo_built(warm))

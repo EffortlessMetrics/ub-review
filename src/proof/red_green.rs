@@ -174,9 +174,24 @@ pub(crate) fn libtest_cases(
     diagnostics: &str,
     argv: &[String],
 ) -> Option<BTreeSet<(String, String)>> {
+    libtest_cases_for_harnesses(
+        output,
+        success,
+        argv,
+        diagnostics.lines().filter_map(cargo_harness_label),
+    )
+}
+
+// Focused proofs compare the original labels across builds. Only a
+// single workspace sensor can supply disambiguated unit harnesses.
+pub(crate) fn libtest_cases_for_harnesses<'a>(
+    output: &str,
+    success: bool,
+    argv: &[String],
+    mut harnesses: impl Iterator<Item = &'a str>,
+) -> Option<BTreeSet<(String, String)>> {
     let filter = focused_cargo_test_filter_name(argv);
     let exact = argv.iter().any(|arg| arg == "--exact");
-    let mut harnesses = diagnostics.lines().filter_map(cargo_harness_label);
     let mut seen = BTreeSet::new();
     let mut cases = BTreeSet::new();
     let mut expected = None;

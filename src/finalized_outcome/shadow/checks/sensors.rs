@@ -54,7 +54,7 @@ impl Run<'_> {
         }
         let mut threshold = Value::Null;
         let verdict = if id == "cargo-test"
-            && cargo_cases(command, &output, &diagnostics, success).is_none()
+            && !cargo_sensor_witness(status, command, &output, &diagnostics, success)
         {
             return Ok(Err(if success {
                 Gap::InvalidReceipt
@@ -262,6 +262,99 @@ pub(super) fn compiler_error(diagnostics: &[u8]) -> Option<CompilerError<'_>> {
     None
 }
 
+// This applies only to the exact supported cargo-test sensor. Never use
+// the executable stem to match a focused proof across two revisions.
+fn cargo_sensor_witness(
+    status: &Value,
+    command: &str,
+    output: &[u8],
+    diagnostics: &[u8],
+    success: bool,
+) -> bool {
+    let Some(version) = status.get("cargo_harness_identity") else {
+        return cargo_cases(command, output, diagnostics, success).is_some();
+    };
+    if version != crate::sensors::CARGO_WORKSPACE_HARNESSES
+        || !supported("cargo-test", "cargo", command)
+    {
+        return false;
+    }
+    let (Ok(stdout), Ok(stderr)) = (
+        std::str::from_utf8(output),
+        std::str::from_utf8(diagnostics),
+    ) else {
+        return false;
+    };
+    let Some(labels) = workspace_harnesses(stderr) else {
+        return false;
+    };
+    crate::proof::red_green::libtest_cases_for_harnesses(
+        stdout,
+        success,
+        &[],
+        labels.iter().map(String::as_str),
+    )
+    .is_some()
+}
+
+// Cargo reports a crate-relative source path. Two workspace packages
+// frequently both say "unittests src/main.rs". Resolve repeated unit
+// labels only within one Cargo deps directory. The build hash varies
+// with compile flags and cannot establish an independent target.
+fn workspace_harnesses(stderr: &str) -> Option<Vec<String>> {
+    use std::collections::{BTreeMap, BTreeSet};
+    let normalized = stderr.replace('\\', "/");
+    let mut runs = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut repeated = BTreeSet::new();
+    let mut paths = BTreeSet::new();
+    for row in normalized.lines().map(str::trim_start) {
+        if row.starts_with("Doc-tests ") {
+            return None; // --all-targets excludes doctests
+        }
+        let Some(run) = row.strip_prefix("Running ") else {
+            continue;
+        };
+        let (label, path) = run.strip_suffix(')')?.rsplit_once(" (")?;
+        if label.trim().is_empty() || run.contains('\0') || path.is_empty() || !paths.insert(path) {
+            return None;
+        }
+        if !names.insert(label) {
+            repeated.insert(label);
+        }
+        runs.push((label, path));
+    }
+    let mut roots = BTreeMap::new();
+    let mut labels = Vec::new();
+    for (label, path) in runs {
+        if !repeated.contains(label) {
+            labels.push(label.to_owned());
+            continue;
+        }
+        let source = label.strip_prefix("unittests ")?;
+        let (dir, binary) = path.rsplit_once('/')?;
+        let (name, hash) = binary
+            .strip_suffix(".exe")
+            .unwrap_or(binary)
+            .rsplit_once('-')?;
+        if !source.ends_with(".rs")
+            || !dir.ends_with("/debug/deps")
+            || dir.split('/').any(|part| part == "..")
+            || roots.insert(label, dir).is_some_and(|prev| prev != dir)
+            || name.is_empty()
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || hash.len() != 16
+            || !hash
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return None;
+        }
+        labels.push(format!("{label}\0{name}"));
+    }
+    Some(labels)
+}
+
 pub(super) fn cargo_cases(
     command: &str,
     output: &[u8],
@@ -279,4 +372,65 @@ pub(super) fn cargo_cases(
         return None;
     };
     crate::proof::red_green::libtest_cases(stdout, success, stderr, &argv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COMMAND: &str = "cargo test --workspace --all-targets --locked";
+    const PASSED: &str = "running 1 test\ntest shared ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+    const DIAGNOSTICS: &str = "     Running unittests src/main.rs (target/debug/deps/alpha-0123456789abcdef)\n     Running unittests src/main.rs (target/debug/deps/beta-123456789abcdef0)\n";
+
+    #[test]
+    fn a_single_sensor_can_separate_two_distinct_workspace_members() {
+        let status = json!({"cargo_harness_identity":crate::sensors::CARGO_WORKSPACE_HARNESSES});
+        let witness = |row: &Value, command: &str, stdout: &str, stderr: &str| {
+            cargo_sensor_witness(row, command, stdout.as_bytes(), stderr.as_bytes(), true)
+        };
+        let both = PASSED.repeat(2);
+        assert!(witness(&status, COMMAND, &both, DIAGNOSTICS));
+        let native = DIAGNOSTICS.replace('/', "\\").replace(")\n", ".exe)\r\n");
+        assert!(witness(&status, COMMAND, &both, &native));
+
+        // Focused proof comparison and unversioned history still fail closed.
+        assert!(cargo_cases(COMMAND, both.as_bytes(), DIAGNOSTICS.as_bytes(), true).is_none());
+        for other in [
+            json!({}),
+            json!({"cargo_harness_identity":null}),
+            json!({"cargo_harness_identity":"future"}),
+        ] {
+            assert!(!witness(&other, COMMAND, &both, DIAGNOSTICS));
+        }
+        assert!(!witness(
+            &status,
+            "cargo test --workspace",
+            &both,
+            DIAGNOSTICS
+        ));
+        for broken in [
+            DIAGNOSTICS.replace("beta-", "alpha-"),
+            DIAGNOSTICS.replace("beta-123456789abcdef0", "alpha-0123456789abcdef"),
+            DIAGNOSTICS.replace("beta-", "bad.name-"),
+            DIAGNOSTICS.replace("0123456789abcdef", "bad"),
+            DIAGNOSTICS.replace("123456789abcdef0", "123456789abcdefx"),
+            DIAGNOSTICS.replace("unittests src/main.rs", "tests/main.rs"),
+            DIAGNOSTICS.replacen("target/", "other/", 1),
+            DIAGNOSTICS.replace("target/", "target/../"),
+            DIAGNOSTICS.replace("debug/deps", "release/deps"),
+            DIAGNOSTICS.replace("unittests src/main.rs", "Doc-tests crate"),
+            DIAGNOSTICS.replace(")\n", "\n"),
+            format!("{DIAGNOSTICS} Doc-tests extra\n"),
+        ] {
+            assert!(!witness(&status, COMMAND, &both, &broken), "{broken}");
+        }
+        for output in [
+            PASSED.to_owned(),
+            both.repeat(2),
+            format!("running 1 test\n{both}"),
+            both.replace("1 passed", "0 passed"),
+        ] {
+            assert!(!witness(&status, COMMAND, &output, DIAGNOSTICS));
+        }
+    }
 }
