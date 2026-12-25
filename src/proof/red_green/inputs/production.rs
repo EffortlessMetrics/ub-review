@@ -9,7 +9,25 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-fn production_roots(root: &Path, tree: &str) -> Result<BTreeSet<String>> {
+#[derive(Default)]
+struct ProductionRoots {
+    mandatory: BTreeSet<String>,
+    conditional: BTreeSet<String>,
+}
+
+impl ProductionRoots {
+    fn feature_gated(&mut self, path: String) {
+        self.mandatory.remove(&path);
+        self.conditional.insert(path);
+    }
+
+    fn witnessed(&self, found: &BTreeSet<String>) -> bool {
+        self.mandatory.is_subset(found)
+            && (!self.mandatory.is_empty() || !self.conditional.is_disjoint(found))
+    }
+}
+
+fn production_roots(root: &Path, tree: &str) -> Result<ProductionRoots> {
     let manifest = git_text_owned(root, &["show", &format!("{tree}:Cargo.toml")])?;
     let manifest: toml::Value = toml::from_str(&manifest)?;
     let package = manifest
@@ -40,7 +58,7 @@ fn production_roots(root: &Path, tree: &str) -> Result<BTreeSet<String>> {
                 || package.get("build").is_some()),
         "unsupported Cargo build script"
     );
-    let mut roots = BTreeSet::new();
+    let mut roots = ProductionRoots::default();
     let automatic = |key: &str| package.get(key).and_then(toml::Value::as_bool) != Some(false);
     for path in files.split_terminator('\0') {
         if (path == "src/lib.rs" && automatic("autolib"))
@@ -50,7 +68,7 @@ fn production_roots(root: &Path, tree: &str) -> Result<BTreeSet<String>> {
                         && path.ends_with(".rs")
                         && (path.ends_with("/main.rs") || path.matches('/').count() == 2))))
         {
-            roots.insert(path.to_owned());
+            roots.mandatory.insert(path.to_owned());
         }
     }
     for entry in manifest.get("lib").into_iter().chain(
@@ -66,21 +84,20 @@ fn production_roots(root: &Path, tree: &str) -> Result<BTreeSet<String>> {
                 "nonstandard Cargo production target"
             );
             if entry.get("required-features").is_some() {
-                roots.remove(path);
+                roots.feature_gated(path.to_owned());
             } else {
-                roots.insert(path.to_owned());
+                roots.mandatory.insert(path.to_owned());
             }
         } else if let Some(name) = entry.get("name").and_then(toml::Value::as_str)
             && entry.get("required-features").is_some()
         {
-            roots.remove(&format!("src/bin/{name}.rs"));
-            roots.remove(&format!("src/bin/{name}/main.rs"));
+            roots.feature_gated(format!("src/bin/{name}.rs"));
+            roots.feature_gated(format!("src/bin/{name}/main.rs"));
             if package.get("name").and_then(toml::Value::as_str) == Some(name) {
-                roots.remove("src/main.rs");
+                roots.feature_gated("src/main.rs".to_owned());
             }
         }
     }
-    ensure!(!roots.is_empty(), "no supported Cargo production target");
     Ok(roots)
 }
 
@@ -118,9 +135,7 @@ pub(super) fn collect(root: &Path, tree: &str) -> Result<Inputs> {
         if executable && source.starts_with("tests/") {
             continue;
         }
-        if expected.contains(source) {
-            found.insert(source.to_owned());
-        }
+        found.insert(source.to_owned());
         for item in text.split(' ') {
             let path = regular_path(&root, item)?;
             let key = path.to_str().context("non-UTF8 Cargo input")?;
@@ -128,7 +143,7 @@ pub(super) fn collect(root: &Path, tree: &str) -> Result<Inputs> {
         }
     }
     ensure!(
-        found == expected,
+        expected.witnessed(&found),
         "missing Cargo production dependency evidence"
     );
     verify_blobs(&root, tree, &mut production)?;
@@ -171,4 +186,43 @@ pub(super) fn transplant(root: &Path, tree: &str, selection: &[u8]) -> Result<BT
         .collect::<Result<_>>()?;
     ensure!(actual == selected, "unaccounted Cargo test transplant");
     Ok(actual)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_feature_gated_binary_counts_only_when_it_was_compiled() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git_text_owned(root, &["init", "-q"])?;
+        fs::create_dir(root.join("src"))?;
+        fs::write(root.join("src/main.rs"), "fn main() {}")?;
+        fs::write(
+            root.join("Cargo.toml"),
+            r#"
+            [package]
+            name = "example"
+            [features]
+            default = ["cli"]
+            cli = []
+            [[bin]]
+            name = "example"
+            path = "src/main.rs"
+            required-features = ["cli"]
+        "#,
+        )?;
+        git_text_owned(root, &["add", "src", "Cargo.toml"])?;
+        let tree = git_text_owned(root, &["write-tree"])?;
+        let mut expected = production_roots(root, tree.trim())?;
+        assert!(!expected.witnessed(&BTreeSet::new()));
+        assert!(!expected.witnessed(&BTreeSet::from(["helper/src/lib.rs".to_owned()])));
+        let cli = BTreeSet::from(["src/main.rs".to_owned()]);
+        assert!(expected.witnessed(&cli));
+        expected.mandatory.insert("src/lib.rs".to_owned());
+        assert!(!expected.witnessed(&cli));
+        assert!(expected.witnessed(&BTreeSet::from(["src/lib.rs".to_owned()])));
+        Ok(())
+    }
 }
