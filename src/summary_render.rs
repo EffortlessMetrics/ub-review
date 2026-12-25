@@ -1087,7 +1087,7 @@ fn render_shadow_result(
     guidance: &BTreeMap<String, crate::finalized_outcome::shadow::Guidance>,
     ripr_preview: Option<(u64, &'static str)>,
 ) {
-    use crate::finalized_outcome::shadow::Problem;
+    use crate::finalized_outcome::shadow::{Guidance, Problem};
     let ci = outcome["ci_evidence_result"]
         .as_str()
         .unwrap_or("not_proven")
@@ -1134,8 +1134,19 @@ fn render_shadow_result(
                 "    - {gaps}RIPR skipped {language}. The sensor completed with partial coverage. Recheck this diff with the skipped analyzers enabled (`sensors/ripr/gate-decision.json#/preview_skipped`).\n"
             ));
         }
+        if status == "violation"
+            && let Some(Guidance::HeadFailure {
+                receipt,
+                harness,
+                case,
+            }) = guidance.get(id)
+        {
+            text.push_str(&format!(
+                "    - `{case}` in `{harness}` failed on the reviewed commit. Inspect the failure and rerun this case after the fix (`review/proof_receipts.json#/{receipt}/commands/0`).\n"
+            ));
+        }
         if reason == "invalid_receipt"
-            && let Some(hint) = guidance.get(id)
+            && let Some(Guidance::Unproven(hint)) = guidance.get(id)
         {
             let action = match &hint.problem {
                 Problem::Mixed(path) => format!("Baseline skipped. UB Review could not isolate the tests in `{path}`. Keep test edits in their own hunk or use a separate integration test that runs without the fix."),
@@ -1155,6 +1166,23 @@ fn render_shadow_result(
                 hint.receipt
             ));
         }
+    }
+    // Spend at most one remaining line on a verified regression. Unmet
+    // obligations always come first and the review state stays independent.
+    if remaining < 5
+        && let Some(Guidance::Compared {
+            receipt,
+            harness,
+            case,
+        }) = obligations
+            .iter()
+            .filter(|item| item["result"] == "satisfied")
+            .filter_map(|item| guidance.get(item["id"].as_str()?))
+            .find(|hint| matches!(hint, Guidance::Compared { .. }))
+    {
+        text.push_str(&format!(
+            "  - `{case}` in `{harness}` failed on the baseline with the selected tests and passed on the reviewed commit. (`review/proof_receipts.json#/{receipt}/commands`)\n"
+        ));
     }
     if remaining > 5 {
         text.push_str(&format!(
@@ -1413,6 +1441,49 @@ mod tests {
                 ["- Model lanes: `0/2` usable (`0` ok, `0` degraded)"]
             );
         }
+    }
+
+    #[test]
+    fn shadow_summary_keeps_one_current_comparison_after_unmet_obligations() {
+        use crate::finalized_outcome::shadow::{Guidance, Problem};
+        let comparison = |case: &str| Guidance::Compared {
+            receipt: 3,
+            harness: "tests/cli.rs".to_owned(),
+            case: case.to_owned(),
+        };
+        let hints = BTreeMap::from([
+            (
+                "proof:missing".to_owned(),
+                Guidance::unproven(5, Problem::NoCases),
+            ),
+            ("proof:other".to_owned(), comparison("unrelated")),
+            ("proof:one".to_owned(), comparison("first")),
+            ("proof:two".to_owned(), comparison("second")),
+        ]);
+        let mut result = serde_json::json!({"ci_evidence_result":"not_proven","review_result":"not_proven",
+        "obligations":[
+            {"id":"proof:one","result":"satisfied"},
+            {"id":"proof:two","result":"satisfied"},
+            {"id":"proof:missing","result":{"unavailable":"invalid_receipt"}},
+        ]});
+        let mut text = String::new();
+        render_shadow_result(&mut text, &result, &hints, None);
+        assert_eq!(
+            text,
+            concat!(
+                "- Shadow CI `NOT_PROVEN` · review `not_proven` (`review/finalized_outcome.json`)\n",
+                "  - Required `proof:missing` · `invalid_receipt` (`#/obligations/2`)\n",
+                "    - No head test ran. Check the Cargo test target and filter, then rerun a matching case. (`review/proof_receipts.json#/5`)\n",
+                "  - `first` in `tests/cli.rs` failed on the baseline with the selected tests and passed on the reviewed commit. (`review/proof_receipts.json#/3/commands`)\n"
+            )
+        );
+        text.clear();
+        result["obligations"] = serde_json::json!([
+            {"id":"proof:one","result":"violation"},
+            {"id":"proof:two","result":{"unavailable":"missing"}},
+        ]);
+        render_shadow_result(&mut text, &result, &hints, None);
+        assert!(!text.contains("passed on the reviewed commit"));
     }
 
     #[test]

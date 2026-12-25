@@ -482,6 +482,21 @@ required = true
         report["finalized_outcome"]["obligations"],
         outcome["obligations"]
     );
+    for saved in [false, true] {
+        if saved {
+            run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+        }
+        let text = fs::read_to_string(packet.join("running-summary.md"))?;
+        assert!(
+            text.contains("`stable_value` in `tests/case.rs` failed on the reviewed commit."),
+            "{text}"
+        );
+        assert!(
+            text.contains("`review/proof_receipts.json#/0/commands/0`"),
+            "{text}"
+        );
+        assert!(!text.contains("passed on the reviewed commit"), "{text}");
+    }
     let status = isolated_command(BIN, dir)
         .args([
             "gate-check",
@@ -1048,6 +1063,42 @@ required = true
         );
         verify(&packet, TASKS, true)?;
         verify(&packet, PACKET, true)?;
+        let statement = "`checks::answer` in `tests/cli.rs` failed on the baseline with the selected tests and passed on the reviewed commit.";
+        for saved in [false, true] {
+            if saved {
+                run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+            }
+            let summary = fs::read_to_string(packet.join("running-summary.md"))?;
+            assert_eq!(
+                summary.contains(statement),
+                case == "compiled",
+                "{case}: {summary}"
+            );
+            assert_eq!(
+                summary.contains("`review/proof_receipts.json#/0/commands`"),
+                case == "compiled",
+                "{case}: {summary}"
+            );
+            assert!(
+                !summary.contains("failed on the reviewed commit"),
+                "{case}: {summary}"
+            );
+        }
+        if case == "compiled" {
+            let mut altered = receipts.clone();
+            altered[0]["commands"][1]["command"] = json!("cargo test --locked --test other");
+            fs::write(
+                packet.join("review/proof_receipts.json"),
+                serde_json::to_vec(&altered)?,
+            )?;
+            run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+            let summary = fs::read_to_string(packet.join("running-summary.md"))?;
+            assert!(!summary.contains(statement), "{summary}");
+            assert!(
+                summary.contains("Recorded evidence unavailable."),
+                "{summary}"
+            );
+        }
     }
     Ok(())
 }

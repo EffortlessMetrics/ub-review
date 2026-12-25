@@ -155,10 +155,7 @@ impl Run<'_> {
                 {
                     self.guidance.insert(
                         policy.to_owned(),
-                        super::Guidance {
-                            receipt: *index,
-                            problem,
-                        },
+                        super::Guidance::unproven(*index, problem),
                     );
                 }
                 return Ok(Err(Gap::InvalidReceipt));
@@ -260,8 +257,28 @@ impl Run<'_> {
         if !receipt.contains_key("head") {
             return Ok(Err(Gap::InvalidReceipt));
         }
+        let exact_case = spec
+            .as_ref()
+            .and_then(|spec| comparison.exact_test(spec, result));
         if result == "discriminating" {
             comparison.verify(self, diff, &spec.context("missing comparison command")?)?;
+        }
+        if let Some((harness, case)) = exact_case {
+            let receipt = *index;
+            let hint = if verdict == Verdict::Violation {
+                super::Guidance::HeadFailure {
+                    receipt,
+                    harness,
+                    case,
+                }
+            } else {
+                super::Guidance::Compared {
+                    receipt,
+                    harness,
+                    case,
+                }
+            };
+            self.guidance.insert(policy.to_owned(), hint);
         }
         Ok(Ok((
             digest(&json!({"result":result, "commands":receipt}))?,

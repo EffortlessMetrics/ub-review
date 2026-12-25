@@ -19,6 +19,13 @@ pub(super) struct Comparison {
     witnesses: BTreeMap<String, CargoWitness>,
 }
 
+// Limit the summary to conventional Rust paths. Do not echo arbitrary
+// libtest display strings or filter expressions in Markdown.
+fn case_segment(part: &str) -> bool {
+    (part.starts_with('_') || part.as_bytes().first().is_some_and(u8::is_ascii_alphabetic))
+        && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 impl Comparison {
     pub(super) fn capture(
         &mut self,
@@ -83,6 +90,39 @@ impl Comparison {
     pub(super) fn witness(&mut self, side: &str, cases: BTreeSet<(String, String)>) {
         self.witnesses
             .insert(side.to_owned(), CargoWitness::Cases(cases));
+    }
+
+    /// A successful head alone does not establish a repair. Only describe
+    /// an explicitly selected case observed in its named harness on every
+    /// required side. The caller still has to verify the entire comparison.
+    pub(super) fn exact_test(
+        &self,
+        spec: &ProofCommandSpec,
+        result: &str,
+    ) -> Option<(String, String)> {
+        let label = crate::focused_cargo_test_target_label(&spec.argv);
+        let target = label.strip_prefix("cargo-test:")?;
+        let case = crate::focused_cargo_test_filter_name(&spec.argv)?;
+        if !spec.argv.iter().any(|arg| arg == "--exact")
+            || !(1..=80).contains(&target.len())
+            || !target
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            || !(1..=128).contains(&case.len())
+            || !case.split("::").all(case_segment)
+        {
+            return None;
+        }
+        let pair = (format!("tests/{target}.rs"), case);
+        let observed = |side| {
+            matches!(
+                self.witnesses.get(side),
+                Some(CargoWitness::Cases(cases)) if cases.len() == 1 && cases.contains(&pair)
+            )
+        };
+        let required_sides = (result == "discriminating" && observed("base-plus-tests"))
+            || (result == "head_failed" && self.witnesses.len() == 1);
+        (required_sides && observed("head")).then_some(pair)
     }
 
     pub(super) fn verify(
@@ -174,5 +214,85 @@ impl Comparison {
             &applied,
             module,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_test_case_segment_requires_a_plain_rust_name() {
+        assert!(case_segment("_core2"));
+        assert!(case_segment("tests"));
+        assert!(!case_segment(""));
+        assert!(!case_segment("3tests"));
+        assert!(!case_segment("a/b"));
+        assert!(!case_segment("test`name"));
+    }
+
+    fn spec(target: &str, name: &str) -> Result<ProofCommandSpec> {
+        crate::focused_cargo_test_command_spec(&format!(
+            "cargo test --locked --offline --test={target} {name} -- --exact"
+        ))
+        .context("focused test")
+    }
+
+    #[test]
+    fn exact_test_requires_the_selected_case_and_harness_on_every_side() -> Result<()> {
+        let spec = spec("cli", "module::check")?;
+        let cases = BTreeSet::from([("tests/cli.rs".to_owned(), "module::check".to_owned())]);
+        let mut comparison = Comparison::default();
+        comparison.witness("head", cases.clone());
+        assert_eq!(
+            comparison.exact_test(&spec, "head_failed"),
+            Some(("tests/cli.rs".to_owned(), "module::check".to_owned()))
+        );
+        assert_eq!(comparison.exact_test(&spec, "head_passed"), None);
+        assert_eq!(comparison.exact_test(&spec, "discriminating"), None);
+        for (harness, name) in [
+            ("tests/other.rs", "module::check"),
+            ("tests/cli.rs", "different"),
+        ] {
+            comparison.witness(
+                "base-plus-tests",
+                BTreeSet::from([(harness.to_owned(), name.to_owned())]),
+            );
+            assert_eq!(comparison.exact_test(&spec, "discriminating"), None);
+        }
+        comparison.witness("base-plus-tests", cases.clone());
+        assert_eq!(
+            comparison.exact_test(&spec, "discriminating"),
+            Some(("tests/cli.rs".to_owned(), "module::check".to_owned()))
+        );
+        let mut broad = spec.clone();
+        broad.argv.truncate(broad.argv.len() - 2);
+        assert_eq!(comparison.exact_test(&broad, "discriminating"), None);
+        let mut multiple = cases;
+        multiple.insert(("tests/other.rs".to_owned(), "module::check".to_owned()));
+        comparison.witness("head", multiple);
+        assert_eq!(comparison.exact_test(&spec, "discriminating"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn exact_test_keeps_short_literal_identifiers_only() -> Result<()> {
+        for (target, name, show) in [
+            ("a".repeat(80), "b".repeat(128), true),
+            ("a".repeat(81), "b".repeat(128), false),
+            ("a".repeat(80), "b".repeat(129), false),
+            ("cli".to_owned(), "module:::test".to_owned(), false),
+            ("cli".to_owned(), "module/path".to_owned(), false),
+        ] {
+            let spec = spec(&target, &name)?;
+            let path = format!("tests/{target}.rs");
+            let mut comparison = Comparison::default();
+            comparison.witness("head", BTreeSet::from([(path.clone(), name.clone())]));
+            assert_eq!(
+                comparison.exact_test(&spec, "head_failed"),
+                show.then_some((path, name))
+            );
+        }
+        Ok(())
     }
 }

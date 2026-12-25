@@ -1,12 +1,32 @@
-//! Human follow-up for a verified, unsuccessful comparison. This is not a
-//! verdict. No raw reason, diagnostic, command or user-supplied text is shown.
+//! Human follow-up for verified proof attempts. These details never change
+//! a verdict. No raw reason, diagnostic or command is shown.
 use super::{Run, Sources, sensors};
 use crate::{DiffContext, proof::BasePlusTestsSelection};
 use serde_json::{Value, json};
 
-pub(crate) struct Guidance {
+pub(crate) struct Unproven {
     pub(crate) receipt: usize,
     pub(crate) problem: Problem,
+}
+
+pub(crate) enum Guidance {
+    Unproven(Unproven),
+    HeadFailure {
+        receipt: usize,
+        harness: String,
+        case: String,
+    },
+    Compared {
+        receipt: usize,
+        harness: String,
+        case: String,
+    },
+}
+
+impl Guidance {
+    pub(crate) fn unproven(receipt: usize, problem: Problem) -> Self {
+        Self::Unproven(Unproven { receipt, problem })
+    }
 }
 
 pub(crate) enum Problem {
