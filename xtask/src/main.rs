@@ -3319,7 +3319,89 @@ mod tests {
     }
 
     #[test]
-    fn ripr_suppression_ledger_policy_accepts_well_formed_entries() -> Result<()> {
+    fn ripr_archive_rejects_reactivation_even_if_the_rows_are_well_formed() -> Result<()> {
+        let checkout = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .context("workspace root")?;
+        let original = fs::read_to_string(checkout.join(".ripr/suppressions.toml"))?;
+        let reviewed = xtask::release_bytes::sha256(original.as_bytes());
+        assert_eq!(
+            reviewed,
+            "1d0f8c06da39f73a044e03816144b89a90a526318a744349cb4248a08f59097e"
+        );
+        validate_ripr_archive_digest(
+            "1d0f8c06da39f73a044e03816144b89a90a526318a744349cb4248a08f59097e",
+        )?;
+        let rejected = validate_ripr_archive_digest(
+            "0d0f8c06da39f73a044e03816144b89a90a526318a744349cb4248a08f59097e",
+        )
+        .err()
+        .context("accepted single-digit digest drift")?;
+        assert!(
+            rejected
+                .to_string()
+                .ends_with("0d0f8c06da39f73a044e03816144b89a90a526318a744349cb4248a08f59097e")
+        );
+        let policy = fs::read_to_string(checkout.join("policy/allow.toml"))?;
+        let allow: Value = toml::from_str(&policy)?;
+        let grant = allow["exception"]
+            .as_array()
+            .context("file grants")?
+            .iter()
+            .find(|entry| entry["id"].as_str() == Some("non-rust-ripr-expired-archive"))
+            .context("missing archive receipt")?;
+        assert_eq!(grant["kind"].as_str(), Some("non-rust-file"));
+        assert_eq!(grant["owner"].as_str(), Some("ub-review/core"));
+        assert_eq!(grant["created"].as_str(), Some("2026-12-24"));
+        assert_eq!(grant["review_after"].as_str(), Some("2027-01-07"));
+        assert_eq!(grant["expires"].as_str(), Some("2027-01-23"));
+        assert_eq!(grant["glob"].as_str(), Some(".ripr/suppressions.toml"));
+        assert!(
+            grant["reason"]
+                .as_str()
+                .context("archive reason")?
+                .contains(&reviewed)
+        );
+        let doc: Value = toml::from_str(&original)?;
+        let rows = doc
+            .get("suppressions")
+            .and_then(Value::as_array)
+            .context("archived rows")?;
+        assert_eq!(rows.len(), 6963);
+        let mut november = 0;
+        for row in rows {
+            match row.get("expires").and_then(Value::as_str) {
+                Some("2026-11-16") => november += 1,
+                Some("2026-12-22") => (),
+                expiry => bail!("unreviewed archive expiry {expiry:?}"),
+            }
+        }
+        assert_eq!(november, 12);
+        let root = temp_repo_root("ripr-archive")?;
+        let field = "expires = \"2026-12-22\"";
+        for replacement in ["", "expires = \"2099-12-31\""] {
+            let changed = original.replacen(field, replacement, 1);
+            let digest = xtask::release_bytes::sha256(changed.as_bytes());
+            assert_ne!(digest, reviewed);
+            write_ripr_suppressions(&root, &changed)?;
+            let error = validate_ripr_suppressions(&root)
+                .err()
+                .context("the policy accepted reactivation")?;
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    ".ripr/suppressions.toml differs from the expired archive (#872). The file receipt covers no active suppressions. Review the exact delta and its policy before changing it. Observed SHA-256 {digest}"
+                )
+            );
+        }
+        write_ripr_suppressions(&root, &original)?;
+        validate_ripr_suppressions(&root)?;
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ripr_suppression_ledger_policy_rejects_even_well_formed_non_archive_entries() -> Result<()> {
         let root = temp_repo_root("ripr-ledger-ok")?;
         write_ripr_suppressions(
             &root,
@@ -3338,7 +3420,17 @@ reason = "serialize-only surface with artifact-boundary assertions"
 "#,
         )?;
 
-        validate_ripr_suppressions(&root)?;
+        let reviewed = fs::read(root.join(".ripr/suppressions.toml"))?;
+        let digest = xtask::release_bytes::sha256(&reviewed);
+        let error = validate_ripr_suppressions(&root)
+            .err()
+            .context("unexpected new grant")?;
+        assert_eq!(
+            error.to_string(),
+            format!(
+                ".ripr/suppressions.toml differs from the expired archive (#872). The file receipt covers no active suppressions. Review the exact delta and its policy before changing it. Observed SHA-256 {digest}"
+            )
+        );
 
         fs::remove_dir_all(&root).with_context(|| format!("remove {}", root.display()))?;
         Ok(())
@@ -4264,6 +4356,12 @@ fn check_policy(root: &Path) -> Result<PolicyReport> {
 /// loud instead.
 fn validate_ripr_suppressions(root: &Path) -> Result<()> {
     let path = root.join(".ripr").join("suppressions.toml");
+    if !root.join(".ripr").symlink_metadata()?.is_dir() || !path.symlink_metadata()?.is_file() {
+        bail!(
+            "{} must be a regular file in a real directory",
+            path.display()
+        );
+    }
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
     let parsed: Value =
         toml::from_str(&text).with_context(|| format!("parse {} as TOML", path.display()))?;
@@ -4298,6 +4396,16 @@ fn validate_ripr_suppressions(root: &Path) -> Result<()> {
             bail!("{} has duplicate finding_id `{finding_id}`", path.display());
         }
     }
+    validate_ripr_archive_digest(&xtask::release_bytes::sha256(text.as_bytes()))
+}
+
+/// #872 permits retention of a specific historical file. Structural validity
+/// alone permits new IDs, extended dates and removals of past dates.
+fn validate_ripr_archive_digest(digest: &str) -> Result<()> {
+    anyhow::ensure!(
+        digest == "1d0f8c06da39f73a044e03816144b89a90a526318a744349cb4248a08f59097e",
+        ".ripr/suppressions.toml differs from the expired archive (#872). The file receipt covers no active suppressions. Review the exact delta and its policy before changing it. Observed SHA-256 {digest}"
+    );
     Ok(())
 }
 
