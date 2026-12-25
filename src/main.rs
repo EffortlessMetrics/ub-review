@@ -4836,7 +4836,6 @@ fn cmd_summary(args: SummaryArgs) -> Result<()> {
 }
 
 fn cmd_post(args: PostArgs) -> Result<()> {
-    fs::create_dir_all(&args.out)?;
     let publication = begin_post_publication(&args)?;
     let checked = check_post_publication(&args, publication.as_ref());
     if checked.is_ok()

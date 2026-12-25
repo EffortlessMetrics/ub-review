@@ -490,12 +490,61 @@ pub(crate) fn packet_root(args: &PostArgs) -> Result<&Path> {
         .review_json
         .parent()
         .context("post requires a review directory")?;
-    let packet = if directory.ends_with("review") {
-        directory.parent().context("post requires a packet root")?
+    publication_root(directory)
+}
+
+fn publication_root(directory: &Path) -> Result<&Path> {
+    if directory.ends_with("review") {
+        directory.parent().context("post requires a packet root")
     } else {
-        directory
-    };
-    Ok(packet)
+        Ok(directory)
+    }
+}
+
+// A group has no PR delivery transaction, even a skipped one. Check both
+// sides before creating output or invalidating a prior confirmation. This
+// only disqualifies a packet; ordinary PR validation still owns admission,
+// malformed input and interrupted-attempt handling.
+fn reject_merge_group(directory: &Path) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Label {
+        semantics: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Reviewed {
+        revision: Option<Label>,
+    }
+    let packet = publication_root(directory)?;
+    for (path, nested, limit) in [
+        (
+            packet.join("input/revision-admission.json"),
+            false,
+            1_048_576,
+        ),
+        (directory.join("gate_outcome.json"), true, 1_048_576),
+        (directory.join("claim_graph.json"), true, 4 * 1_048_576),
+    ] {
+        match fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            other => anyhow::ensure!(other?.is_file(), "post identity must be a regular file"),
+        }
+        // Use the publication input limit for gate and admission, and
+        // stream claim lists up to the shadow reader's per-file limit.
+        use std::io::Read;
+        let input = std::io::BufReader::new(fs::File::open(&path)?.take(limit));
+        let label = if nested {
+            serde_json::from_reader::<_, Reviewed>(input)
+                .ok()
+                .and_then(|doc| doc.revision)
+        } else {
+            serde_json::from_reader::<_, Label>(input).ok()
+        };
+        anyhow::ensure!(
+            label.is_none_or(|label| label.semantics.as_deref() != Some("merge_group")),
+            "merge-group evidence cannot be published as one PR's review"
+        );
+    }
+    Ok(())
 }
 
 fn admitted_publication_head(args: &PostArgs, source: &serde_json::Value) -> Result<String> {
@@ -607,11 +656,16 @@ pub(crate) fn publication_source(mut gate: serde_json::Value) -> Result<serde_js
 }
 
 pub(crate) fn begin_post_publication(args: &PostArgs) -> Result<Option<PostPublication>> {
-    let path = args
+    let directory = args
         .review_json
         .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("gate_outcome.json");
+        .context("post requires a review directory")?;
+    reject_merge_group(directory)?;
+    if args.out != directory {
+        reject_merge_group(&args.out)?;
+    }
+    fs::create_dir_all(&args.out)?;
+    let path = directory.join("gate_outcome.json");
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         other => anyhow::ensure!(other?.is_file(), "gate outcome must be a regular file"),

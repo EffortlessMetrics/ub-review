@@ -334,6 +334,47 @@ fn forged_sources_and_a_rehashed_outcome_cannot_pass_either_reader() -> Result<(
 }
 
 #[cfg(unix)]
+fn packet_snapshot(dir: &Path) -> Result<BTreeSet<(std::path::PathBuf, String)>> {
+    let mut files = BTreeSet::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            files.insert((path.clone(), String::new()));
+            files.extend(packet_snapshot(&path)?);
+        } else {
+            files.insert((
+                path.clone(),
+                format!("{:x}", Sha256::digest(fs::read(path)?)),
+            ));
+        }
+    }
+    Ok(files)
+}
+
+#[cfg(unix)]
+fn refuse_group_post(dir: &Path, source: &Path, out: &Path) -> Result<()> {
+    let before = packet_snapshot(dir)?;
+    let result = isolated_command(BIN, dir)
+        .args(["post", "--review-json"])
+        .arg(source.join("review/github-review.json"))
+        .arg("--out")
+        .arg(out)
+        .args([
+            "--github-api-url",
+            "http://127.0.0.1:1",
+            "--fail-on-post-error",
+        ])
+        .env_remove("UB_REVIEW_GITHUB_TOKEN")
+        .output()?;
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "group post accepted: {error}");
+    assert!(error.contains("merge-group"), "{error}");
+    assert_eq!(packet_snapshot(dir)?, before);
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test]
 fn action_only_projects_verified_current_revision_and_legacy_gate_stays_separate() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
@@ -433,6 +474,16 @@ required = false
     assert_eq!(result["base_commit"], b);
     assert_eq!(result.get("pr_head_commit"), Some(&Value::Null));
     assert_eq!(result["ci_evidence_result"], "pass");
+    // No PR delivery exists for a group, including when only a skip receipt
+    // exists. Never invalidate a complete group packet or another PR's packet.
+    assert!(!group.join("review/github-review.json").exists());
+    assert!(group.join("review/github-review-skip.json").is_file());
+    let review = group.join("review");
+    refuse_group_post(dir, &group, &review)?;
+    refuse_group_post(dir, &group, &dir.join("new-output"))?;
+    refuse_group_post(dir, &packet, &review)?;
+    verify(&group, TASKS, true)?;
+    verify(&group, PACKET, true)?;
     // The exact same base, commit and tree are admissible on either side.
     // A prior candidate pass must never discharge actual group evidence.
     for (input, build, grouping, base, head, pr, positive) in [

@@ -889,6 +889,54 @@ fn grouped_confirmation_cannot_count_partial_or_different_plans() -> Result<()> 
 }
 
 #[test]
+fn any_group_identity_disallows_post_before_invalidation_or_broker() -> Result<()> {
+    for name in [
+        "gate_outcome.json",
+        "claim_graph.json",
+        "revision-admission.json",
+    ] {
+        let (temp, args) = fixture()?;
+        let review = args.out.clone();
+        let path = if name == "revision-admission.json" {
+            temp.path().join("input").join(name)
+        } else {
+            review.join(name)
+        };
+        let mut input: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
+        if name == "revision-admission.json" {
+            input["semantics"] = "merge_group".into();
+        } else {
+            input["revision"]["semantics"] = "merge_group".into();
+            if name == "claim_graph.json" {
+                input["claims"] = serde_json::json!(["x".repeat(1_048_576)]);
+            }
+        }
+        fs::write(path, serde_json::to_vec(&input)?)?;
+        let gate_before = fs::read(review.join("gate_outcome.json"))?;
+        fs::write(review.join("issue_broker_plan.json"), b"[]")?;
+        fs::write(review.join("finalized_outcome.json"), b"retained")?;
+        // Even the tolerant command must reject this unsupported operation.
+        let error = cmd_post(args).err().context("group publication accepted")?;
+        assert!(error.to_string().contains("merge-group"), "{error}");
+        assert_eq!(fs::read(review.join("gate_outcome.json"))?, gate_before);
+        assert_eq!(
+            fs::read(review.join("finalized_outcome.json"))?,
+            b"retained"
+        );
+        for file in [
+            "issue_broker_results.json",
+            "post-current.json",
+            "post-result.json",
+            "post-error.json",
+            "delivery-attempt.json",
+        ] {
+            assert!(!review.join(file).exists(), "{name} wrote {file}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn blocked_or_changed_run_inputs_never_reach_the_post_transaction() -> Result<()> {
     for (file, reason) in [
         ("github-review.json", "prepared_review_changed"),
