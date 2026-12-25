@@ -204,11 +204,21 @@ impl Run<'_> {
             if test && !sensors::cargo_cases(command, &output, &diagnostics, success) {
                 return Ok(Err(Gap::InvalidReceipt));
             }
+            if build
+                && success
+                && matches!(argv[1].as_str(), "build" | "check" | "doc")
+                && !sensors::cargo_built(&diagnostics)
+            {
+                return Ok(Err(Gap::InvalidReceipt));
+            }
             if build && !success {
                 let violation = match argv[1].as_str() {
-                    "build" | "check" | "doc" => {
-                        sensors::violation("cargo-check", &output, &diagnostics)
-                    }
+                    "build" | "check" | "doc" => sensors::violation(
+                        "cargo-check",
+                        &output,
+                        &diagnostics,
+                        &execution["exit_code"],
+                    ),
                     "xtask" => execution["exit_code"] == 1 && expired_exception(&diagnostics),
                     _ => false,
                 };
@@ -270,7 +280,11 @@ fn expired_exception(diagnostics: &[u8]) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         && date.len() == 10
-        && date.as_bytes()[0].is_ascii_digit()
+        && !date.starts_with("0000")
+        && date.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        })
         && time::Date::parse(date, &time::format_description::well_known::Iso8601::DATE).is_ok()
 }
 
@@ -288,6 +302,8 @@ mod tests {
             observed.replace("error:", "warning:"),
             observed.replace("expires", "review_after"),
             observed.replace("2026-12-22", "2026-02-31"),
+            observed.replace("2026-12-22", "2026-W51-3"),
+            observed.replace("2026-12-22", "0000-12-22"),
             observed.replace("policy/allow.toml", "other/allow.toml"),
             observed.replace("xtask policy-check", "xtask help"),
             format!("{observed}error: runner unavailable"),

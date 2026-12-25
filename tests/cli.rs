@@ -10206,6 +10206,13 @@ fn cli_reconciles_real_proof_and_rejects_changed_delivery() -> Result<()> {
 #[test]
 fn run_and_post_keep_current_publication_separate_from_code() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
+    for posting in ["review", "artifact-only"] {
+        check_explicit_post(posting)?;
+    }
+    Ok(())
+}
+
+fn check_explicit_post(posting: &str) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("repo");
     init_minimal_repo(&repo)?;
@@ -10262,7 +10269,7 @@ required = false
             "opened",
             "--no-github-summary",
             "--posting",
-            "review",
+            posting,
             "--model-mode",
             "auto",
             "--provider-policy",
@@ -10416,6 +10423,11 @@ required = false
     let confirmed = gate()?;
     verify_code(&confirmed);
     shadow("confirmed")?;
+    let report = finalized_outcome::verify(&out, "reconcile-task-projections.py", true)?;
+    let explicit = json_array_field(&report, "observations")?
+        .iter()
+        .any(|item| item["code"] == "explicit_post_after_artifact_only_run");
+    assert_eq!(explicit, posting == "artifact-only");
     assert!(legacy()?);
     assert_eq!(
         read("post-current.json")?["receipt"]["file"],

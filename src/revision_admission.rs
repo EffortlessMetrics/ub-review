@@ -37,9 +37,8 @@ pub(crate) struct RevisionAdmission {
     /// Resolved PR-head commit when hosted metadata was supplied.
     #[serde(default)]
     pub(crate) pr_head_commit: Option<String>,
-    /// Typed evidence: the worktree had uncommitted or untracked entries at
-    /// admission time. Dirt never changes commit objects, so it is recorded,
-    /// not rejected.
+    /// The worktree had uncommitted, untracked or hidden index entries at
+    /// admission. This affects execution evidence, never the commit identity.
     pub(crate) worktree_dirty: bool,
 }
 
@@ -427,7 +426,7 @@ pub(crate) fn admit_revision(
     let base = resolve_pair(root, "base", base_ref)?;
     let reviewed = resolve_pair(root, "reviewed", head_ref)?;
     let parents = commit_parents(root, reviewed.commit_oid())?;
-    let worktree_dirty = !git_lines(root, &["status", "--porcelain"])?.is_empty();
+    let worktree_dirty = checkout_unverified(root, true)?;
 
     let (semantics, head, merge, pr_head_commit) = match parents.len() {
         0 | 1 => {
@@ -546,6 +545,34 @@ impl RevisionAdmission {
         }
         Ok(parsed)
     }
+}
+
+/// A clean porcelain status alone cannot establish which tracked sources a
+/// task read. Hidden index flags suppress modified files, and user settings
+/// can also hide untracked files and submodule changes. Packet/target files
+/// may be created after admission, so only recheck tracked state at the end.
+pub(crate) fn checkout_unverified(root: &Path, admission: bool) -> Result<bool> {
+    let untracked = if admission {
+        "--untracked-files=normal"
+    } else {
+        "--untracked-files=no"
+    };
+    let status = git_text(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            untracked,
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if !status.is_empty() {
+        return Ok(true);
+    }
+    let index = git_text(root, &["ls-files", "-z", "-v"])?;
+    Ok(index
+        .split_terminator('\0')
+        .any(|row| !row.starts_with("H ")))
 }
 
 /// Executing tasks reads the checkout. Resolve HEAD independently of the

@@ -20,7 +20,7 @@ const PACKET: &str = "verify-bun-review-artifacts.py";
 const OUTCOME: &str = "review/finalized_outcome.json";
 const MANIFEST: &str = "review/finalization_sources.json";
 
-fn verify(packet: &Path, script: &str, expected: bool) -> Result<Value> {
+pub(super) fn verify(packet: &Path, script: &str, expected: bool) -> Result<Value> {
     let mut command = Command::new("python3");
     command
         .args(["-I", "-B"])
@@ -188,6 +188,17 @@ fn forged_sources_and_a_rehashed_outcome_cannot_pass_either_reader() -> Result<(
     for (file, pointer, value) in [
         (OUTCOME, "/ci_evidence_result", json!("pass")),
         (OUTCOME, "/delivery_result", json!("confirmed")),
+        (
+            "review/execution_checkout.json",
+            "/scope",
+            json!("executed"),
+        ),
+        (
+            "review/execution_checkout.json",
+            "/revision/reviewed_commit",
+            json!("f".repeat(40)),
+        ),
+        ("resolved-plan.json", "/dry_run", json!(false)),
         (OUTCOME, "/review_result", json!("clean")),
         (OUTCOME, "/run_result", json!("success")),
         (OUTCOME, "/ci_inputs_sha256", json!("0".repeat(64))),
@@ -274,6 +285,7 @@ fn forged_sources_and_a_rehashed_outcome_cannot_pass_either_reader() -> Result<(
     for file in [
         OUTCOME,
         MANIFEST,
+        "review/execution_checkout.json",
         "review/task_ledger_snapshot.json",
         "review/model_stages.json",
         "model_stages.ndjson",
@@ -283,6 +295,25 @@ fn forged_sources_and_a_rehashed_outcome_cannot_pass_either_reader() -> Result<(
         let path = packet.join(file);
         let before = fs::read(&path)?;
         fs::remove_file(&path)?;
+        if matches!(file, OUTCOME | MANIFEST | "review/execution_checkout.json") {
+            // The protected workflow invokes this default mode. Removing
+            // only a shadow file must never change its enforced result.
+            let legacy = Command::new("python3")
+                .args(["-I", "-B"])
+                .arg(
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("scripts")
+                        .join(PACKET),
+                )
+                .args(["--expected-repo-kind", "rust"])
+                .arg(&packet)
+                .output()?;
+            assert!(
+                legacy.status.success(),
+                "{file} {}",
+                String::from_utf8_lossy(&legacy.stderr)
+            );
+        }
         for reader in [TASKS, PACKET] {
             verify(&packet, reader, false)?;
         }
@@ -592,5 +623,111 @@ default = "always"
         }
     }
     assert_eq!(frozen.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn missing_reporter_keeps_current_findings_partial_and_has_a_real_receipt() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    init_minimal_repo(&repo)?;
+    let config = dir.join("config.toml");
+    let out = dir.join("packet");
+    write_file(
+        &config,
+        r#"[repo]
+kind = "rust"
+ledger = ""
+[review]
+enable_default_lanes = false
+[gate]
+review_forward = true
+[review_body]
+summary_only_body = "post_all"
+[[lanes]]
+id = "correctness"
+role = "Correctness"
+focus = "Check the answer"
+[tools.tokmd]
+enabled = false
+required = false
+"#,
+    )?;
+    let reason = "Add a regression test for the changed answer";
+    let finding = json!({"summary":reason,"inline_comments":[],"summary_only_findings":[{
+        "severity":"medium","confidence":"high","reason":reason,
+        "evidence":"src/lib.rs changes answer from 41 to 42 without updating a test."
+    }]});
+    let (url, provider) = super::spawn_fake_openai_provider_with_contents(vec![
+        super::fake_openai_lane_content(),
+        finding.to_string(),
+    ])?;
+    super::run_with_env(
+        dir,
+        BIN,
+        &[
+            "run",
+            "--dry-run",
+            "--config",
+            path_str(&config)?,
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&out)?,
+            "--run-pass",
+            "opened",
+            "--posting",
+            "review",
+            "--mode",
+            "intelligent-ci",
+            "--no-github-summary",
+            "--model-mode",
+            "auto",
+            "--provider-policy",
+            "minimax-only",
+            "--minimax-provider-kind",
+            "openai",
+            "--model-concurrency",
+            "1",
+            "--max-model-calls",
+            "1",
+            "--lanes",
+            "correctness",
+            "--tools",
+            "tokmd",
+            "--fail-on-gate",
+            "false",
+            "--model-timeout-sec",
+            "5",
+        ],
+        &[
+            ("UB_REVIEW_MINIMAX_API_KEY", "local-test-only"),
+            ("UB_REVIEW_MINIMAX_API_URL", &url),
+        ],
+    )?;
+    assert_eq!(super::join_fake_provider(provider)?.len(), 2);
+    let row = read_json(&out.join(OUTCOME))?;
+    assert_eq!(row["review_result"], "findings");
+    assert_eq!(row["review_availability"], "partial");
+    let gate = read_json(&out.join("review/gate_outcome.json"))?;
+    let gap = json_array_field(&gate, "reasons")?
+        .iter()
+        .find(|r| r["id"] == "reporter-absent")
+        .context("missing reporter gap")?;
+    assert_eq!(gap["receipt"], "review/reporter_resolution.json");
+    let receipt = out.join("review/reporter_resolution.json");
+    let mut observed = read_json(&receipt)?;
+    assert_eq!(observed["selected"]["state"], "absent");
+    assert_eq!(observed["revision"], row["revision"]);
+    verify(&out, TASKS, true)?;
+    observed["selected"] = json!({"state":"selected","verdict":"clear","receipt":"review/threads/reporter/turn-000.json"});
+    fs::write(&receipt, serde_json::to_vec(&observed)?)?;
+    verify(&out, TASKS, false)?;
     Ok(())
 }

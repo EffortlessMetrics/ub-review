@@ -62,6 +62,9 @@ enum ReviewGap {
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 enum Review {
     Disabled {},
+    PartialFindings {
+        policy: ReviewPolicy,
+    },
     Evaluated {
         policy: ReviewPolicy,
         result: ReviewResult,
@@ -77,6 +80,7 @@ enum Review {
 enum ReviewAvailability {
     Disabled,
     Evaluated,
+    Partial,
     Unavailable(ReviewGap),
 }
 
@@ -84,6 +88,11 @@ impl Review {
     fn summary(self) -> (ReviewResult, ReviewAvailability, bool) {
         match self {
             Self::Disabled {} => (ReviewResult::NotProven, ReviewAvailability::Disabled, false),
+            Self::PartialFindings { policy } => (
+                ReviewResult::Findings,
+                ReviewAvailability::Partial,
+                policy == ReviewPolicy::Required,
+            ),
             Self::Evaluated { policy, result } => (
                 result,
                 ReviewAvailability::Evaluated,

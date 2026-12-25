@@ -435,6 +435,19 @@ fn review_and_delivery_preserve_absence_and_the_separate_pr_head() -> Result<()>
         findings.summary(),
         (ReviewResult::Findings, ReviewAvailability::Evaluated, false)
     );
+    for (policy, incomplete) in [
+        (ReviewPolicy::Required, true),
+        (ReviewPolicy::Advisory, false),
+    ] {
+        assert_eq!(
+            Review::PartialFindings { policy }.summary(),
+            (
+                ReviewResult::Findings,
+                ReviewAvailability::Partial,
+                incomplete
+            )
+        );
+    }
     let merge = identity(true)?;
     let post = Delivery::Confirmed {
         revision: merge.revision_ref(),

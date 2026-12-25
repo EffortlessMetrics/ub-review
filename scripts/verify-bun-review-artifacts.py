@@ -3029,7 +3029,7 @@ def require_github_suggestion(suggestion: object, index: int) -> None:
         )
 
 
-def require_metrics(root: pathlib.Path, review: dict) -> dict:
+def require_metrics(root: pathlib.Path, review: dict, *, shadow: bool = False) -> dict:
     metrics = load_json(root / "review/metrics.json")
     if metrics.get("schema_version") != 1:
         fail(f"metrics schema_version expected 1, got {metrics.get('schema_version')!r}")
@@ -3087,7 +3087,7 @@ def require_metrics(root: pathlib.Path, review: dict) -> dict:
     if review.get("proof_requests", []) != proof_requests:
         fail("review proof_requests does not match review/proof_requests.json")
     require_proof_request_ndjson(root, proof_requests)
-    require_proof_planner_artifacts(root)
+    require_proof_planner_artifacts(root, shadow=shadow)
     proof_receipts = load_json(root / "review/proof_receipts.json")
     if not isinstance(proof_receipts, list):
         fail("review/proof_receipts.json is not an array")
@@ -5373,7 +5373,7 @@ def require_proof_request_ndjson(root: pathlib.Path, proof_requests: list[dict])
         fail("review/proof_plan.md missing empty proof request note")
 
 
-def require_proof_planner_artifacts(root: pathlib.Path) -> None:
+def require_proof_planner_artifacts(root: pathlib.Path, *, shadow: bool = False) -> None:
     planner_input = load_json(root / "review/proof_planner_input.json")
     planner_output = load_json(root / "review/proof_planner_output.json")
     proof_intents = load_json(root / "review/proof_intents.json")
@@ -5475,7 +5475,7 @@ def require_proof_planner_artifacts(root: pathlib.Path) -> None:
             fail(f"invalid proof_tasks.ndjson line {index + 1}: {error}")
         if parsed != proof_tasks[index]:
             fail(f"proof_tasks.ndjson line {index + 1} does not match proof planner output")
-    require_work_queue_artifacts(root, proof_tasks)
+    require_work_queue_artifacts(root, proof_tasks, shadow=shadow)
 
 
 PROOF_INTENT_TERMINAL_STATUSES = {
@@ -5782,13 +5782,13 @@ def queue_inventory(tools: list[dict], resolved: dict) -> list[dict]:
     return [row for row in tools if row["id"] in selected]
 
 
-def require_work_queue_artifacts(root: pathlib.Path, proof_tasks: list[dict]) -> None:
+def require_work_queue_artifacts(root: pathlib.Path, proof_tasks: list[dict], *, shadow: bool = False) -> None:
     tool_status = load_json(root / "tool-status.json")
     tools = tool_status.get("tools")
     if not isinstance(tools, list):
         fail("tool-status.json tools is not an array")
     plan = root / "resolved-plan.json"
-    if plan.is_file():
+    if shadow and plan.is_file():
         tools = queue_inventory(tools, load_unique_json(plan, "resolved-plan"))
     queue = load_json(root / "work_queue.json")
     if queue.get("schema") != "ub-review.work_queue.v1":
@@ -11111,13 +11111,8 @@ def require_no_model_evidence_failures(review: dict) -> None:
         fail(f"missing_or_failed_model_evidence is not empty: {failures!r}")
 
 
-def require_finalized_outcome(root: pathlib.Path, required: bool = False) -> None:
-    """Never use the shadow claim to authenticate a legacy gate or vice versa."""
-    declared = root / "resolved-plan.json"
-    names = (root / "review" / name for name in ("finalized_outcome.json", "finalization_sources.json"))
-    if not required and not any(p.exists() or p.is_symlink() for p in names):
-        if not declared.exists() or "shadow_outcome" not in load_unique_json(declared, "resolved-plan"):
-            return
+def require_finalized_outcome(root: pathlib.Path) -> None:
+    """Verify a requested shadow result independently of the enforced legacy path."""
     path = pathlib.Path(__file__).resolve().with_name("reconcile-task-projections.py")
     spec = importlib.util.spec_from_file_location("task_projection_checker", path)
     if spec is None or spec.loader is None or not path.is_file():
@@ -11367,6 +11362,10 @@ def require_reply_delivery_artifacts(root: pathlib.Path) -> None:
         topic_heads = (graph_head,)
         if admission.get("semantics") == "merge_result":
             topic_heads += (admission.get("reviewed_commit_oid"), graph.get("head_sha"))
+        elif (graph.get("head_sha") == "HEAD" and admission.get("semantics") == "candidate_head"
+              and graph_head == admission.get("reviewed_commit_oid") == graph.get("revision", {}).get("reviewed_commit")):
+            # current_post_report also corroborates all plan and metrics labels
+            topic_heads += ("HEAD",)
     topics = graph.get("topics")
     if not isinstance(topics, list):
         fail("claim_graph.json topics is required for reply delivery receipts")
@@ -19290,7 +19289,7 @@ def main(argv: list[str]) -> int:
         root, args.max_inline_comments, args.expected_review_profile
     )
     require_claim_graph(root)
-    metrics = require_metrics(root, review)
+    metrics = require_metrics(root, review, shadow=args.require_finalized_outcome)
     require_cost_receipt(root, metrics)
     require_revision_coherence(root)
     require_floor_trend(root)
@@ -19304,7 +19303,8 @@ def main(argv: list[str]) -> int:
     require_post_receipt(root)
     require_delivery_transaction_artifacts(root)
     require_no_secret_markers(root)
-    require_finalized_outcome(root, args.require_finalized_outcome)
+    if args.require_finalized_outcome:
+        require_finalized_outcome(root)
 
     usable_lanes = [
         lane.get("lane")

@@ -422,6 +422,27 @@ class ShadowSources(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(subject.focused_display(command.split(), test), display)
 
+    def test_compiler_failure_requires_a_primary_span_in_the_error_block(self):
+        arrow = b" --> src/lib.rs:1:3\n  |\n"
+        error = b"error[E0308]: mismatched types\n"
+        warning = b"warning: function is never used\n" + arrow
+        valid = warning + error + arrow
+        for tool in ("cargo-check", "cargo-clippy", "cargo-doc"):
+            self.assertTrue(subject.violation_witness(tool, b"", valid, 101))
+            self.assertTrue(subject.violation_witness(tool, b"", b"error: unused import\n" + arrow, 101))
+            self.assertFalse(subject.violation_witness(tool, b"", valid, 2))
+            for other in (warning + b"error: failed to run custom build command\n",
+                          warning + b"error: failed to write, no space left on device\n",
+                          error + warning, error + arrow.replace(b":1:3", b":0:3"),
+                          error + arrow.replace(b"  |", b"  note")):
+                self.assertFalse(subject.violation_witness(tool, b"", other, 101))
+
+    def test_zero_exit_no_target_does_not_buy_build_credit(self):
+        warm = b"    Finished `dev` profile [unoptimized] target(s) in 0.00s\n"
+        self.assertTrue(subject.cargo_built(warm))
+        self.assertFalse(subject.cargo_built(b""))
+        self.assertFalse(subject.cargo_built(b"warning: target filter `bins` specified, but no targets matched\n" + warm))
+
     def test_only_explicit_terminal_expiry_is_a_policy_violation(self):
         begin = b"     Running `target/debug/xtask policy-check`\n"
         error = b"error: /repo/policy/allow.toml exception `sample` `expires` (2026-12-22) is before the evaluation date\n"

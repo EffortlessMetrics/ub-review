@@ -118,6 +118,11 @@ strict post failures. For a current packet the marker selects the terminal
 receipt even when the older diagnostic remains. Legacy packets still need
 a single unambiguous receipt or a supported skip.
 
+When a candidate run uses `--head HEAD`, the graph retains that label.
+The plan, resolved plan and metrics must agree. Delivery uses the original
+admission's exact commit after checking the live pull-request head. The
+post command never resolves a new local HEAD to authorize an old packet.
+
 A grouped transaction stores planned identities in canonical claim order.
 The transmitted comments and decisions retain review order. A reserved
 retry must account for the original physical comment IDs.

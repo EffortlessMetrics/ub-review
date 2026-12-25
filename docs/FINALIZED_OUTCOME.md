@@ -36,8 +36,11 @@ authority over a later run, even on an identical tree.
   comparing either claim. Moving, editing or losing a required source
   invalidates the join. The hashes prove internal consistency. They do
   not authenticate an untrusted producer or grant merge authority.
-- Use `--require-finalized-outcome` for current evidence. The default
-  readers still accept older packet formats for inspection. A missing
+- Use `--require-finalized-outcome` for current evidence. The default full
+  artifact check retains its enforced legacy behavior. The separate shadow
+  reader diagnoses current packets automatically. Full verification can
+  still reject a partial sensor selection or an unposted prepared review
+  even when the shadow reader can account for that state. A missing
   declaration or missing pair fails the explicit check. Reusing an output
   directory retires the old outcome. A post invalidates it before writing
   the next receipt. A changed run or detached post cannot confirm delivery.
@@ -53,14 +56,30 @@ apply independently.
 
 ## Coverage and limits
 
+The run records `review/execution_checkout.json` after validating the
+executed commit. Hidden index flags, untracked files and dirty submodules
+make admission unverified. Tracked drift during a clean run withholds the
+outcome. A subsequent post cannot create a missing observation. These
+boundary checks do not establish isolation from transient edits or ignored
+inputs. Dry runs can only report unproven CI.
+
 The adapter derives the Required sensor inventory before selector filtering
 and matches repository proof policies against the admitted diff. It joins
 the terminal ledger and execution accounting to physical receipts. Supported
-Cargo tests require completed harness cases. A failed test command without
+Cargo tests require completed harness cases. Cargo builds require a
+completion record and withhold credit for explicit no-target warnings.
+A source error needs its own primary span. An unrelated warning preceding
+a failed build script is insufficient. A failed test command without
 such evidence, a timeout, an unsupported command or a skipped Required task
 can leave an obligation unavailable. Threshold gates need a valid count.
 An incomplete count can prove a breach only when it already exceeds the
 limit. No model verdict adds a Required consumer.
+
+For review-forward policy, `review/reporter_resolution.json` records the
+invocation's selected turn, an unusable result or absence. The reader checks
+the selected turn against the reporter thread and reviewed commit. Partial
+coverage preserves findings with `review_availability=partial`. Required
+review gaps prevent run success even if delivery is confirmed.
 
 Review describes current compatibility evidence. Clean requires usable
 coverage of the planned primary lanes. Planner, refuter and follow-up work
@@ -69,6 +88,9 @@ an unavailable provider or exhausted budget. These records alone cannot
 establish live provider quality or reviewer usefulness. A no-payload
 artifact-only run with unknown legacy delivery needs no post. For a prepared
 payload use the current receipt and its transaction to establish confirmation.
+A later explicit post after artifact-only preparation is recorded separately.
+Only the current transaction can establish that delivery. It grants no
+authority over the code result or another revision.
 
 The adapter reads regular sources under a bounded inventory of 256 files,
 4 MiB per decoded record and 32 MiB combined. The raw patch and its escaped

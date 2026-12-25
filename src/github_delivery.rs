@@ -169,6 +169,9 @@ fn execute_pending_review_delivery_with_transport(
         &expected_head,
         &current_head,
     )?;
+    if let Some(graph) = claim_graph.as_mut() {
+        bind_symbolic_candidate(args, graph, &expected_head, !review.comments.is_empty())?;
+    }
     validate_reserved_delivery_attempt(args, api, repo, pull_number, &expected_head, api_payload)?;
     let all_planned = build_planned_deliveries(review, &expected_head, claim_graph.as_ref())?;
     // Apply the existing transaction's identity admission before reply-only
@@ -691,6 +694,61 @@ fn load_claim_graph(args: &PostArgs, required: bool) -> Result<Option<serde_json
     serde_json::from_slice(&bytes)
         .with_context(|| format!("parse {}", graph_path.display()))
         .map(Some)
+}
+
+// A local run with --head HEAD retains that spelling on the claim graph.
+// Only the original candidate admission and the already checked live head
+// may resolve it. Never resolve the checkout at post time or mutate the file.
+fn bind_symbolic_candidate(
+    args: &PostArgs,
+    graph: &mut serde_json::Value,
+    expected: &str,
+    has_comments: bool,
+) -> Result<()> {
+    if graph["revision"]["semantics"] != "candidate_head" || graph["head_sha"] != "HEAD" {
+        return Ok(());
+    }
+    let directory = args
+        .review_json
+        .parent()
+        .context("missing review directory")?;
+    let root = if directory.ends_with("review") {
+        directory.parent().context("missing saved packet")?
+    } else {
+        directory
+    };
+    let path = root.join("input/revision-admission.json");
+    // Existing standalone manual body-only calls have no claim plan.
+    if !has_comments && !path.try_exists()? {
+        return Ok(());
+    }
+    let admission: crate::revision_admission::RevisionAdmission =
+        serde_json::from_slice(&crate::post_command::publication_bytes(&path)?)?;
+    let identity = admission.validate()?;
+    ensure!(
+        graph["revision"] == serde_json::to_value(identity.revision_ref())?
+            && identity.candidate_head_commit() == expected,
+        "symbolic candidate admission differs from the current head"
+    );
+    for name in ["plan.json", "resolved-plan.json", "review/metrics.json"] {
+        let doc: serde_json::Value =
+            serde_json::from_slice(&crate::post_command::publication_bytes(&root.join(name))?)?;
+        ensure!(
+            doc["head"] == "HEAD",
+            "symbolic candidate source label differs in {name}"
+        );
+    }
+    for topic in graph["topics"]
+        .as_array_mut()
+        .context("candidate topics missing")?
+    {
+        ensure!(
+            topic["head_sha"] == "HEAD",
+            "symbolic topic belongs to another subject"
+        );
+        topic["head_sha"] = serde_json::json!(expected);
+    }
+    Ok(())
 }
 
 // Bind a saved merge packet without relabeling its analysis identity. This
@@ -2497,6 +2555,45 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn symbolic_candidate_requires_the_original_visible_revision_and_labels() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut args = delivery_args(root, "http://scripted");
+        fs::create_dir_all(&args.out)?;
+        args.review_json = args.out.join("github-review.json");
+        let revision = crate::post_command::publication_tests::write_candidate(root, HEAD)?;
+        let mut graph = graph_for("src/lib.rs", 12, "inline", "HEAD");
+        graph["revision"] = serde_json::to_value(revision)?;
+        let original = graph.clone();
+        let labels = ["plan.json", "resolved-plan.json", "review/metrics.json"];
+        for name in labels {
+            fs::write(root.join(name), br#"{"head":"HEAD"}"#)?;
+        }
+        bind_symbolic_candidate(&args, &mut graph, HEAD, true)?;
+        let (review, _) = delivery_review();
+        let plan = build_planned_deliveries(&review, HEAD, Some(&graph))?;
+        assert_eq!(plan.len(), 1);
+        assert_eq!(graph["topics"][0]["head_sha"], HEAD);
+        assert!(
+            bind_symbolic_candidate(&args, &mut original.clone(), &"e".repeat(40), true).is_err()
+        );
+        for name in labels {
+            fs::write(root.join(name), br#"{"head":"other"}"#)?;
+            assert!(bind_symbolic_candidate(&args, &mut original.clone(), HEAD, true).is_err());
+            fs::write(root.join(name), br#"{"head":"HEAD"}"#)?;
+        }
+        for field in ["/topics/0/head_sha", "/revision/digest"] {
+            let mut wrong = original.clone();
+            *wrong.pointer_mut(field).context("missing fixture field")? =
+                serde_json::json!("stale");
+            assert!(bind_symbolic_candidate(&args, &mut wrong, HEAD, true).is_err());
+        }
+        fs::remove_file(root.join("input/revision-admission.json"))?;
+        assert!(bind_symbolic_candidate(&args, &mut original.clone(), HEAD, true).is_err());
         Ok(())
     }
 

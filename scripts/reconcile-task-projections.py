@@ -1075,9 +1075,14 @@ def delivery(packet: Packet, verifier: Any, binding: dict | None, admission: dic
         # transaction. It may have a comment ID or no new write at all.
         legacy_id = (isinstance(response, dict) and response.get("id")
                      and str(response["id"]) == (records["delivery-reconciliation"] or {}).get("review_id"))
-        if (reported_delivery != "confirmed" or review.get("posting") == "artifact-only"
-                or (marker is None and not legacy_id)):
+        # The run's posting mode describes preparation. A later explicit
+        # post requires a fully replayed current transaction to supersede
+        # artifact-only intent. A legacy ID alone cannot discharge that gap.
+        artifact_only = review.get("posting") == "artifact-only"
+        if (reported_delivery != "confirmed" or (marker is None and (artifact_only or not legacy_id))):
             packet.issue("posted_without_confirmed_delivery", "review/post-result.json")
+        elif artifact_only:
+            packet.observe("explicit_post_after_artifact_only_run", "review/post-current.json")
         if (binding or {}).get("semantics") == "merge_result":
             link = records["delivery-revision-binding"] or {}
             if (link.get("schema") != "ub-review.delivery_revision_binding.v1"
@@ -1391,16 +1396,30 @@ def sensor_executor(sensor: str, program: str, command: str) -> bool:
     return command == fixed.get(sensor) or (sensor in prefixes and command.startswith(prefixes[sensor]))
 
 
-def violation_witness(tool: str, stdout: bytes, stderr: bytes) -> bool:
+def cargo_built(stderr: bytes) -> bool:
+    try:
+        lines = [s.lstrip() for s in stderr.decode().split("\n")]
+    except UnicodeDecodeError:
+        return False
+    return (any(s.startswith("Finished ") and " target(s) in " in s for s in lines)
+            and not any(s.startswith("warning: target filter ") and "no targets matched" in s for s in lines))
+
+
+def violation_witness(tool: str, stdout: bytes, stderr: bytes, code: int) -> bool:
     if tool == "cargo-test":
         return True  # case-level evidence is required separately for either verdict
     if tool == "cargo-fmt":
         return any(s.startswith(b"Diff in ") for s in stdout.splitlines()) and any(
             s.startswith((b"+", b"-")) for s in stdout.splitlines())
-    return (tool in ("cargo-check", "cargo-clippy", "cargo-doc")
-            and any(line.startswith((b"error[E", b"error: ")) for line in stderr.splitlines())
-            and any(line.lstrip().startswith(b"--> ") and b".rs:" in line for line in stderr.splitlines()))
-
+    if tool not in ("cargo-check", "cargo-clippy", "cargo-doc") or code != 101:
+        return False
+    try:
+        lines = stderr.decode().replace("\r\n", "\n").split("\n")
+    except UnicodeDecodeError:
+        return False
+    return any(re.fullmatch(r"error(?:\[E[0-9]{4}\])?: .+", header)
+               and re.fullmatch(r"\s*--> .+\.rs:[1-9][0-9]*:[1-9][0-9]*", location)
+               and gutter.strip() == "|" for header, location, gutter in zip(lines, lines[1:], lines[2:]))
 
 
 def expired_exception(stderr: bytes) -> bool:
@@ -1485,6 +1504,14 @@ class Finalization:
         self.resolved = self.data("resolved-plan.json")
         self.config = self.data("effective-config.json")
         self.metrics = self.data("review/metrics.json")
+        dry = self.resolved["dry_run"]
+        dirty = self.admission["worktree_dirty"]
+        require_fact(type(dry) is bool and type(dirty) is bool and same(
+            self.data("review/execution_checkout.json"),
+            {"schema": "ub-review.execution_checkout.v1", "revision": binding,
+             "scope": "objects_only" if dry else "executed", "admission_dirty": dirty,
+             "tracked_at_completion": "not_executed" if dry else "unverified" if dirty else "clean_visible_index"}),
+            "unverified_execution_checkout")
         self.accounting = self.data(ACCOUNTING)
         self.proofs = self.data(PROOFS)
         self.requests = self.data("review/proof_requests.json")
@@ -1679,8 +1706,10 @@ class Finalization:
         if name == "cargo-test" and not verifier_module().cargo_cases_in_streams(
                 stdout, stderr, command.split(), success):
             return "invalid_receipt" if success else "runner_unavailable"
+        if success and name in ("cargo-check", "cargo-clippy", "cargo-doc") and not cargo_built(stderr):
+            return "invalid_receipt"
         if not success:
-            if not violation_witness(name, stdout, stderr):
+            if not violation_witness(name, stdout, stderr, status["exit_code"]):
                 return "runner_unavailable"
             verdict = "violation"
         elif tool.get("gate") is not None:
@@ -1779,9 +1808,11 @@ class Finalization:
             stdout, stderr = streams[side]["stdout"], streams[side]["stderr"]
             if test and not verifier_module().cargo_cases_in_streams(stdout, stderr, argv, passed):
                 return "invalid_receipt"
+            if build and not violation and argv[1] in ("build", "check", "doc") and not cargo_built(stderr):
+                return "invalid_receipt"
             if build and violation:
                 expired = argv[1] == "xtask" and row["exit_code"] == 1 and expired_exception(stderr)
-                compiler = argv[1] in ("build", "check", "doc") and violation_witness("cargo-check", stdout, stderr)
+                compiler = argv[1] in ("build", "check", "doc") and violation_witness("cargo-check", stdout, stderr, row["exit_code"])
                 if not (expired or compiler):
                     return "runner_unavailable"
             receipts[side] = {"command": command, "exit_code": row["exit_code"],
@@ -1851,6 +1882,50 @@ class Finalization:
         checksum = hashlib.sha256(b"ub-review.ci-evidence-inputs.digest.v1\0" + raw).hexdigest()
         return policy, required, health, {"ci_inputs_sha256": checksum, "ci_evidence_result": ci, "obligations": results}
 
+
+    def incomplete_reporter(self, findings: bool) -> bool:
+        reasons = [row for row in self.gate["reasons"] if row["kind"] in ("reporter-verdict", "reporter-evidence")]
+        if not self.config["gate"]["review_forward"]:
+            require_fact(not reasons, "unexpected_reporter_reason")
+            return False
+        path = "review/reporter_resolution.json"
+        resolution = self.data(path)
+        require_fact(resolution["schema"] == "ub-review.reporter_resolution.v1"
+                     and same(resolution["revision"], self.revision), "stale_reporter_resolution")
+        selected = resolution["selected"]
+        kind, receipt, missing = "reporter-evidence", selected.get("receipt", path), True
+        if selected == {"state": "absent"}:
+            reason = "reporter-absent"
+        elif selected["state"] == "unusable":
+            reason = selected["kind"]
+            require_fact(reason in ("reporter-stale-head", "reporter-malformed")
+                         and receipt.startswith("review/threads/reporter/"), "invalid_reporter_gap")
+        else:
+            thread = self.data("review/threads/reporter/thread.json")
+            name = thread["latest_turn"]
+            require_fact(selected["state"] == "selected" and re.fullmatch(r"turn-[0-9]{3,10}", name)
+                         and name == f"turn-{int(name[5:]):03d}" and int(name[5:]) <= 0xffffffff
+                         and receipt == f"review/threads/reporter/{name}.json", "invalid_selected_reporter_turn")
+            turn = self.data(receipt)
+            verdict = turn["verdict"]
+            require_fact(thread["schema"] == "ub-review.lane_thread.v1" and thread["lane"] == "reporter"
+                         and thread["latest_turn_ref"] == receipt and thread["turns"][-1] == name
+                         and turn["schema"] == "ub-review.reporter_thread.v1" and turn["stage"] == "reporter"
+                         and same(turn["turn"], int(name[5:])) and turn["receipt_ref"] == receipt
+                         and turn["head_sha"] == self.revision["reviewed_commit"]
+                         and isinstance(turn["thread_id"], str) and turn["thread_id"]
+                         and all(same(turn[key], thread[key]) for key in ("thread_id", "verdict", "head_sha"))
+                         and verdict == selected["verdict"], "mismatched_reporter_authority")
+            if verdict == "clear":
+                require_fact(not reasons, "unexpected_reporter_reason")
+                return False
+            if verdict == "changes_requested":
+                reason, kind, missing = "reporter-changes-requested", "reporter-verdict", not findings
+            else:
+                reason = {"uncertain": "reporter-uncertain", "none": "reporter-verdict-missing"}[verdict]
+        require_fact(len(reasons) == 1 and reasons[0]["kind"] == kind and reasons[0]["id"] == reason
+                     and reasons[0]["receipt"] == receipt, "invalid_reporter_reason")
+        return missing
 
     def review(self) -> tuple[dict, str, Any, bool]:
         report = self.data("review/review.json")
@@ -1930,6 +2005,7 @@ class Finalization:
                      and same(state["evidence_gaps"], len(issues) + len(sensors))
                      and same(metrics["missing_or_failed_model_evidence"], len(issues))
                      and same(metrics["missing_or_failed_sensor_evidence"], len(sensors)), "invalid_review_projection")
+        incomplete_reporter = self.incomplete_reporter(bool(inline or material))
         if disabled:
             require_fact(not usable and same(models["model_lane_calls_attempted"], 0), "disabled_review_has_activity")
             return {"state": "disabled"}, "not_proven", "disabled", False
@@ -1944,9 +2020,11 @@ class Finalization:
                       "malformed_response" if malformed else "provider_unavailable")
             return ({"state": "unavailable", "policy": policy, "reason": reason}, "not_proven",
                     {"unavailable": reason}, required)
-        limited = (reconciliation["status"] != "ok" or len(primary) != len(planned) or primary != set(planned)
+        limited = (incomplete_reporter or reconciliation["status"] != "ok" or len(primary) != len(planned) or primary != set(planned)
                    or usable + inapplicable != len(lanes) or "degraded" in statuses
                    or issues or sensors or state["status"] == "failed-to-review")
+        if (inline or material) and limited:
+            return {"state": "partial_findings", "policy": policy}, "findings", "partial", required
         result = "findings" if inline or material else "limited" if limited else "clean"
         return {"state": "evaluated", "policy": policy, "result": result}, result, "evaluated", required and result == "limited"
 
@@ -1990,6 +2068,7 @@ class Finalization:
         review, result, availability, incomplete = self.review()
         delivery, delivered = self.delivery()
         ci = deterministic["ci_evidence_result"]
+        require_fact(not self.resolved["dry_run"] or ci == "not_proven", "dry_run_execution_claim")
         run = ("code_failure" if ci == "fail" else "delivery_failure" if delivered == "failed" else
                "evidence_unavailable" if ci == "not_proven" or health != "complete" or delivered == "prepared"
                or incomplete else "success")

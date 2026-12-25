@@ -195,6 +195,7 @@ pub(super) fn review(
                 }),
         "model coverage mismatch"
     );
+    let reporter_missing = super::reporter::incomplete(sources, gate, run, inline + material > 0)?;
     if disabled {
         ensure!(
             usable == 0 && metrics["models"]["model_lane_calls_attempted"] == 0,
@@ -224,9 +225,8 @@ pub(super) fn review(
         };
         return Ok(Review::Unavailable { policy, reason });
     }
-    let result = if inline + material > 0 {
-        ReviewResult::Findings
-    } else if reconciliation["status"] != "ok"
+    let limited = reporter_missing
+        || reconciliation["status"] != "ok"
         || primary.len() != planned.len()
         || planned
             .iter()
@@ -235,8 +235,13 @@ pub(super) fn review(
         || statuses.contains_key("degraded")
         || !issues.is_empty()
         || !sensors.is_empty()
-        || terminal["status"] == "failed-to-review"
-    {
+        || terminal["status"] == "failed-to-review";
+    let result = if inline + material > 0 {
+        if limited {
+            return Ok(Review::PartialFindings { policy });
+        }
+        ReviewResult::Findings
+    } else if limited {
         ReviewResult::Limited
     } else {
         ReviewResult::Clean

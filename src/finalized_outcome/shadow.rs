@@ -15,9 +15,13 @@ use sources::Sources;
 
 mod checks;
 mod projections;
+mod reporter;
+pub(crate) use reporter::record_reporter;
 mod sources;
 
 pub(crate) const SCHEMA: &str = "ub-review.finalized_outcome.v1";
+const CHECKOUT: &str = "review/execution_checkout.json";
+pub(crate) const REPORTER: &str = "review/reporter_resolution.json";
 const MANIFEST: &str = "review/finalization_sources.json";
 const OUTCOME: &str = "review/finalized_outcome.json";
 const GATE: &str = "review/gate_outcome.json";
@@ -50,8 +54,16 @@ fn identifier(value: &Value) -> Result<&str> {
     Ok(name)
 }
 
+// Start a new invocation only on a written plan. Publishing the ledger
+// invalidates old outcomes too, but must preserve this run's reporter input.
+pub(crate) fn invalidate_reporter(root: &Path) {
+    if let Err(error) = sources::remove(root, REPORTER) {
+        eprintln!("ub-review reporter observation invalidation failed: {error:#}");
+    }
+}
+
 pub(crate) fn invalidate_run(root: &Path) {
-    for name in [OUTCOME, MANIFEST] {
+    for name in [OUTCOME, MANIFEST, CHECKOUT] {
         if let Err(error) = sources::remove(root, name) {
             eprintln!("ub-review shadow outcome invalidation failed for {name}: {error:#}");
         }
@@ -88,6 +100,7 @@ pub(crate) fn after_post(args: &PostArgs) {
 }
 
 pub(crate) struct Seal<'a> {
+    pub(crate) executed_checkout: Option<&'a Path>,
     pub(crate) admission: &'a RevisionAdmission,
     pub(crate) plan: &'a Plan,
     pub(crate) diff: &'a DiffContext,
@@ -122,7 +135,35 @@ fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
             && tools == sources.json("review/resolved-tools.json")?,
         "mismatched tool status mirrors"
     );
+    let dry_run = resolved["dry_run"]
+        .as_bool()
+        .context("missing execution mode")?;
+    let observation = json!({
+        "schema": "ub-review.execution_checkout.v1",
+        "revision": revision,
+        "scope": if dry_run { "objects_only" } else { "executed" },
+        "admission_dirty": admission.worktree_dirty,
+        "tracked_at_completion": if dry_run { "not_executed" }
+            else if admission.worktree_dirty { "unverified" } else { "clean_visible_index" },
+    });
     if let Some(current) = &seal {
+        ensure!(
+            dry_run == current.executed_checkout.is_none(),
+            "execution mode mismatch"
+        );
+        if let Some(checkout) = current.executed_checkout {
+            crate::revision_admission::require_execution_checkout(
+                checkout,
+                &current.admission.reviewed_commit_oid,
+            )?;
+            // An initial dirty checkout already withholds CI credit. Do not
+            // publish a clean packet if the executed checkout drifted later.
+            ensure!(
+                current.admission.worktree_dirty
+                    || !crate::revision_admission::checkout_unverified(checkout, false)?,
+                "tracked checkout changed during execution"
+            );
+        }
         let selected = current.config.selected_profile()?;
         ensure!(
             tools
@@ -151,6 +192,15 @@ fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
             "current run source mismatch"
         );
     }
+    // A retained post may only reuse an actual observation from this run.
+    // It cannot upgrade an older packet by observing today's checkout.
+    if seal.is_some() {
+        sources::persist(root, CHECKOUT, &serde_json::to_vec_pretty(&observation)?)?;
+    }
+    ensure!(
+        sources.json(CHECKOUT)? == observation,
+        "unverified execution checkout"
+    );
     let metrics = sources.json("review/metrics.json")?;
     // The policy selectors need only the admitted paths, flags and class.
     // Never allocate a second copy of the patch when joining a post.
@@ -206,6 +256,12 @@ fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
     // Freeze before observing model or publication state. Recompute from the
     // joined inputs below, then retain both sides of that comparison for replay.
     let frozen = evidence::freeze(&revision, &policy, &required)?;
+    if dry_run {
+        ensure!(
+            frozen.result == super::CiEvidenceResult::NotProven,
+            "object-only run claimed CI execution"
+        );
+    }
     let review = projections::review(&mut sources, &gate, &metrics, &run)?;
     let delivery = projections::delivery(
         &mut sources,

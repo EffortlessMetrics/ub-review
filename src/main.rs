@@ -4756,6 +4756,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     finalized_outcome::shadow::after_run(
         &args.review.out,
         finalized_outcome::shadow::Seal {
+            executed_checkout: (!args.dry_run).then_some(args.review.root.as_path()),
             admission: &revision,
             plan: &plan,
             diff: &diff,
@@ -5752,6 +5753,9 @@ fn write_review_artifacts(
     let reporter_loop =
         start_run_loop(event_log, run_started, "model", "investigation", "reporter")?;
     let mut reporter_calls_attempted = 0;
+    // Keep the reporter on the same admitted object even for a symbolic
+    // --head. A current turn must never be selected by a moving ref.
+    let reporter_head = revision.map_or(diff.head.as_str(), |r| r.reviewed_commit.as_str());
     let reporter_result = run_reporter_coordination(
         root,
         &review_dir,
@@ -5763,12 +5767,12 @@ fn write_review_artifacts(
         model_calls_used,
         event_log,
         &message_log,
-        &diff.head,
+        reporter_head,
         &mut reporter_calls_attempted,
     );
     let reporter_outcome = finalize_reporter_coordination(
         &review_dir,
-        &diff.head,
+        reporter_head,
         &mut model_calls_used,
         reporter_calls_attempted,
         reporter_result,
@@ -6271,6 +6275,12 @@ fn write_review_artifacts(
     // policy. Only affects the gate when config.gate.review_forward == true.
     // Same resolution object as the compiler — no second latest-turn search.
     let reporter_gate = reporter_resolution.gate_input();
+    if config.gate.review_forward
+        && let Some(current) = revision
+        && let Err(error) = finalized_outcome::shadow::record_reporter(out, current, &reporter_gate)
+    {
+        eprintln!("ub-review reporter observation unavailable: {error:#}");
+    }
     // #4271: the broker-final portfolio is on disk by now (the broker wrote
     // it before the compiler ran); absence or parse failure degrades to
     // `None` and the gate omits the planner-required section without failing.

@@ -1068,6 +1068,15 @@ class CurrentDelivery:
         if self.revision["semantics"] == "merge_result":
             self.merge_binding(payload)
             labels.update(("HEAD", self.revision["reviewed_commit"]))
+        elif graph.get("head_sha") == "HEAD":
+            # A symbolic label is context only. The validated admission, live
+            # transaction and comment identities must carry the same exact H.
+            require_delivery(self.revision["reviewed_commit"] == self.head
+                             and all(self.load(p).get("head") == "HEAD" for p in
+                                     ("plan.json", "resolved-plan.json", "review/metrics.json"))
+                             and all(t.get("head_sha") == "HEAD" for t in graph.get("topics", [])),
+                             GRAPH, "delivery_graph_revision_mismatch")
+            labels.add("HEAD")
         require_delivery(graph.get("schema") == "ub-review.claim_graph.v1"
                          and graph.get("revision") == self.revision
                          and graph.get("head_sha") in labels and isinstance(graph.get("topics"), list),

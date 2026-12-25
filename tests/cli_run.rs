@@ -1090,3 +1090,133 @@ fn a_new_plan_retires_shadow_evidence_before_the_next_run() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shadow_requires_a_real_cargo_target_and_visible_checkout() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"visible\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"visible\"\nversion = \"0.1.0\"\n",
+    )?;
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
+    init_minimal_repo(&repo)?;
+    let config = tmp.path().join("profile.toml");
+    let out = tmp.path().join("packet");
+    let input = repo.join("src/lib.rs");
+    let build = repo.join("build.rs");
+    let check = |target: &str, expected: Option<&str>| -> Result<()> {
+        write_file(
+            &config,
+            &format!(
+                r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "target"
+command = "cargo check --locked --offline --{target}"
+reason = "Build the selected target."
+cost = "focused-build"
+required = true
+"#
+            ),
+        )?;
+        run(
+            tmp.path(),
+            env!("CARGO_BIN_EXE_ub-review"),
+            &[
+                "run",
+                "--root",
+                path_str(&repo)?,
+                "--base",
+                "HEAD~1",
+                "--head",
+                "HEAD",
+                "--config",
+                path_str(&config)?,
+                "--out",
+                path_str(&out)?,
+                "--tools",
+                "cargo-allow",
+                "--mode",
+                "intelligent-ci",
+                "--run-pass",
+                "opened",
+                "--model-mode",
+                "off",
+                "--posting",
+                "artifact-only",
+                "--fail-on-gate",
+                "false",
+                "--no-github-summary",
+            ],
+        )?;
+        let path = out.join("review/finalized_outcome.json");
+        if let Some(verdict) = expected {
+            let row: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+            assert_eq!(row["ci_evidence_result"], verdict, "{row}");
+            assert_eq!(row["obligations"][0]["id"], "proof-policy:target");
+        } else {
+            assert!(!path.exists());
+            assert!(!out.join("review/finalization_sources.json").exists());
+        }
+        Ok(())
+    };
+    check("lib", Some("pass"))?;
+    check("lib", Some("pass"))?; // warm and still a real target
+    check("examples", Some("not_proven"))?;
+    check("bins", Some("not_proven"))?;
+    let original = fs::read(&input)?;
+    for flag in ["assume-unchanged", "skip-worktree"] {
+        run(
+            &repo,
+            "git",
+            &["update-index", &format!("--{flag}"), "src/lib.rs"],
+        )?;
+        write_file(&input, "pub fn answer() -> usize { 43 }\n")?;
+        check("lib", Some("not_proven"))?;
+        fs::write(&input, &original)?;
+        run(
+            &repo,
+            "git",
+            &["update-index", &format!("--no-{flag}"), "src/lib.rs"],
+        )?;
+    }
+    run(&repo, "git", &["config", "status.showUntrackedFiles", "no"])?;
+    write_file(&repo.join("extra.rs"), "")?;
+    check("lib", Some("not_proven"))?;
+    fs::remove_file(repo.join("extra.rs"))?;
+    write_file(&input, "pub fn answer() -> usize { false }\n")?;
+    run(&repo, "git", &["commit", "-am", "real compiler diagnostic"])?;
+    check("lib", Some("fail"))?;
+    write_file(
+        &build,
+        "fn unused_warning() {}\nfn main() -> Result<(), String> { Err(\"scratch unavailable\".into()) }\n",
+    )?;
+    run(&repo, "git", &["add", "build.rs"])?;
+    run(
+        &repo,
+        "git",
+        &["commit", "-m", "warning followed by setup failure"],
+    )?;
+    check("lib", Some("not_proven"))?;
+    write_file(
+        &build,
+        r#"fn main() -> std::io::Result<()> { std::fs::write("src/lib.rs", "pub fn answer() -> usize { 42 }\n") }
+"#,
+    )?;
+    run(
+        &repo,
+        "git",
+        &["commit", "-am", "change tracked sources during execution"],
+    )?;
+    check("lib", None)?;
+    assert_ne!(fs::read(&input)?, b"pub fn answer() -> usize { false }\n");
+    Ok(())
+}

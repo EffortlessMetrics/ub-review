@@ -46,6 +46,12 @@ impl Run<'_> {
         let stderr = format!("sensors/{id}/stderr.txt");
         let output = sources.raw(&stdout)?;
         let diagnostics = sources.raw(&stderr)?;
+        if success
+            && matches!(id, "cargo-check" | "cargo-clippy" | "cargo-doc")
+            && !cargo_built(&diagnostics)
+        {
+            return Ok(Err(Gap::InvalidReceipt));
+        }
         let mut threshold = Value::Null;
         let verdict = if id == "cargo-test" && !cargo_cases(command, &output, &diagnostics, success)
         {
@@ -55,7 +61,7 @@ impl Run<'_> {
                 Gap::RunnerUnavailable
             }));
         } else if !success {
-            if !violation(id, &output, &diagnostics) {
+            if !violation(id, &output, &diagnostics, &status["exit_code"]) {
                 return Ok(Err(Gap::RunnerUnavailable));
             }
             Verdict::Violation
@@ -171,25 +177,77 @@ fn supported(id: &str, program: &str, command: &str) -> bool {
 
 // Exit 1/101 alone also describes a missing compiler, inaccessible scratch,
 // lock contention and many other runner errors. Require a tool witness.
-pub(super) fn violation(id: &str, output: &[u8], diagnostics: &[u8]) -> bool {
+pub(super) fn violation(id: &str, output: &[u8], diagnostics: &[u8], code: &Value) -> bool {
     let stdout = String::from_utf8_lossy(output);
-    let stderr = String::from_utf8_lossy(diagnostics);
     match id {
         "cargo-test" => true, // completed failing libtest cases are checked by the caller
         "cargo-fmt" => {
             stdout.lines().any(|line| line.starts_with("Diff in "))
                 && stdout.lines().any(|line| line.starts_with(['+', '-']))
         }
-        "cargo-check" | "cargo-clippy" | "cargo-doc" => {
-            stderr
-                .lines()
-                .any(|line| line.starts_with("error[E") || line.starts_with("error: "))
-                && stderr
-                    .lines()
-                    .any(|line| line.trim_start().starts_with("--> ") && line.contains(".rs:"))
-        }
+        "cargo-check" | "cargo-clippy" | "cargo-doc" => code == 101 && compiler_error(diagnostics),
         _ => false,
     }
+}
+
+// A warm cache still has Cargo's terminal record. A target filter that
+// matches nothing emits the same record and exits zero, but built nothing.
+pub(super) fn cargo_built(diagnostics: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(diagnostics) else {
+        return false;
+    };
+    let mut finished = false;
+    for line in text.lines().map(str::trim_start) {
+        if line.starts_with("warning: target filter ") && line.contains("no targets matched") {
+            return false;
+        }
+        finished |= line.starts_with("Finished ") && line.contains(" target(s) in ");
+    }
+    finished
+}
+
+// Require a single primary diagnostic. An unrelated warning's span followed
+// by a build script failure, lack of disk space or a killed compiler is not
+// a deterministic error in the reviewed source.
+fn compiler_error(diagnostics: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(diagnostics) else {
+        return false;
+    };
+    let mut lines = text.lines();
+    while let Some(header) = lines.next() {
+        let code = header
+            .strip_prefix("error[E")
+            .and_then(|rest| rest.split_once("]: "))
+            .is_some_and(|(n, msg)| {
+                n.len() == 4 && n.bytes().all(|c| c.is_ascii_digit()) && !msg.is_empty()
+            });
+        if !code && header.strip_prefix("error: ").is_none_or(str::is_empty) {
+            continue;
+        }
+        let mut block = lines.clone();
+        let Some(location) = block
+            .next()
+            .and_then(|line| line.trim_start().strip_prefix("--> "))
+        else {
+            continue;
+        };
+        let Some((path, coords)) = location.rsplit_once(".rs:") else {
+            continue;
+        };
+        let Some((row, col)) = coords.split_once(':') else {
+            continue;
+        };
+        let positive =
+            |s: &str| !s.is_empty() && !s.starts_with('0') && s.bytes().all(|c| c.is_ascii_digit());
+        if !path.is_empty()
+            && positive(row)
+            && positive(col)
+            && block.next().is_some_and(|s| s.trim() == "|")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn cargo_cases(command: &str, output: &[u8], diagnostics: &[u8], success: bool) -> bool {

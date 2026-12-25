@@ -741,7 +741,7 @@ pub(crate) fn build_gate_outcome(input: GateOutcomeInput<'_>) -> GateOutcome {
                     kind: "reporter-evidence".to_owned(),
                     id: "reporter-absent".to_owned(),
                     detail: "no reporter decision exists for this invocation; [gate].review_forward is enabled".to_owned(),
-                    receipt: "review/threads/reporter/thread.json".to_owned(),
+                    receipt: crate::finalized_outcome::shadow::REPORTER.to_owned(),
                     next_action: Some("re-run the review so the reporter produces a current-head decision".to_owned()),
                 });
             }
