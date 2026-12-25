@@ -21,6 +21,15 @@ const OUTCOME: &str = "review/finalized_outcome.json";
 const MANIFEST: &str = "review/finalization_sources.json";
 
 pub(super) fn verify(packet: &Path, script: &str, expected: bool) -> Result<Value> {
+    verify_kind(packet, script, expected, "rust")
+}
+
+pub(super) fn verify_kind(
+    packet: &Path,
+    script: &str,
+    expected: bool,
+    kind: &str,
+) -> Result<Value> {
     let mut command = Command::new("python3");
     command
         .args(["-I", "-B"])
@@ -31,7 +40,7 @@ pub(super) fn verify(packet: &Path, script: &str, expected: bool) -> Result<Valu
         )
         .arg("--require-finalized-outcome");
     if script == PACKET {
-        command.args(["--expected-repo-kind", "rust"]);
+        command.args(["--expected-repo-kind", kind]);
     }
     let output = command.arg(packet).output()?;
     let report = if script == TASKS {

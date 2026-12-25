@@ -3,7 +3,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 #[path = "common/cli_run.rs"]
 mod common;
@@ -288,6 +288,16 @@ fn trusted_diff_run_uses_base_root_and_explicit_objects() -> Result<()> {
         serde_json::from_slice(&fs::read(out.join("input/revision-admission.json"))?)?;
     assert_eq!(diff["base"], base_tree.trim());
     assert_eq!(diff["head"], head_sha);
+    let events = fs::read_to_string(out.join("events.ndjson"))?;
+    let start = events
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<serde_json::Result<Vec<_>>>()?
+        .into_iter()
+        .find(|event| event["kind"] == "run_started")
+        .context("missing start")?;
+    assert_eq!(start["payload"]["base"], diff["base"]);
+    assert_eq!(start["payload"]["head"], diff["head"]);
     assert_eq!(
         diff["changed_files"],
         serde_json::json!([".ub-review.toml", "scripts/reviewer.sh", "src/lib.rs"])

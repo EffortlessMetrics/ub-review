@@ -116,7 +116,7 @@ pub(crate) fn after_run(root: &Path, seal: Seal<'_>) {
 }
 
 struct PacketOutcome {
-    dry_run: bool,
+    resolved: Value,
     gate: Value,
     manifest: Vec<u8>,
     outcome: Vec<u8>,
@@ -163,7 +163,7 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
     let packet = reduce_packet(root, None, posted)?;
     let event = crate::summary_render::latest_completed_summary_run(root)?;
     ensure!(
-        event.dry_run == packet.dry_run
+        event.describes(&packet.resolved)
             && packet.gate == *gate
             && sources::read(root, MANIFEST)? == packet.manifest
             && sources::read(root, OUTCOME)? == packet.outcome,
@@ -379,7 +379,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         }
     }
     Ok(PacketOutcome {
-        dry_run,
+        resolved,
         gate,
         manifest: serde_json::to_vec_pretty(&manifest)?,
         outcome: bytes,

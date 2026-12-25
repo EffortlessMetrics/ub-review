@@ -1118,6 +1118,52 @@ fn interrupted_same_commit_retry_does_not_borrow_the_previous_run() -> Result<()
 }
 
 #[test]
+fn latest_review_attempt_must_agree_with_the_recorded_plan() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let fixture = Fixture::new()?;
+    let out = fixture.packet("attempt", "", false)?;
+    let events = out.join("events.ndjson");
+    let original = fs::read(&events)?;
+    let verify = |expected| -> Result<()> {
+        for name in [
+            "reconcile-task-projections.py",
+            "verify-bun-review-artifacts.py",
+        ] {
+            super::finalized_outcome::verify_kind(&out, name, expected, "generic")?;
+        }
+        Ok(())
+    };
+    let initial = fixture.summary(&out)?;
+    assert!(initial.contains("Shadow CI `NOT_PROVEN`"));
+    verify(true)?;
+    for (key, value) in [
+        ("base", Value::from("other-base")),
+        ("head", Value::from("other-revision")),
+        ("profile", Value::from("other-profile")),
+        ("dry_run", Value::from(false)),
+    ] {
+        let mut stream = Vec::new();
+        for event in serde_json::Deserializer::from_slice(&original).into_iter::<Value>() {
+            let mut event = event?;
+            if event["kind"] == "run_started" {
+                assert_ne!(event["payload"][key], value);
+                event["payload"][key] = value.clone();
+            }
+            serde_json::to_writer(&mut stream, &event)?;
+            stream.push(b'\n');
+        }
+        fs::write(&events, stream)?;
+        let edited = fixture.summary(&out)?;
+        assert!(edited.contains("Recorded evidence unavailable"), "{key}");
+        assert!(!edited.contains("Shadow CI `"), "{key}");
+        verify(false)?;
+    }
+    fs::write(&events, original)?;
+    assert_eq!(fixture.summary(&out)?, initial);
+    Ok(())
+}
+
+#[test]
 fn saved_summary_checks_policy_and_admitted_diff_after_rehashing_sources() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let fixture = Fixture::new()?;

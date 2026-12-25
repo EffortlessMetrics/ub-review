@@ -1104,6 +1104,32 @@ def delivery(packet: Packet, verifier: Any, binding: dict | None, admission: dic
         ("publication_result", publication), ("model_disposition", model.get("disposition")))}
 
 
+def compare_fill(packet: Packet, path: str, document: dict, queue: dict, ledger: dict) -> None:
+    # An optional sensor and a proof planner skip can share a tool name.
+    # Only an entry for the same kind can account for a sensor.
+    present = {(row["kind"], row["check_id"]) for row in document["entries"] if isinstance(row, dict)
+               and all(isinstance(row.get(key), str) and row[key] for key in ("kind", "check_id"))}
+    if len(present) != len(document["entries"]):
+        packet.observe("compatibility_identity_mismatch", path)
+    optional = (document.get("schema") == "ub-review.fill_ledger.v1"
+                and document.get("catalog_scope") == "executed_work_queue_v1"
+                and document.get("investment_scope") == "optional_investment_v1")
+    for name, task in ledger.items():
+        if task.get("source") != "Sensor" or task["timing"].get("process_started_at") is None:
+            continue
+        # build_fill_ledger omits Required work. Both the immutable plan and
+        # replayed consumers must agree before applying that scope.
+        plan = queue.get(name, {}).get("plan_task")
+        consumers = task.get("consumers")
+        if (optional and isinstance(plan, dict) and plan.get("gate_policy") == "gate-required"
+                and isinstance(consumers, list) and consumers
+                and all(isinstance(item, dict) and item.get("requirement") == "Required"
+                        and item.get("value") == "GateCritical" for item in consumers)):
+            continue
+        if ("sensor", name.removeprefix("sensor-")) not in present:
+            packet.observe("executed_sensor_missing_from_fill", path, name)
+
+
 def compatibility(packet: Packet, queue: dict, candidates: dict, ledger: dict) -> None:
     """Preserve the older reader's important comparisons without conferring authority."""
     for path, key, identity in [("work_queue.json", "tasks", "id"),
@@ -1117,6 +1143,9 @@ def compatibility(packet: Packet, queue: dict, candidates: dict, ledger: dict) -
             doc = strict_json(data)
             if not isinstance(doc, dict) or not isinstance(doc.get(key), list) or len(doc[key]) > MAX_ROWS:
                 raise PacketError("invalid compatibility rows")
+            if key == "entries":
+                compare_fill(packet, path, doc, queue, ledger)
+                continue
             rows = {row[identity]: row for row in doc[key] if isinstance(row, dict)
                     and isinstance(row.get(identity), str)}
             if len(rows) != len(doc[key]):
@@ -1132,11 +1161,6 @@ def compatibility(packet: Packet, queue: dict, candidates: dict, ledger: dict) -
                     packet.observe("portfolio_revision_unavailable", path)
                 for name in sorted(set(candidates) - set(rows)):
                     packet.observe("compatibility_candidate_absent", path, name)
-            else:
-                for name, task in ledger.items():
-                    if (task.get("source") == "Sensor" and task["timing"].get("process_started_at") is not None
-                            and name.removeprefix("sensor-") not in rows):
-                        packet.observe("executed_sensor_missing_from_fill", path, name)
         except (OSError, ValueError, RecursionError):
             packet.observe("compatibility_unavailable", path)
 
@@ -1482,6 +1506,27 @@ def focused_display(argv: list[str], test: bool) -> str | None:
     return " ".join(arg if re.fullmatch(r"[-a-zA-Z0-9_./:]+", arg) else f"'{arg}'" for arg in argv)
 
 
+def verify_completed_run(packet: Packet, resolved: dict) -> None:
+    # The stream appends across retries. A newer start invalidates an older
+    # completion. Only the last completed generation can support this plan.
+    current = completed = None
+    for row in lines(packet, "events.ndjson"):
+        kind = row.get("kind")
+        require_fact(isinstance(kind, str), "run_event_mismatch")
+        if kind == "run_started":
+            current, completed = row.get("payload"), None
+            require_fact(isinstance(current, dict) and type(current.get("dry_run")) is bool
+                         and isinstance(current.get("run_pass"), str), "run_event_mismatch")
+        elif kind == "run_finished":
+            require_fact(current is not None, "run_event_mismatch")
+            current, completed = None, current
+    require_fact(completed is not None and completed["dry_run"] is resolved["dry_run"]
+                 and completed["run_pass"] == resolved["run_pass"]
+                 and all(isinstance(completed.get(field), str) and completed[field] == resolved.get(key)
+                         for field, key in (("base", "base"), ("head", "head"), ("profile", "profile_name"))),
+                 "run_event_mismatch")
+
+
 class Finalization:
     """Rebuild the shadow record from the same bounded snapshot as TaskLedger replay."""
 
@@ -1504,6 +1549,7 @@ class Finalization:
         self.resolved = self.data("resolved-plan.json")
         self.config = self.data("effective-config.json")
         self.metrics = self.data("review/metrics.json")
+        verify_completed_run(packet, self.resolved)
         dry = self.resolved["dry_run"]
         dirty = self.admission["worktree_dirty"]
         require_fact(type(dry) is bool and type(dirty) is bool and same(

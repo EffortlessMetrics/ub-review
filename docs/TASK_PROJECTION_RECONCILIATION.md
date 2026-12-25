@@ -183,6 +183,65 @@ subprocess logs and free-form diagnostic reasons. These reader/report limits do
 **not** bound production subprocess output or the complete gate packet; #1269
 still owns that work.
 
+## Exercise a candidate and a merge offline (#962)
+
+Use a clean, trusted workspace with the locked dependencies already cached,
+Git, Python 3.10 or later, Cargo and rustfmt. Use a new output directory.
+The profile's ordinary host limits apply on Cargo's build volume.
+
+```sh
+cargo xtask authority-integration --out target/authority-pair
+```
+
+This runs the workspace CLI twice on a temporary Rust project. A test of
+three items at 17 cents each passes with 51 on the fix and fails with 20 on
+the baseline plus the test. The second run reviews a two-parent merge that
+includes a separate change to the base. The PR head stays the same.
+The command checks the Git trees and parents, compares the two offline
+replays byte for byte and exercises the Action's shadow output command.
+A wrong PR head must produce no output tokens.
+
+Open `authority_integration_receipt.json`. Each run lists its identity,
+task dispositions, receipt references, releases, proof leases, sensor and
+worker counts, compatibility differences, delivery and outcome. A task with
+a recorded start can cover multiple subprocesses. The packet records
+fast formatting, late compilation, an actual repair, Impact proofs, an
+unsupported command and a deliberate timeout. Expect **NOT_PROVEN**.
+The legacy gate still decides enforcement. Model review is disabled.
+The artifact-only run binds its skip receipt and makes no post.
+
+The receipt also lists the negative controls and the expected findings from
+#915, #916 and #921. Keep both packet directories, `subject.bundle`,
+`settings.toml`, `invocation.json` and `source.json` with it. The invocation
+records the CLI digest. The source record distinguishes a clean checkout
+from a development run with local edits. The bundle contains only the
+generated Rust project's commits.
+
+To replay without building or executing either subject, use the same
+verifier revision and the four expected commit IDs from the original Git
+invocation. Supply `A` and `B` as the original and updated bases, `H` as
+the candidate and `S` as the reviewed merge. Keep the frozen directories
+unchanged.
+
+```sh
+pair=target/authority-pair
+python3 -I -B scripts/test-task-projections.py \
+  --authority-integration "$pair" --candidate-base "$A" --merge-base "$B" \
+  --pr-head "$H" --merge-result "$S" > target/authority-replay.json
+cmp "$pair/authority_integration_receipt.json" target/authority-replay.json
+```
+
+Only private copies receive the altered evidence. The reader requires the
+latest completed attempt to agree with the recorded plan. The fill ledger
+uses a pair of fields, kind and check ID, so a planner skip and a sensor
+with the same name remain distinct. Its optional scope excludes a Required
+sensor only when the queue and the replayed consumers agree.
+
+This command supplies local shadow evidence. A hosted upload, a real model
+review, confirmed delivery, and a protected queue decision each require
+their own current observations. The reduced tool inventory belongs only
+to the generated example.
+
 ## What remains before #957 closes
 
 Retain the exact source, configuration, report, verified packet, independent

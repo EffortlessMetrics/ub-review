@@ -90,6 +90,30 @@ pub(crate) fn plan_lane_model_display(plan: &Plan, lane_id: &str) -> Option<Stri
 pub(crate) struct SummaryRun {
     pub(crate) run_pass: String,
     pub(crate) dry_run: bool,
+    // Older event records can still delimit a legacy summary. A current
+    // finalization needs all three fields from the actual selected plan.
+    base: Option<String>,
+    head: Option<String>,
+    profile: Option<String>,
+}
+
+impl SummaryRun {
+    pub(crate) fn describes(&self, resolved: &serde_json::Value) -> bool {
+        resolved["dry_run"] == self.dry_run
+            && resolved["run_pass"] == self.run_pass
+            && self
+                .base
+                .as_ref()
+                .is_some_and(|base| resolved["base"] == *base)
+            && self
+                .head
+                .as_ref()
+                .is_some_and(|head| resolved["head"] == *head)
+            && self
+                .profile
+                .as_ref()
+                .is_some_and(|name| resolved["profile_name"] == *name)
+    }
 }
 
 /// Events append across retries. Only a finish after the latest start can

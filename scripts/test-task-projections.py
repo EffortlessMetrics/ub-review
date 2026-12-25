@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Executable #957 reconciliation regressions; no provider/network/process proofs."""
+"""Run #957 regressions or independently replay frozen #962 packets offline."""
 from __future__ import annotations
 
+import argparse
+import contextlib
 import copy
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -1513,24 +1516,376 @@ class Projections(unittest.TestCase):
             {"invalid_projection_rows", "invalid_projection_object"},
         )
 
+    def test_only_latest_completed_event_can_bind_current_finalization(self):
+        payload = {"base": "HEAD~1", "head": "HEAD", "profile": "gh-runner", "dry_run": False,
+                   "run_pass": "opened"}
+        start = {"kind": "run_started", "payload": payload}
+        finish = {"kind": "run_finished", "payload": {}}
+        older = {"kind": "run_started", "payload": {"dry_run": True, "run_pass": "manual"}}
+
+        def verify(rows):
+            (self.root / "events.ndjson").write_bytes(b"".join(map(subject.canonical, rows)))
+            subject.verify_completed_run(subject.Packet(self.root), dict(payload, profile_name="gh-runner"))
+
+        verify([older, finish, start, {"kind": "task_recorded"}, finish])
+        verify([older, start, finish])
+        for rows in [[], [finish], [start], [start, finish, start], [start, finish, finish],
+                     [start, finish, older, finish], [start, finish, {"kind": "run_started"}, finish],
+                     [dict(start, payload=dict(payload, dry_run=0)), finish],
+                     [dict(start, payload=dict(payload, head="other")), finish],
+                     [dict(start, payload=dict(payload, base="older")), finish],
+                     [dict(start, payload=dict(payload, profile="different")), finish],
+                     [dict(start, payload=dict(payload, run_pass="manual")), finish],
+                     [dict(start, payload=dict(payload, dry_run=True)), finish]]:
+            with self.subTest(rows=rows), self.assertRaisesRegex(subject.FinalizationError, "run_event_mismatch"):
+                verify(rows)
+
+    def test_fill_is_keyed_by_role_and_optional_investment_excludes_required_sensors(self):
+        name = "review/fill-ledger.json"
+        optional = {"schema": "ub-review.fill_ledger.v1", "catalog_scope": "executed_work_queue_v1",
+                    "investment_scope": "optional_investment_v1"}
+        sensor = {"kind": "sensor", "check_id": "fmt"}
+        skip = {"kind": "proof-skip", "check_id": "fmt"}
+
+        def observe(entries, *, required=True, scope=optional, planned=True):
+            write_json(self.root, name, dict(scope, entries=entries))
+            packet = subject.Packet(self.root)
+            role = ("Required", "GateCritical") if required else ("Optional", "Telemetry")
+            ledger = {"sensor-fmt": {"source": "Sensor", "timing": {"process_started_at": 0},
+                                      "consumers": [{"id": "compiler", "requirement": role[0], "value": role[1]}]}}
+            queue = {"sensor-fmt": {"plan_task": {"gate_policy": "gate-required" if planned else "review-context"}}}
+            subject.compatibility(packet, queue, {}, ledger)
+            self.assertFalse(packet.issues)
+            return {code for code, path, _ in packet.observations if path == name}
+
+        self.assertEqual(observe([sensor, skip], required=False, planned=False), set())
+        self.assertEqual(observe([skip]), set())
+        self.assertEqual(observe([sensor, sensor]), {"compatibility_identity_mismatch"})
+        self.assertEqual(observe([skip, skip]), {"compatibility_identity_mismatch"})
+        self.assertEqual(observe([{"check_id": "fmt"}]), {"compatibility_identity_mismatch"})
+        for flags in [{"scope": {}}, {"required": False}, {"planned": False},
+                      {"scope": dict(optional, catalog_scope="unknown")},
+                      {"scope": dict(optional, investment_scope="unknown")}]:
+            with self.subTest(flags=flags):
+                self.assertEqual(observe([skip], **flags), {"executed_sensor_missing_from_fill"})
+
+
     def test_historical_incident_corpus_preserves_every_expected_violation(self):
-        corpus = HERE.parent / "fixtures/authority-incidents"
-        manifest = json.loads((corpus / "manifest.json").read_bytes())
-        total = 0
-        for case in manifest["cases"]:
-            with self.subTest(case=case["id"]):
-                for source in case["files"]:
-                    data = (corpus / source["path"]).read_bytes()
-                    total += len(data)
-                    self.assertEqual(len(data), source["bytes"])
-                    self.assertEqual(hashlib.sha256(data).hexdigest(), source["sha256"])
-                result = subject.reconcile(corpus / case["id"], legacy=True)
-                codes = {x["code"] for x in result["issues"] + result["observations"]}
-                self.assertNotEqual(result["status"], "coherent")
-                self.assertIsNone(result["counts"]["ledger_tasks"])
-                self.assertTrue({x["code"] for x in case["expected_violations"]} <= codes, codes)
-        self.assertLessEqual(total, manifest["max_total_bytes"])
+        self.assertEqual([row["id"] for row in incident_evidence()], ["915", "916", "921"])
+
+
+def check_integration(condition: bool, reason: str) -> None:
+    if not condition:
+        raise ValueError(reason)
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def incident_evidence() -> list[dict]:
+    """Use the retained #961 bytes and expected codes. Never grant them current credit."""
+    corpus = subject.Packet(HERE.parent / "fixtures/authority-incidents")
+    manifest = subject.strict_json(corpus.read("manifest.json", required=True))
+    check_integration(manifest["schema"] == "ub-review.authority_incident_corpus.v1"
+                      and [case["id"] for case in manifest["cases"]] == ["915", "916", "921"],
+                      "incident inventory")
+    results, total = [], 0
+    for case in manifest["cases"]:
+        for source in case["files"]:
+            data = corpus.read(source["path"], required=True)
+            check_integration(source["path"].startswith(case["id"] + "/") and data is not None
+                              and len(data) == source["bytes"] and sha(data) == source["sha256"],
+                              "incident source mismatch")
+            total += len(data)
+        report = subject.reconcile(corpus.root / case["id"], legacy=True)
+        codes = {x["code"] for x in report["issues"] + report["observations"]}
+        expected = {x["code"] for x in case["expected_violations"]}
+        check_integration(report["status"] != "coherent" and report["counts"]["ledger_tasks"] is None
+                          and "finalized_outcome" not in report and expected and expected <= codes,
+                          f"incident {case['id']} no longer detected")
+        results.append({"id": case["id"], "status": report["status"], "expected": sorted(expected),
+                        "observed": sorted(codes), "sources": case["files"]})
+    check_integration(total <= manifest["max_total_bytes"] <= 65536, "incident byte budget")
+    return results
+
+
+def snapshot_inputs(source: Path, dest: Path) -> dict[str, dict]:
+    """Freeze the entire small pilot, including files needed only by the full verifier."""
+    check_integration(not source.is_symlink(), "symlink packet")
+    packet = subject.Packet(source)
+    pending, count = [packet.root], 0
+    while pending:
+        current = pending.pop()
+        for file in current.iterdir():
+            count += 1
+            check_integration(count <= 2 * subject.MAX_INPUT_FILES and not file.is_symlink(),
+                              "unexpected packet entry")
+            if file.is_dir():
+                pending.append(file)
+                continue
+            name = file.relative_to(packet.root).as_posix()
+            raw = packet.read(name, required=True)
+            check_integration(raw is not None, "missing integration source")
+            target = dest / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as out:
+                out.write(raw)
+    return packet.sources
+
+
+def negative_proofs(root: Path, report: dict, foreign: dict) -> list[dict]:
+    """One change at a time, after proving a byte-identical ledger round trip."""
+    ledger = "task_ledger_events.ndjson"
+    snapshot = "review/task_ledger_snapshot.json"
+    proofs = "review/proof_receipts.json"
+    gate = "review/gate_outcome.json"
+    outcome = "review/finalized_outcome.json"
+    manifest = "review/finalization_sources.json"
+    originals = {name: (root / name).read_bytes() for name in
+                 (ledger, snapshot, proofs, gate, outcome, manifest, "events.ndjson")}
+    binding = report["revision"]
+    events = [(row["task_id"], row["event"]) for row in map(subject.strict_json, originals[ledger].splitlines())]
+    sensor = "sensor-cargo-fmt"
+    results = []
+
+    def reject(label: str, token: str, changes: dict[str, bytes]) -> None:
+        check_integration(all(raw != originals[name] for name, raw in changes.items()), "unchanged control")
+        try:
+            for name, raw in changes.items():
+                (root / name).write_bytes(raw)
+            altered = subject.reconcile(root, require_finalized=True)
+        finally:
+            for name in changes:
+                (root / name).write_bytes(originals[name])
+        observed = sorted({x["code"] for x in altered["issues"]})
+        check_integration(altered["status"] == "contradictory" and token in observed
+                          and "finalized_outcome" not in altered, f"{label}: expected {token}, found {observed}")
+        results.append({"case": label, "expected": token, "observed": observed,
+                        "changes": {path: sha(raw) for path, raw in changes.items()}})
+
+    def reseal(rows: list, revision: dict) -> dict:
+        stream, terminal = verifier._task_ledger_self_test_artifacts(rows, revision)
+        return {ledger: stream, snapshot: terminal}
+
+    check_integration(all(data == originals[key] for key, data in reseal(events, binding).items()),
+                      "ledger replay differed")
+    reject("foreign_revision", "stale_revision", {ledger: verifier._task_ledger_self_test_records(events, foreign)})
+    reject("missing_task", "queue_sensor_without_ledger", reseal([e for e in events if e[0] != sensor], binding))
+    rows = subject.strict_json(originals[proofs])
+    rows.append(dict(rows[0], id="orphan-proof"))
+    reject("orphan_receipt", "receipt_without_task", {proofs: subject.canonical(rows)})
+    for label, event, token, copies in [
+            ("duplicate_terminal", "ProcessFinished", "invalid_transition", 2),
+            ("missing_release", "ResourcesReleased", "unreleased_resources", 0)]:
+        positions = [i for i, (key, payload) in enumerate(events) if key == sensor and event in payload]
+        check_integration(len(positions) == 1, "missing lifecycle witness")
+        i = positions[0]
+        changed = events[:i] + [events[i]] * copies + events[i + 1:]
+        reject(label, token, {ledger: verifier._task_ledger_self_test_records(changed, binding)})
+    reject("false_confirmation", "delivery_projection_mismatch",
+           {gate: subject.canonical(dict(subject.strict_json(originals[gate]), delivery_result="confirmed"))})
+    for key, value, token in [("delivery_result", "confirmed", "finalized_outcome_mismatch"),
+                              ("ci_evidence_result", "pass", "post_join_ci_mismatch")]:
+        data = subject.canonical(dict(subject.strict_json(originals[outcome]), **{key: value}))
+        version = dict(subject.strict_json(originals[manifest]), outcome_sha256=sha(data))
+        reject(key, token, {outcome: data, manifest: subject.canonical(version)})
+    stream = list(map(subject.strict_json, originals["events.ndjson"].splitlines()))
+    latest = next(row["payload"] for row in reversed(stream) if row["kind"] == "run_started")
+    latest["dry_run"] = not latest["dry_run"]
+    reject("wrong_execution_mode", "run_event_mismatch",
+           {"events.ndjson": b"".join(map(subject.canonical, stream))})
+    check_integration(subject.reconcile(root, require_finalized=True) == report, "replay changed after controls")
+    return results
+
+
+def frozen_json(root: Path, name: str):
+    return subject.strict_json((root / name).read_bytes())
+
+
+def lifecycles(root: Path, report: dict) -> list[dict]:
+    """Summarize all logical tasks, naming the unique command or sensor receipt of each process."""
+    rows = frozen_json(root, "review/task_ledger_snapshot.json")["tasks"]
+    accounting = frozen_json(root, "review/execution_accounting.json")
+    index = {row["task_id"]: row for row in accounting["tasks"]}
+    check_integration(len(rows) == len(index) == len(accounting["tasks"]) == report["counts"]["ledger_tasks"]
+                      and {row["id"] for row in rows} == set(index), "execution inventory mismatch")
+    result, references, phases = [], set(), set()
+    for offset, row in enumerate(rows):
+        task, times = row["id"], row["timing"]
+        event = index[task]
+        admitted = times.get("admitted_at") is not None
+        started = times.get("process_started_at") is not None
+        run, skip = row.get("execution_disposition"), row.get("non_execution_disposition")
+        ref = ((row.get("receipt") or {}).get("Created") or {}).get("reference")
+        check_integration(row["revision_digest"] == event["revision_digest"] == report["revision"]["digest"]
+                          and (run is None) != (skip is None) and started == (run is not None)
+                          and event["process_started"] is started and event.get("receipt_reference") == ref
+                          and row["resources_released"] is admitted
+                          and (times.get("resources_released_at") is not None) == admitted
+                          and event["state"] == row["state"], "terminal task mismatch")
+        if started:
+            check_integration(admitted and ref and ref not in references
+                              and all(times.get(name) is not None for name in
+                                      ("process_finished_at", "cleanup_finished_at", "receipt_recorded_at")),
+                              "non-unique or incomplete physical receipt")
+            references.add(ref)
+            if row["source"] == "Sensor":
+                check_integration(ref == f"sensors/{task.removeprefix('sensor-')}/ub-review-sensor-status.json",
+                                  "sensor receipt path")
+                sensor = frozen_json(root, ref)
+                check_integration(sensor["status"] == "ok" and run == "Succeeded", "missing sensor result")
+                phases.add(sensor["phase"])
+        result.append({"id": task, "source": row["source"], "state": row["state"],
+                       "authority": event["authority"], "started": started, "disposition": run or skip,
+                       "admitted": admitted, "released": row["resources_released"], "receipt": ref,
+                       "process_ms": times.get("process_ms"),
+                       "terminal_record": f"review/task_ledger_snapshot.json#/tasks/{offset}"})
+    counts = report["counts"]
+    check_integration(len(references) == accounting["physical_executions"]
+                      == counts["executed_sensor_tasks"] + counts["executed_proof_command_tasks"]
+                      and {"fast", "late"} <= phases, "missing physical sensor or proof")
+    dispositions = {(item["source"], item["disposition"]) for item in result}
+    check_integration({("Impact", "Succeeded"), ("Required", "TimedOut"), ("Required", "Unsupported"),
+                       ("Required", "Succeeded"), ("Required", "DeterministicFailure")} <= dispositions,
+                      "integration coverage missing")
+    return result
+
+
+def current_run(root: Path, expected: tuple, inventory: dict) -> tuple[dict, dict]:
+    stream = io.StringIO()
+    with contextlib.redirect_stdout(stream):
+        code = verifier.main(["verify-bun-review-artifacts.py", "--expected-repo-kind", "rust",
+                              "--require-finalized-outcome", str(root)])
+    check_integration(code == 0, "full artifact verification failed")
+    report = subject.reconcile(root, require_finalized=True)
+    check_integration(report["status"] == "coherent" and report["authority"] == "shadow-only"
+                      and report["coverage"]["task_ledger"] == "replay_verified"
+                      and not any(report[key] for key in ("input_unavailable", "issues", "issues_truncated",
+                                                          "observations_truncated")),
+                      "incomplete or contradictory integration packet")
+    outcome = report["finalized_outcome"]
+    canonical = frozen_json(root, "input/revision-admission.json")["identity_canonical"]
+    semantics, base, head, reviewed = expected
+    check_integration(verifier._canonical_revision_sides(canonical) == (semantics, head, reviewed)
+                      and outcome["base_commit"] == base and outcome["pr_head_commit"] == head
+                      and outcome["revision"] == report["revision"] and outcome["current_post"] is False,
+                      "packet does not match declared revision")
+    action = dict(base=base, reviewed=reviewed, pr_head=head, posting="artifact-only",
+                  post_outcome="skipped", model_mode="off")
+    tokens = subject.action_outputs(report, **action)
+    # Preserve the two commit roles even when candidate_head aliases both.
+    for key, wrong in (("pr_head", reviewed if head != reviewed else base),
+                       ("reviewed", head if head != reviewed else base)):
+        try:
+            subject.action_outputs(report, **dict(action, **{key: wrong}))
+        except subject.FinalizationError as error:
+            check_integration(str(error) == "stale_action_revision", "unexpected Action rejection")
+        else:
+            raise ValueError("stale Action revision accepted")
+    projection = {"tokens": dict(line.split("=", 1) for line in tokens.decode("ascii").splitlines()),
+                  "sha256": sha(tokens), "wrong_pr_head": "stale_action_revision",
+                  "wrong_reviewed": "stale_action_revision"}
+    gate = frozen_json(root, "review/gate_outcome.json")
+    delivery = gate["prepared_delivery"]
+    check_integration(outcome["posting"] == "artifact-only" and outcome["model_mode"] == "off"
+                      and outcome["review_availability"] == "disabled" and outcome["review_result"] == "not_proven"
+                      and outcome["delivery_result"] == delivery["kind"] == "not_needed"
+                      and delivery["sha256"] == inventory["review/github-review-skip.json"]["sha256"]
+                      and outcome["ci_evidence_result"] == "not_proven"
+                      and outcome["run_result"] == "evidence_unavailable", "unexpected final disposition")
+    obligations = {v["id"]: v["result"] for v in outcome["obligations"]}
+    required = {
+        "proof-policy:bounded": {"unavailable": "timed_out"},
+        "proof-policy:multiples": "satisfied",
+        "proof-policy:optional-tree": {"unavailable": "unsupported"},
+        "sensor:cargo-check": "satisfied", "sensor:cargo-fmt": "satisfied",
+    }
+    for name, expected_result in required.items():
+        check_integration(obligations.get(name) == expected_result,
+                          f"{name} lacks the expected disposition, inspect review/finalized_outcome.json")
+    check_integration(len(obligations) == len(outcome["obligations"]) == len(required),
+                      "unexpected required checks")
+    proofs = frozen_json(root, "review/proof_receipts.json")
+    check_integration(any(p["result"] == "discriminating" and "proof-policy:multiples" in p["requested_by"]
+                          and [c["exit_code"] for c in p["commands"]] == [0, 101] for p in proofs),
+                      "no discriminating repair")
+    tasks = lifecycles(root, report)
+    leases = frozen_json(root, "review/resource_leases.json")
+    metrics = frozen_json(root, "review/metrics.json")
+    check_integration(len(leases) == len(proofs) == metrics["resource_leases"] == metrics["proof_receipts"]
+                      and all(item["status"] == "granted" and item["revision"] == report["revision"]
+                              for item in leases)
+                      and sorted(item["consumer"] for item in leases) == sorted(p["id"] for p in proofs),
+                      "proof lease accounting mismatch")
+    counts = dict(report["counts"], admitted_tasks=sum(t["admitted"] for t in tasks),
+                  released_tasks=sum(t["released"] for t in tasks), proof_leases=len(leases),
+                  worker_tasks=sum(t["source"] == "Worker" for t in tasks))
+    check_integration(counts["worker_tasks"] == 0, "unexpected standalone worker")
+    check_integration(all(inventory[v["path"]] == v for v in report["source_artifacts"]),
+                      "reader and frozen sources differ")
+    return report, {"verification": {"full_artifact": "verified", "task_replay": report["status"]},
+                    "identity_canonical": canonical, "revision": report["revision"], "counts": counts,
+                    "tasks": tasks, "observations": report["observations"],
+                    "action_projection": projection, "prepared_delivery": delivery, "finalized_outcome": outcome,
+                    "sources": [inventory[key] for key in sorted(inventory)]}
+
+
+def authority_integration(source: Path, *, candidate_base: str, merge_base: str, pr_head: str,
+                          merge_result: str) -> dict:
+    """Verify two frozen runs. Expected revisions come from the caller, never from the packets."""
+    check_integration(source.is_dir() and not source.is_symlink(), "invalid authority integration root")
+    check_integration(len({candidate_base, merge_base, pr_head, merge_result}) == 4,
+                      "integration requires four distinct commits")
+    expected = {"candidate": ("candidate_head", candidate_base, pr_head, pr_head),
+                "merge": ("merge_result", merge_base, pr_head, merge_result)}
+    results, reports, sources = {}, {}, {}
+    with tempfile.TemporaryDirectory(prefix="ub-review-authority-") as temporary:
+        scratch = Path(temporary)
+        for name, revisions in expected.items():
+            root = scratch / name
+            root.mkdir()
+            sources[name] = snapshot_inputs(source / name, root)
+            reports[name], results[name] = current_run(root, revisions, sources[name])
+        # The base change is independent of the reviewed diff in this pilot.
+        # Both runs must use the same exact head tree, diff, config and profile.
+        def head_line(name: str) -> str:
+            return results[name]["identity_canonical"].splitlines()[3]
+
+        check_integration(head_line("candidate") == head_line("merge")
+                          and reports["candidate"]["revision"] != reports["merge"]["revision"]
+                          and all(sources["candidate"][key] == sources["merge"][key] for key in
+                                  ("effective-config.json", "resolved-profile.json",
+                                   "input/diff.patch", "input/changed-files.txt")), "unrelated integration runs")
+        for name, other in (("candidate", "merge"), ("merge", "candidate")):
+            results[name]["negative_controls"] = negative_proofs(scratch / name, reports[name],
+                                                                  reports[other]["revision"])
+    return {"schema": "ub-review.authority_integration_receipt.v1", "authority": "shadow-only",
+            "verifiers": {path.name: sha(path.read_bytes()) for path in
+                          (Path(__file__), Path(subject.__file__), Path(verifier.__file__),
+                           HERE / "reconcile-publication-boundaries.py", HERE / "reconcile-publication-boundaries-core.py")},
+            "expected": {"candidate_base": candidate_base, "merge_base": merge_base,
+                         "pr_head": pr_head, "merge_result": merge_result},
+            "runs": results, "incidents": incident_evidence(),
+            "incident_manifest_sha256": sha((HERE.parent / "fixtures/authority-incidents/manifest.json").read_bytes())}
+
+
+def integration_main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Replay the frozen #962 candidate and merge pair offline.")
+    parser.add_argument("--authority-integration", type=Path, required=True, metavar="PAIR")
+    for option in ("candidate-base", "merge-base", "pr-head", "merge-result"):
+        parser.add_argument("--" + option, required=True)
+    options = vars(parser.parse_args(argv))
+    try:
+        result = authority_integration(options.pop("authority_integration"), **options)
+    except (KeyError, ValueError, TypeError, IndexError, OSError, RecursionError) as error:
+        print(f"authority-integration: {error}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(subject.canonical(result))
+    return 0
 
 
 if __name__ == "__main__":
+    if any(arg.partition("=")[0] == "--authority-integration" for arg in sys.argv[1:]):
+        raise SystemExit(integration_main(sys.argv[1:]))
     unittest.main()

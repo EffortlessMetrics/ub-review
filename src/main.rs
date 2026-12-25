@@ -4605,7 +4605,9 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     let mut run_loop_tracker = RunLoopTracker::new();
     event_log.append(
         "run_started",
-        serde_json::json!({"base": args.review.base, "head": args.review.head, "profile": plan.profile_name, "dry_run": args.dry_run, "run_pass": run_pass.key(), "sensor_phases": args.sensor_phases.key()}),
+        // Trusted dry runs admit explicit objects independently of CLI
+        // default refs. Record the plan that will actually be serialized.
+        serde_json::json!({"base": plan.base, "head": plan.head, "profile": plan.profile_name, "dry_run": args.dry_run, "run_pass": run_pass.key(), "sensor_phases": args.sensor_phases.key()}),
     )?;
 
     fs::write(
