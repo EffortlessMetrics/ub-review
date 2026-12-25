@@ -64,31 +64,59 @@ fn production_roots(root: &Path, tree: &str) -> Result<ProductionRoots> {
             roots.mandatory.insert(path.to_owned());
         }
     }
-    for entry in manifest.get("lib").into_iter().chain(
-        manifest
-            .get("bin")
-            .and_then(toml::Value::as_array)
-            .into_iter()
-            .flatten(),
-    ) {
-        if let Some(path) = entry.get("path").and_then(toml::Value::as_str) {
+    // autobins controls discovery. Explicit name-only declarations
+    // still resolve to a conventional file with autobins = false.
+    let tracked = files.split_terminator('\0').collect::<BTreeSet<_>>();
+    let bins = manifest
+        .get("bin")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|entry| (entry, false));
+    for (entry, lib) in manifest
+        .get("lib")
+        .into_iter()
+        .map(|entry| (entry, true))
+        .chain(bins)
+    {
+        let path = if let Some(path) = entry.get("path").and_then(toml::Value::as_str) {
             ensure!(
-                path.starts_with("src/") && path.ends_with(".rs"),
+                path.starts_with("src/")
+                    && path.ends_with(".rs")
+                    && Path::new(path)
+                        .components()
+                        .all(|p| matches!(p, std::path::Component::Normal(_))),
                 "nonstandard Cargo production target"
             );
-            if entry.get("required-features").is_some() {
-                roots.feature_gated(path.to_owned());
-            } else {
-                roots.mandatory.insert(path.to_owned());
-            }
-        } else if let Some(name) = entry.get("name").and_then(toml::Value::as_str)
-            && entry.get("required-features").is_some()
-        {
-            roots.feature_gated(format!("src/bin/{name}.rs"));
-            roots.feature_gated(format!("src/bin/{name}/main.rs"));
+            Path::new(path)
+                .components()
+                .collect::<PathBuf>()
+                .to_str()
+                .context("invalid Cargo target")?
+                .to_owned()
+        } else if lib {
+            "src/lib.rs".to_owned()
+        } else {
+            let name = entry
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .context("missing Cargo binary name")?;
+            let mut paths = vec![
+                format!("src/bin/{name}.rs"),
+                format!("src/bin/{name}/main.rs"),
+            ];
             if package.get("name").and_then(toml::Value::as_str) == Some(name) {
-                roots.feature_gated("src/main.rs".to_owned());
+                paths.push("src/main.rs".to_owned());
             }
+            let mut matches = paths.into_iter().filter(|p| tracked.contains(p.as_str()));
+            let resolved = matches.next().context("unresolved Cargo binary")?;
+            ensure!(matches.next().is_none(), "ambiguous Cargo binary");
+            resolved
+        };
+        if entry.get("required-features").is_some() {
+            roots.feature_gated(path);
+        } else {
+            roots.mandatory.insert(path);
         }
     }
     Ok(roots)
@@ -222,6 +250,10 @@ pub(super) fn collect(root: &Path, tree: &str, harness: &mut Inputs) -> Result<I
         // library. Keep every declared root binary, and never decide
         // library ownership by a test-looking source path alone.
         if executable && !expected.includes(source) {
+            ensure!(
+                !source.starts_with("src/"),
+                "unresolved root executable {source}"
+            );
             continue;
         }
         found.insert(source.to_owned());
@@ -362,6 +394,36 @@ mod tests {
             "[package]\nname='helper'\nbuild='generate.rs'\n",
         )?;
         assert!(read().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn named_binaries_are_mandatory_even_when_discovery_is_disabled() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        git_text_owned(root, &["init", "-q"])?;
+        fs::create_dir_all(root.join("src/bin/second"))?;
+        fs::write(root.join("src/lib.rs"), "")?;
+        for path in ["src/main.rs", "src/bin/second/main.rs", "src/bin/third.rs"] {
+            fs::write(root.join(path), "fn main() {}")?;
+        }
+        for spelling in ["", "path='src/./main.rs'", "path='src/main.rs'"] {
+            fs::write(
+                root.join("Cargo.toml"),
+                format!(
+                    "[package]\nname='example'\nautobins=false\n[[bin]]\nname='example'\n{spelling}\n[[bin]]\nname='second'\n[[bin]]\nname='third'\n"
+                ),
+            )?;
+            git_text_owned(root, &["add", "src", "Cargo.toml"])?;
+            let tree = git_text_owned(root, &["write-tree"])?;
+            let roots = production_roots(root, tree.trim())?;
+            let mut seen = BTreeSet::from(
+                ["src/lib.rs", "src/bin/second/main.rs", "src/bin/third.rs"].map(str::to_owned),
+            );
+            assert!(!roots.witnessed(&seen));
+            seen.insert("src/main.rs".to_owned());
+            assert!(roots.witnessed(&seen));
+        }
         Ok(())
     }
 
