@@ -1723,7 +1723,7 @@ fn merge_proof_portfolio_candidate_tasks(
 /// `required` ORs together, request and receipt ids union (existing order
 /// first, then fresh-only), and kind/status/reason come from the fresh
 /// decision. Price the decision by the same rule as the candidate.
-fn merge_proof_portfolio_decisions(
+pub(crate) fn merge_proof_portfolio_decisions(
     existing: Vec<ProofPortfolioDecision>,
     fresh: Vec<ProofPortfolioDecision>,
 ) -> Vec<ProofPortfolioDecision> {

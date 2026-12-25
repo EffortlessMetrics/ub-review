@@ -333,23 +333,8 @@ pub(crate) fn render_review_efficiency_section(text: &mut String, out: &Path) {
     text.push_str("\n## Review efficiency\n\n");
     match read_gate_outcome(out) {
         Ok((gate, admitted, evidence)) => {
-            let unrequested = evidence.render(text, out, &admitted, &gate);
-            // Admission below restricts the conclusion to the gate-check
-            // vocabulary; calibration is never a substitute for this input.
-            let conclusion = admitted.conclusion.as_deref().unwrap_or("unknown");
-            let blocking_reasons = admitted.reasons.len();
-            text.push_str(&format!(
-                "- Compatibility Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`)\n"
-            ));
-            render_planner_required_proofs(text, &gate);
-            if let Some(count) = unrequested {
-                let noun = if count == 1 { "policy" } else { "policies" };
-                text.push_str(&format!(
-                    "- Advisory mode issued no requests for the `{count}` required proof {noun} matching this change. Use the trusted intelligent CI run for this revision to collect the evidence (`resolved-plan.json#/proof_policy/matched_required`).\n"
-                ));
-            } else {
-                render_configured_required_proofs(text, &gate);
-            }
+            let scope = evidence.render(text, out, &admitted, &gate);
+            render_compatibility_gate(text, &admitted, &gate, scope);
         }
         Err(reason) => {
             text.push_str(&format!(
@@ -364,6 +349,52 @@ pub(crate) fn render_review_efficiency_section(text: &mut String, out: &Path) {
         )),
     }
     render_calibration_summary(text, out);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProofSummary {
+    Admitted(Option<usize>),
+    Partial,
+    PolicyOnly,
+    Invalid,
+}
+
+fn render_compatibility_gate(
+    text: &mut String,
+    admitted: &crate::gate::GateCheckOutcome,
+    gate: &serde_json::Value,
+    scope: ProofSummary,
+) {
+    // Policy exit status is independent of the recorded outcome. Keep
+    // incomplete tasks visible after loss of unrelated telemetry, without
+    // presenting a successful count from a failed modern reconstruction.
+    let conclusion = admitted.conclusion.as_deref().unwrap_or("unknown");
+    let blocking_reasons = admitted.reasons.len();
+    if matches!(scope, ProofSummary::Invalid) {
+        text.push_str("- Gate: unavailable. The proof totals could not be verified. Recover the original packet or run the checks again on this revision.\n");
+        return;
+    }
+    if matches!(scope, ProofSummary::Partial | ProofSummary::PolicyOnly) {
+        text.push_str(&format!(
+            "- Unverified compatibility Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`). Recover the full packet before relying on this result.\n"
+        ));
+        if matches!(scope, ProofSummary::Partial) {
+            render_planner_required_proofs(text, gate);
+        }
+        return;
+    }
+    text.push_str(&format!(
+        "- Compatibility Gate: `{conclusion}` with `{blocking_reasons}` blocking reasons (`review/gate_outcome.json`)\n"
+    ));
+    render_planner_required_proofs(text, gate);
+    if let ProofSummary::Admitted(Some(count)) = scope {
+        let noun = if count == 1 { "policy" } else { "policies" };
+        text.push_str(&format!(
+            "- Advisory mode issued no requests for the `{count}` required proof {noun} matching this change. Use the trusted intelligent CI run for this revision to collect the evidence (`resolved-plan.json#/proof_policy/matched_required`).\n"
+        ));
+    } else {
+        render_configured_required_proofs(text, gate);
+    }
 }
 
 fn render_available_review_metrics(text: &mut String, metrics: &serde_json::Value) {
@@ -995,9 +1026,26 @@ impl RecordedEvidence {
         out: &Path,
         admitted: &crate::gate::GateCheckOutcome,
         gate: &serde_json::Value,
-    ) -> Option<usize> {
-        let mut unrequested = None;
-        if let Ok(recorded) = crate::finalized_outcome::shadow::recorded(out, gate)
+    ) -> ProofSummary {
+        use crate::finalized_outcome::shadow;
+        let recorded = shadow::recorded(out, gate);
+        let mut scope = if matches!(recorded, Ok(None)) {
+            ProofSummary::Admitted(None)
+        } else if let Ok(planner) = shadow::check_summary_proofs(out, gate) {
+            if planner.proven == 0 && planner.unproven > 0 {
+                ProofSummary::Partial
+            } else {
+                ProofSummary::PolicyOnly
+            }
+        } else if self.gate_result.is_none() {
+            // A policy-only receipt can report its raw compatibility
+            // field, but cannot restore missing modern proof evidence.
+            ProofSummary::PolicyOnly
+        } else {
+            ProofSummary::Invalid
+        };
+        if !matches!(scope, ProofSummary::Invalid)
+            && let Ok(recorded) = recorded
             && self.coherent(
                 out,
                 admitted.conclusion.as_deref().unwrap_or_default(),
@@ -1011,7 +1059,7 @@ impl RecordedEvidence {
             )
         {
             let delivery = if let Some(outcome) = &recorded {
-                unrequested = outcome.advisory_unrequested;
+                scope = ProofSummary::Admitted(outcome.advisory_unrequested);
                 render_shadow_result(
                     text,
                     &outcome.result,
@@ -1075,7 +1123,7 @@ impl RecordedEvidence {
             "- Reviewed `{}` `{}`. This packet applies only to its recorded revision.\n",
             self.revision.semantics, self.revision.reviewed_commit
         ));
-        unrequested
+        scope
     }
 }
 
@@ -1805,6 +1853,32 @@ mod tests {
                 serde_json::to_vec(&gate)?,
             )?;
             bind_gate_fixture(out)?;
+            // The modern gate on its own is not a completed proof packet.
+            let mut incomplete_packet = String::new();
+            render_review_efficiency_section(&mut incomplete_packet, out);
+            assert!(incomplete_packet.contains("Gate: unavailable"));
+            assert!(!incomplete_packet.contains("Configured Required proofs:"));
+            // Preserve the pre-transaction v1 gate accounting contract.
+            let gate_path = out.join("review/gate_outcome.json");
+            let mut legacy: serde_json::Value = serde_json::from_slice(&fs::read(&gate_path)?)?;
+            let fields = legacy.as_object_mut().context("gate fields")?;
+            for field in [
+                "code_gate_result",
+                "prepared_delivery",
+                "delivery_result",
+                "delivery_attempt",
+                "delivery_reason",
+                "delivery_receipt_sha256",
+                "delivery_review_sha256",
+            ] {
+                fields.remove(field);
+            }
+            fs::write(gate_path, serde_json::to_vec(&legacy)?)?;
+            let (gate, admission, evidence) = read_gate_outcome(out).map_err(anyhow::Error::msg)?;
+            assert_eq!(
+                evidence.render(&mut String::new(), out, &admission, &gate),
+                ProofSummary::Admitted(None)
+            );
             let mut summary = String::new();
             render_review_efficiency_section(&mut summary, out);
             assert!(

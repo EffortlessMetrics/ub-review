@@ -198,6 +198,56 @@ required = true
         assert!(!text.contains("`0/0` passed"), "{text}");
         assert!(text.contains("Shadow CI `NOT_PROVEN`"), "{text}");
     }
+    let gate_path = packet.join("review/gate_outcome.json");
+    let original = fs::read(&gate_path)?;
+    let sealed = fs::read(packet.join(MANIFEST))?;
+    for planner in [false, true] {
+        let mut edited = gate.clone();
+        if planner {
+            edited["planner_required_proofs"]["total"] = json!(4);
+            edited["planner_required_proofs"]["proven"] = json!(4);
+        } else {
+            edited["required_proof"] = json!({"matched":1,"passed":1,"failed":0,"skipped":0});
+        }
+        let bytes = serde_json::to_vec_pretty(&edited)?;
+        fs::write(&gate_path, &bytes)?;
+        let mut manifest: Value = serde_json::from_slice(&sealed)?;
+        manifest["delivery_sources"]["review/gate_outcome.json"] =
+            json!(format!("{:x}", Sha256::digest(&bytes)));
+        let source = edited.as_object_mut().context("gate object")?;
+        for field in [
+            "publication_result",
+            "gate_result",
+            "delivery_result",
+            "delivery_attempt",
+            "delivery_reason",
+            "delivery_receipt_sha256",
+            "delivery_review_sha256",
+        ] {
+            source.remove(field);
+        }
+        manifest["gate_source_sha256"] = json!(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&edited)?)
+        ));
+        for resealed in [false, true] {
+            let mut current = sealed.clone();
+            if resealed {
+                current = serde_json::to_vec_pretty(&manifest)?;
+            }
+            fs::write(packet.join(MANIFEST), current)?;
+            run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+            let text = fs::read_to_string(packet.join("running-summary.md"))?;
+            assert!(!text.contains("`1/1` passed"), "{text}");
+            assert!(!text.contains("`4/4` proven"), "{text}");
+            assert!(!text.contains("Compatibility Gate: `pass`"), "{text}");
+            assert!(!text.contains("Shadow CI `"), "{text}");
+            assert!(text.contains("Recorded evidence unavailable."), "{text}");
+            assert!(!text.contains(expected), "{text}");
+        }
+    }
+    fs::write(&gate_path, original)?;
+    fs::write(packet.join(MANIFEST), sealed)?;
     // A changed request list must not supply policy guidance on saved replay.
     write_file(
         &packet.join("review/proof_requests.json"),
@@ -206,6 +256,7 @@ required = true
     run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
     let text = fs::read_to_string(packet.join("running-summary.md"))?;
     assert!(!text.contains(expected), "{text}");
+    assert!(!text.contains("`0/0` passed"), "{text}");
     assert!(text.contains("Recorded evidence unavailable."), "{text}");
     Ok(())
 }

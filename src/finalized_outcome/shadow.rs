@@ -16,6 +16,8 @@ use sources::Sources;
 mod checks;
 pub(crate) use checks::{Guidance, Problem};
 mod projections;
+mod proof_summary;
+pub(crate) use proof_summary::check_summary_proofs;
 mod reporter;
 pub(crate) use reporter::record_reporter;
 mod sources;
