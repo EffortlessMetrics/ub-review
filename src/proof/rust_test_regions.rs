@@ -433,12 +433,12 @@ fn raw_string_closes_at(chars: &[char], from: usize, hashes: usize) -> bool {
 }
 
 /// A `r"…"` literal only starts where the preceding code character cannot be
-/// part of an identifier, allowing the byte-string `br"…"` spelling.
+/// part of an identifier. Raw byte and C strings use `br` and `cr`.
 fn raw_string_prefix_allowed(code: &str) -> bool {
     let mut tail = code.chars().rev();
     match tail.next() {
         None => true,
-        Some('b') => !tail.next().is_some_and(is_identifier_char),
+        Some('b' | 'c') => !tail.next().is_some_and(is_identifier_char),
         Some(ch) => !is_identifier_char(ch),
     }
 }
@@ -503,6 +503,23 @@ mod tests {
     fn rust_test_regions_ignores_braces_in_strings_and_comments() -> anyhow::Result<()> {
         let content = "pub fn f() -> &'static str {\n    // } not a brace\n    /* nested /* } */ still */\n    let _ = \"} {\";\n    let _ = r#\"} {\"#;\n    let _ = '}';\n    let _ = '\\'';\n    \"ok\"\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n";
         assert_eq!(regions(content)?, vec![TestRegion { start: 11, end: 15 }]);
+        Ok(())
+    }
+
+    #[test]
+    fn raw_literal_contents_are_neither_test_regions_nor_item_boundaries() -> anyhow::Result<()> {
+        for prefix in ["r", "br", "cr"] {
+            for hashes in ["#", "##", "#####"] {
+                let content = format!(
+                    "let text = {prefix}{hashes}\"\n\"\nfn fixture() {{\n}}\n\n#[test]\nfn pretend() {{\n}}\n\"\n\"{hashes};\n"
+                );
+                assert!(regions(&content)?.is_empty(), "{content}");
+                assert!(
+                    file_blocks(&content).is_some_and(|blocks| blocks.is_empty()),
+                    "{content}"
+                );
+            }
+        }
         Ok(())
     }
 

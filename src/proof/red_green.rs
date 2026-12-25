@@ -80,6 +80,21 @@ impl CargoWitness {
         matches!(self, Self::Cases(cases) if !cases.is_empty() && cases.iter().all(|(name, _)| name == target))
     }
 
+    /// A bare test attribute can be an imported proc macro. Never admit
+    /// a newly isolated function by spelling alone for a unit comparison.
+    /// Integration commands have a separate two-sided production-input
+    /// inventory which must exclude every transplanted path.
+    pub(super) fn permits_inserted_test(&self, file: &str, name: &str) -> bool {
+        let Self::Cases(cases) = self else {
+            return false;
+        };
+        if let Some(target) = self.integration_root() {
+            return self.only_harness(target);
+        }
+        let harness = format!("unittests {file}");
+        self.only_harness(&harness) && cases.contains(&(harness, name.to_owned()))
+    }
+
     /// Only an observed, single root integration harness permits limiting
     /// the test transplant to tests/. Neither a request label nor a filter
     /// proves which binary Cargo actually ran.
@@ -654,6 +669,7 @@ where
         proof_id: Some(&task.id),
         cargo_integration,
         allow_test_tree_only,
+        head_witness: Some(&head_witness),
     };
     let base_root = match prepare_base_plus_tests(root, out, request) {
         Ok(path) => path,
@@ -1394,6 +1410,7 @@ fn classifies_boundary() {{ {update} assert_eq!(example::classify(common::LIMIT)
             BasePlusTestsRequest {
                 diff: &diff,
                 proof_id: None,
+                head_witness: None,
                 cargo_integration: Some("tests/boundary.rs"),
                 allow_test_tree_only: true,
             },

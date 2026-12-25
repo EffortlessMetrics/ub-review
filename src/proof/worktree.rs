@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
-use super::rust_test_regions::file_blocks;
+use super::{red_green::CargoWitness, rust_test_regions::file_blocks};
 use crate::*;
 
 mod integration;
@@ -89,6 +89,7 @@ pub(crate) struct BasePlusTestsRequest<'a> {
     pub(crate) proof_id: Option<&'a str>,
     pub(crate) cargo_integration: Option<&'a str>,
     pub(crate) allow_test_tree_only: bool,
+    pub(crate) head_witness: Option<&'a CargoWitness>,
 }
 
 impl<'a> From<&'a DiffContext> for BasePlusTestsRequest<'a> {
@@ -96,6 +97,7 @@ impl<'a> From<&'a DiffContext> for BasePlusTestsRequest<'a> {
         Self {
             diff,
             cargo_integration: None,
+            head_witness: None,
             allow_test_tree_only: false,
             proof_id: None,
         }
@@ -111,7 +113,13 @@ pub(crate) fn prepare_base_plus_tests_worktree(
     // A named integration binary does not run independent unit-test
     // hunks. Keep those out of the compiled library even when they could
     // be split cleanly. Preserve the general selection for other commands.
-    let mut selection = base_plus_tests_selection(root, diff)?;
+    let mut selection = base_plus_tests_selection(
+        root,
+        BasePlusTestsRequest {
+            head_witness: request.head_witness,
+            ..diff.into()
+        },
+    )?;
     let unit_hunks =
         selection.refusal.is_none() && selection.files.iter().any(|row| row.mode == "hunk-split");
     let scoped = (selection.mixed_rust || unit_hunks)
@@ -242,6 +250,7 @@ pub(crate) fn base_plus_tests_selection<'a>(
     let BasePlusTestsRequest {
         diff,
         cargo_integration,
+        head_witness,
         ..
     } = request.into();
     let mut files = Vec::new();
@@ -374,7 +383,7 @@ pub(crate) fn base_plus_tests_selection<'a>(
             ));
             continue;
         }
-        match classify_rust_patch_file(root, &old_rev, diff, file)? {
+        match classify_rust_patch_file(root, &old_rev, diff, file, head_witness)? {
             RustFileDecision::Split { slices, dropped } => {
                 sections.push(render_selected_slices(file, &slices)?);
                 selection.files.push(BasePlusTestsFileSelection {
@@ -439,6 +448,7 @@ fn classify_rust_patch_file(
     old_rev: &str,
     diff: &DiffContext,
     file: &PatchFile,
+    head_witness: Option<&CargoWitness>,
 ) -> Result<RustFileDecision> {
     if file.hunks.is_empty() {
         return Ok(RustFileDecision::Excluded(
@@ -509,7 +519,17 @@ fn classify_rust_patch_file(
                     ));
                 }
                 None if boundaries.as_ref().is_some_and(|(old, head)| {
-                    isolated_test_insertion(&hunk.lines[range.clone()], &head_regions, old, head)
+                    isolated_test_insertion(
+                        &hunk.lines[range.clone()],
+                        &head_regions,
+                        old,
+                        head,
+                        |name| {
+                            head_witness.is_some_and(|observed| {
+                                observed.permits_inserted_test(&file.new_path, name)
+                            })
+                        },
+                    )
                 }) =>
                 {
                     kept.push(range)
@@ -609,6 +629,7 @@ fn isolated_test_insertion(
     regions: &[TestRegion],
     old: &std::collections::BTreeMap<usize, usize>,
     head: &std::collections::BTreeMap<usize, usize>,
+    observed_test: impl FnOnce(&str) -> bool,
 ) -> bool {
     let Some(offset) = lines
         .iter()
@@ -672,6 +693,7 @@ fn isolated_test_insertion(
                 !name.is_empty()
                     && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
                     && matches!(tail, " {" | " -> Result<()> {")
+                    && observed_test(name)
             }),
         _ => false,
     }
@@ -903,6 +925,7 @@ mod tests {
                         proof_id: Some(if scoped { "integration" } else { "general" }),
                         cargo_integration: scoped.then_some("tests/boundary.rs"),
                         allow_test_tree_only: scoped,
+                        head_witness: None,
                     },
                 );
                 if scoped {
@@ -1006,6 +1029,7 @@ mod tests {
                     proof_id: Some("test"),
                     cargo_integration: Some("tests/boundary.rs"),
                     allow_test_tree_only: true,
+                    head_witness: None,
                 },
             )
             .err()
@@ -1211,14 +1235,26 @@ mod tests {
             format!("{source}\n#[test]\nfn check() -> Result<()> {{\n    Ok(())\n}}\n"),
         )?;
         let head = commit_all(root, "test")?;
-        let selected =
-            base_plus_tests_selection(root, &diff_context(&fork, &head, &["src/lib.rs"]))?;
+        let witness = CargoWitness::Cases(BTreeSet::from([(
+            "unittests src/lib.rs".to_owned(),
+            "check".to_owned(),
+        )]));
+        let select = |base: &str| {
+            let diff = diff_context(base, &head, &["src/lib.rs"]);
+            base_plus_tests_selection(
+                root,
+                BasePlusTestsRequest {
+                    head_witness: Some(&witness),
+                    ..(&diff).into()
+                },
+            )
+        };
+        let selected = select(&fork)?;
         assert!(selected.patch.contains("+fn check() -> Result<()> {"));
         run_test_command(root, "git", &["checkout", "-b", "advanced", &fork])?;
         fs::write(&path, format!("// changed baseline\n{source}"))?;
         let base = commit_all(root, "advance")?;
-        let selection =
-            base_plus_tests_selection(root, &diff_context(&base, &head, &["src/lib.rs"]))?;
+        let selection = select(&base)?;
         assert!(
             selection.refusal.is_some() && selection.patch.is_empty(),
             "{selection:?}"

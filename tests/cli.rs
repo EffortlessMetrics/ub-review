@@ -11090,3 +11090,178 @@ required = true
     assert_eq!(outcomes, ["discriminating", "discriminating"]);
     Ok(())
 }
+
+#[test]
+fn raw_c_string_data_cannot_be_transplanted_as_a_test() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"text\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"text\"\nversion = \"0.1.0\"\n",
+    )?;
+    init_minimal_repo(&repo)?;
+    // Both real revisions pass. Only importing new production data without
+    // the new answer makes this unchanged test fail on the baseline.
+    let base = r###"pub fn answer() -> usize {
+    42
+}
+
+pub const TEXT: &std::ffi::CStr = cr#"
+"
+fn fixture() {
+    42
+}
+"
+"#;
+
+#[test]
+fn regression() {
+    if TEXT.to_string_lossy().contains("not_a_test") {
+        assert_eq!(answer(), 43);
+    }
+}
+"###;
+    let head = base.replacen("    42", "    43", 1).replace(
+        "    42\n}\n",
+        "    42\n}\n\n#[test]\nfn not_a_test() {\n}\n",
+    );
+    for (label, source) in [("base text", base), ("new text", head.as_str())] {
+        write_file(&repo.join("src/lib.rs"), source)?;
+        run(&repo, "git", &["add", "."])?;
+        run(&repo, "git", &["commit", "-m", label])?;
+    }
+    let config = dir.join("config.toml");
+    write_file(
+        &config,
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "text"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "cargo test --locked --offline --lib regression -- --exact"
+reason = "Check the unmodified test with the actual baseline data"
+cost = "focused-test"
+timeout_sec = 60
+required = true
+"#,
+    )?;
+    run_offline_cargo_proof(dir, &config)?;
+    let out = dir.join("packet");
+    let proof = read_json(&out.join("review/proof_receipts.json"))?;
+    let row = &proof[0];
+    assert_eq!(row["result"], "non_discriminating", "{row}");
+    for side in [0, 1] {
+        assert_eq!(row["commands"][side]["exit_code"], 0);
+    }
+    let id = json_str_field(row, "id")?;
+    assert!(
+        !out.join(format!("proof/{id}/base-plus-tests/base-plus-tests.patch"))
+            .exists()
+    );
+    assert_eq!(
+        read_json(&out.join("review/finalized_outcome.json"))?["ci_evidence_result"],
+        "not_proven"
+    );
+    for script in [
+        "reconcile-task-projections.py",
+        "verify-bun-review-artifacts.py",
+    ] {
+        finalized_outcome::verify(&out, script, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_shadowed_test_attribute_cannot_supply_the_baseline_fix() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname=\"alias\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[dependencies]\nshadow={path=\"shadow\"}\n",
+    )?;
+    write_file(
+        &repo.join("shadow/Cargo.toml"),
+        "[package]\nname=\"shadow\"\nversion=\"0.1.0\"\nedition=\"2021\"\n[lib]\nproc-macro=true\n",
+    )?;
+    write_file(
+        &repo.join("shadow/src/lib.rs"),
+        "use proc_macro::TokenStream;\n#[proc_macro_attribute]\npub fn identity(_: TokenStream, item: TokenStream) -> TokenStream { item }\n",
+    )?;
+    init_minimal_repo(&repo)?;
+    run(&repo, "cargo", &["generate-lockfile", "--offline"])?;
+    let base = r#"use shadow::identity as test;
+use fallback::*;
+
+pub fn answer() -> usize {
+    42
+}
+
+mod fallback {
+    pub fn ordinary() {}
+}
+
+mod checks {
+    #[test]
+    fn selected() { super::ordinary(); }
+}
+"#;
+    let head = base.replace("    42", "    43").replace(
+        "\nmod checks {",
+        "\n#[test]\nfn ordinary() {\n    assert_eq!(answer(), 43);\n}\n\nmod checks {",
+    );
+    for (label, source) in [("fallback", base), ("override", head.as_str())] {
+        write_file(&repo.join("src/lib.rs"), source)?;
+        run(&repo, "git", &["add", "."])?;
+        run(&repo, "git", &["commit", "-m", label])?;
+    }
+    let config = dir.join("config.toml");
+    write_file(
+        &config,
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "ordinary"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "cargo test --locked --offline --lib selected"
+reason = "Observe the selected test without replacing its implementation"
+cost = "focused-test"
+timeout_sec = 60
+required = true
+"#,
+    )?;
+    run_offline_cargo_proof(dir, &config)?;
+    let out = dir.join("packet");
+    let proof = read_json(&out.join("review/proof_receipts.json"))?;
+    let row = &proof[0];
+    assert_eq!(row["commands"][0]["exit_code"], 0, "{row}");
+    assert_eq!(row["result"], "base_patch_failed", "{row}");
+    assert_eq!(row["commands"][1]["status"], "skipped");
+    let id = json_str_field(row, "id")?;
+    assert!(
+        !out.join(format!("proof/{id}/base-plus-tests/base-plus-tests.patch"))
+            .exists()
+    );
+    for script in [
+        "reconcile-task-projections.py",
+        "verify-bun-review-artifacts.py",
+    ] {
+        finalized_outcome::verify(&out, script, true)?;
+    }
+    Ok(())
+}
