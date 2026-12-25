@@ -41,6 +41,25 @@ pub(crate) struct WatchdogRunObservation {
 }
 
 impl WatchdogRunObservation {
+    // A missing ID is unknown, never an older observation numbered zero.
+    // Only a positively ordered earlier run or attempt can be superseded.
+    fn prevents_selection(&self, sha: &str, latest: Option<&Self>) -> bool {
+        let subject = self.sha.trim();
+        if let Some(latest) = latest {
+            if self.run_id > 0 && self.run_id < latest.run_id {
+                return false;
+            }
+            if self.run_id == latest.run_id {
+                if self.attempt > 0 && self.attempt < latest.attempt {
+                    return false;
+                }
+                // A native run ID cannot refer to two different heads.
+                return self.attempt == 0 || subject != sha;
+            }
+        }
+        subject.is_empty() || (subject == sha && (self.run_id == 0 || self.attempt == 0))
+    }
+
     fn is_completed(&self) -> bool {
         self.status.trim().eq_ignore_ascii_case("completed")
     }
@@ -273,7 +292,7 @@ fn required_proof_orphaned(
 /// identical input always yields an identical artifact, and no branch can
 /// serialize `pass` without a trusted exact-head gate artifact.
 ///
-/// Precedence (documented decision): a still-running head within the deadline
+/// After selecting an unambiguous identity, a still-running head within the deadline
 /// stays `pending` first, so a transient state never prematurely reds a head
 /// that may still complete; a crashed coordinator and an orphaned proof then
 /// win over any surviving artifact, because they mean the verdict substrate is
@@ -285,8 +304,23 @@ pub(crate) fn build_gate_watchdog(obs: &WatchdogObservations) -> GateWatchdog {
     let selected = obs
         .runs
         .iter()
-        .filter(|r| r.sha.trim() == sha)
+        .filter(|r| r.sha.trim() == sha && r.run_id > 0 && r.attempt > 0)
         .max_by_key(|r| (r.run_id, r.attempt));
+    if obs
+        .runs
+        .iter()
+        .any(|run| run.prevents_selection(sha, selected))
+    {
+        return GateWatchdog::inconclusive(
+            sha,
+            "incomplete-run",
+            format!(
+                "missing or conflicting run identity prevents selecting the newest attempt for head {sha}"
+            ),
+            format!("sha:{sha}"),
+            "re-observe the head, run ID and attempt for each potentially current run",
+        );
+    }
     let conflicting_observations = selected.is_some_and(|latest| {
         obs.runs.iter().any(|run| {
             run.sha.trim() == sha
@@ -314,7 +348,7 @@ pub(crate) fn build_gate_watchdog(obs: &WatchdogObservations) -> GateWatchdog {
     // 2. A crashed coordinator — or one whose marker is bound to a different
     //    head — makes the verdict substrate untrustworthy. A stale-SHA marker
     //    cannot vouch for the current head any more than a crashed one can.
-    if obs.coordinator.present {
+    if obs.coordinator.present || obs.coordinator.crashed {
         let marker = &obs.coordinator;
         let stale_marker = !marker_matches(
             marker.sha.as_deref(),
@@ -324,7 +358,7 @@ pub(crate) fn build_gate_watchdog(obs: &WatchdogObservations) -> GateWatchdog {
             sha,
         );
         if marker.crashed || stale_marker {
-            let detail = if stale_marker {
+            let detail = if !marker.crashed && stale_marker {
                 format!(
                     "coordinator marker {:?} is missing the exact run or attempt for head {sha}",
                     marker.sha
@@ -508,6 +542,28 @@ pub(crate) fn build_gate_watchdog(obs: &WatchdogObservations) -> GateWatchdog {
 /// `review/gate_watchdog.json` artifact under `--out`. Artifact-only; never
 /// touches GitHub, branch protection, or any live provider state.
 pub(crate) fn cmd_gate_watchdog(args: GateWatchdogArgs) -> Result<()> {
+    use std::io::Write;
+
+    // The receipt is current only for this invocation. Withdraw our earlier
+    // result even when the new observation is absent or malformed. The frozen
+    // input is read-only and must never alias the output.
+    let review_dir = args.out.join("review");
+    let out_path = review_dir.join("gate_watchdog.json");
+    if out_path.try_exists()? {
+        anyhow::ensure!(
+            review_dir.symlink_metadata()?.is_dir()
+                && out_path.symlink_metadata()?.is_file()
+                && args.observations.canonicalize().ok().as_ref()
+                    != Some(&out_path.canonicalize()?),
+            "watchdog requires distinct observation and receipt files in a regular review directory"
+        );
+        let previous: serde_json::Value = serde_json::from_slice(&fs::read(&out_path)?)?;
+        anyhow::ensure!(
+            previous["schema"] == GATE_WATCHDOG_SCHEMA,
+            "refusing to replace an unrelated watchdog output"
+        );
+        crate::remove_stale_file(&out_path)?;
+    }
     let bytes = fs::read(&args.observations)
         .with_context(|| format!("read frozen observations {}", args.observations.display()))?;
     let observations: WatchdogObservations = serde_json::from_slice(&bytes)
@@ -519,10 +575,14 @@ pub(crate) fn cmd_gate_watchdog(args: GateWatchdogArgs) -> Result<()> {
     );
     let watchdog = build_gate_watchdog(&observations);
 
-    let review_dir = args.out.join("review");
     fs::create_dir_all(&review_dir).with_context(|| format!("create {}", review_dir.display()))?;
-    let out_path = review_dir.join("gate_watchdog.json");
-    fs::write(&out_path, serde_json::to_vec_pretty(&watchdog)?)
+    anyhow::ensure!(
+        review_dir.symlink_metadata()?.is_dir(),
+        "expected a regular review directory"
+    );
+    let receipt = serde_json::to_vec_pretty(&watchdog)?;
+    fs::File::create_new(&out_path)
+        .and_then(|mut file| file.write_all(&receipt))
         .with_context(|| format!("write {}", out_path.display()))?;
 
     println!(

@@ -17610,6 +17610,10 @@ def require_gate_watchdog(root: pathlib.Path) -> None:
     receipt_pointer = watchdog.get("receipt_pointer")
     if not isinstance(receipt_pointer, str) or not receipt_pointer:
         fail(f"gate watchdog receipt_pointer is not a non-empty string: {receipt_pointer!r}")
+    if state == "terminal":
+        identity = re.fullmatch(r"review/gate_outcome\.json@run=([1-9][0-9]{0,19})/attempt=([1-9][0-9]{0,19})", receipt_pointer)
+        if identity is None or any(int(value) >= 2**64 for value in identity.groups()):
+            fail("gate watchdog terminal pointer requires a positive run ID and attempt")
 
 
 def self_test_gate_watchdog_contract() -> None:
@@ -17635,7 +17639,7 @@ def self_test_gate_watchdog_contract() -> None:
             "conclusion": "pass",
             "reason": "exact-head-terminal",
             "detail": "exact-head run 42 completed with gate conclusion pass",
-            "receipt_pointer": "review/gate_outcome.json@run=42",
+            "receipt_pointer": "review/gate_outcome.json@run=42/attempt=2",
         }
         base.update(overrides)
         return base
@@ -17703,6 +17707,11 @@ def self_test_gate_watchdog_contract() -> None:
             "must be pass, fail, or inconclusive",
         ),
         ("empty receipt pointer", terminal(receipt_pointer=""), "receipt_pointer is not"),
+        *[(f"unbound terminal pointer {suffix}", terminal(receipt_pointer="review/gate_outcome.json@" + suffix),
+           "positive run ID and attempt") for suffix in (
+               "run=42", "run=0/attempt=1", "run=42/attempt=0", "run=1/attempt=01",
+               "run=1/attempt=18446744073709551616", "run=42/attempt=2/extra",
+           )],
     ]
     for label, fixture, expected in cases:
         root = write_root(fixture)

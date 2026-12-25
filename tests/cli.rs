@@ -10807,6 +10807,124 @@ fn watchdog_terminal_receipt_identifies_the_artifact_attempt() -> Result<()> {
 }
 
 #[test]
+fn watchdog_rejects_ambiguous_latest_identity_and_stale_receipt_reuse() -> Result<()> {
+    use serde_json::json;
+
+    let temp = tempfile::tempdir()?;
+    let input = temp.path().join("observations.json");
+    let receipt = temp.path().join("review/gate_watchdog.json");
+    let sha = "2".repeat(40);
+    let old = "3".repeat(40);
+    let selected =
+        json!({"sha":sha, "run_id":42, "attempt":2, "status":"completed","conclusion":"success"});
+    let current = json!({
+        "expected_sha":sha,
+        "runs":[selected],
+        "gate_artifact":{"present":true,"sha":sha,"run_id":42,"attempt":2,"conclusion":"pass"}
+    });
+    let invoke = |path: &Path| {
+        isolated_command(env!("CARGO_BIN_EXE_ub-review"), temp.path())
+            .arg("gate-watchdog")
+            .arg("--observations")
+            .arg(path)
+            .arg("--out")
+            .arg(temp.path())
+            .output()
+    };
+    let classify = |bundle: &serde_json::Value| -> Result<serde_json::Value> {
+        let bytes = serde_json::to_vec(bundle)?;
+        fs::write(&input, &bytes)?;
+        let output = invoke(&input)?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&input)?, bytes);
+        read_json(&receipt)
+    };
+
+    for (other, superseded) in [
+        (
+            json!({"sha":sha,"attempt":2,"status":"completed","conclusion":"failure"}),
+            false,
+        ),
+        (json!({"sha":sha,"run_id":42,"status":"in_progress"}), false),
+        (
+            json!({"sha":sha,"run_id":42,"attempt":0,"status":"in_progress"}),
+            false,
+        ),
+        (
+            json!({"sha":sha,"run_id":0,"attempt":1,"status":"queued"}),
+            false,
+        ),
+        (json!({"sha":sha,"run_id":43,"status":"queued"}), false),
+        (
+            json!({"run_id":42,"attempt":2,"status":"completed","conclusion":"failure"}),
+            false,
+        ),
+        (
+            json!({"sha":old,"run_id":42,"attempt":2,"status":"completed","conclusion":"failure"}),
+            false,
+        ),
+        (
+            json!({"sha":" ","run_id":43,"attempt":1,"status":"queued"}),
+            false,
+        ),
+        (json!({"sha":sha,"run_id":41,"status":"queued"}), true),
+        (json!({"run_id":42,"attempt":1,"status":"queued"}), true),
+        (
+            json!({"sha":old,"run_id":43,"attempt":1,"status":"queued"}),
+            true,
+        ),
+    ] {
+        for runs in [json!([selected, other]), json!([other, selected])] {
+            let mut bundle = current.clone();
+            bundle["runs"] = runs;
+            let result = classify(&bundle)?;
+            if superseded {
+                assert_eq!(result["conclusion"], "pass", "{bundle}");
+            } else {
+                assert_eq!(result["reason"], "incomplete-run", "{bundle}");
+                assert_eq!(result["state"], "inconclusive");
+                assert!(result.get("conclusion").is_none());
+            }
+        }
+    }
+    for marker in [
+        json!({"crashed":true}),
+        json!({"present":false,"crashed":true}),
+    ] {
+        let mut crash = current.clone();
+        crash["coordinator"] = marker;
+        let result = classify(&crash)?;
+        assert_eq!(result["reason"], "coordinator-crash");
+        assert!(result.get("conclusion").is_none());
+    }
+    for broken in [None, Some("{"), Some(r#"{"expected_sha":" "}"#)] {
+        assert_eq!(classify(&current)?["conclusion"], "pass");
+        match broken {
+            Some(text) => fs::write(&input, text)?,
+            None => fs::remove_file(&input)?,
+        }
+        assert!(!invoke(&input)?.status.success());
+        assert!(!receipt.exists(), "previous success survived {broken:?}");
+    }
+    assert_eq!(classify(&current)?["conclusion"], "pass");
+    let frozen = fs::read(&receipt)?;
+    assert!(!invoke(&receipt)?.status.success());
+    assert_eq!(
+        fs::read(&receipt)?,
+        frozen,
+        "observations must be read-only"
+    );
+    fs::write(&receipt, b"{}")?;
+    assert!(!invoke(&input)?.status.success());
+    assert_eq!(fs::read(&receipt)?, b"{}", "unrelated file overwritten");
+    Ok(())
+}
+
+#[test]
 fn watchdog_cannot_borrow_markers_from_another_attempt_or_empty_subject() -> Result<()> {
     let sha = "2".repeat(40);
     let current = serde_json::json!({

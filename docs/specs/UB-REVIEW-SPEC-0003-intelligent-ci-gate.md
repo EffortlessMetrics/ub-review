@@ -489,6 +489,21 @@ must each name the selected nonempty `sha`, positive `run_id` and positive
 the final trees are identical. A proof still running before its deadline
 keeps the result pending. Re-observe all markers for the same attempt.
 
+The watchdog selects a run only when the observation identifies its head, run ID
+and attempt. It treats a missing or zero ID as unknown. If an incomplete row
+could describe the selected run or a replacement, the result is
+`inconclusive / incomplete-run`. A positive lower run ID or an earlier positive
+attempt of the same run is superseded. A reported coordinator crash prevents
+a terminal result even if the coordinator left no terminal marker.
+
+Keep the frozen input separate from the output. Before refreshing a previous
+watchdog receipt, the CLI removes that receipt from the output slot. A missing,
+malformed or empty-subject observation cannot leave a previous pass there.
+The CLI refuses to replace unrelated files or its input. Consume the receipt
+only after a successful command. A terminal pointer identifies both the run
+and attempt in `review/gate_outcome.json@run=<id>/attempt=<n>`. This identity
+alone gives no authority to admit a PR or authorize a landing.
+
 Multiple observations for that same head, run ID and attempt must agree on
 status and conclusion after the existing whitespace/case normalization.
 Conflicting lifecycle observations cannot authorize a conclusion in either
@@ -529,7 +544,7 @@ inconclusive  coordinator-crash               the coordinator crashed or its
                                               marker is bound to a different head
 ```
 
-Precedence is documented in the classifier: a still-running head within the
+After establishing unambiguous run identity, a still-running head within the
 deadline stays `pending` first (a transient state never prematurely reds a head
 that may still complete); a crashed/stale coordinator and an orphaned proof
 then win over any surviving artifact (the verdict substrate is untrustworthy);
