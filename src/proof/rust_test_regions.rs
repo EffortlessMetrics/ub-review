@@ -400,6 +400,34 @@ fn rust_code_lines(content: &str) -> Option<Vec<CodeLine>> {
     Some(out)
 }
 
+/// Standalone block boundaries used only when a blank separator falls
+/// outside a newly inserted test. Track every delimiter so a macro argument
+/// containing test-shaped tokens cannot be mistaken for a file-level item.
+/// A close and a second open on one line are distinct blocks.
+pub(super) fn file_blocks(content: &str) -> Option<std::collections::BTreeMap<usize, usize>> {
+    let mut blocks = std::collections::BTreeMap::new();
+    let mut stack = Vec::new();
+    for (index, line) in rust_code_lines(content)?.iter().enumerate() {
+        let number = index + 1;
+        for ch in line.code.bytes() {
+            match ch {
+                b'{' | b'(' | b'[' => stack.push((ch, number)),
+                b'}' | b')' | b']' => {
+                    let (open, start) = stack.pop()?;
+                    if !matches!((open, ch), (b'{', b'}') | (b'(', b')') | (b'[', b']')) {
+                        return None;
+                    }
+                    if stack.is_empty() && ch == b'}' && line.code == "}" {
+                        blocks.insert(number, start);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    stack.is_empty().then_some(blocks)
+}
+
 fn raw_string_closes_at(chars: &[char], from: usize, hashes: usize) -> bool {
     (0..hashes).all(|offset| chars.get(from + offset) == Some(&'#'))
 }

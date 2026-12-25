@@ -10211,6 +10211,20 @@ required = true
     Ok(())
 }
 
+fn run_offline_cargo_proof(dir: &Path, config: &Path) -> Result<()> {
+    // Preserve the full reader's sensor and coverage inventory while
+    // keeping this offline test focused on the actual Cargo commands.
+    let tools = "tokmd,cargo-allow,ripr,unsafe-review,ast-grep,actionlint,coverage";
+    let mut profile = fs::read_to_string(config)?;
+    for tool in tools.split(',') {
+        profile.push_str(&format!(
+            "\n[tools.{tool}]\nenabled = false\nrequired = false\n"
+        ));
+    }
+    fs::write(config, profile)?;
+    run_impact_fixture_with_tools(dir, config, tools)
+}
+
 #[test]
 fn saved_summary_requires_the_observed_cargo_selection_and_test_patch() -> Result<()> {
     use sha2::{Digest, Sha256};
@@ -10273,18 +10287,7 @@ fn saved_summary_requires_the_observed_cargo_selection_and_test_patch() -> Resul
     )?;
     run(&repo, "git", &["add", "tests/smoke.rs"])?;
     run(&repo, "git", &["commit", "--amend", "--no-edit"])?;
-    // Preserve the full reader's sensor and coverage inventory while
-    // keeping this offline test focused on the actual Cargo commands.
-    let tools = "tokmd,cargo-allow,ripr,unsafe-review,ast-grep,actionlint,coverage";
-    let config = dir.join("config.toml");
-    let mut profile = fs::read_to_string(&config)?;
-    for tool in tools.split(',') {
-        profile.push_str(&format!(
-            "\n[tools.{tool}]\nenabled = false\nrequired = false\n"
-        ));
-    }
-    fs::write(&config, profile)?;
-    run_impact_fixture_with_tools(dir, &config, tools)?;
+    run_offline_cargo_proof(dir, &dir.join("config.toml"))?;
     let prefix = comparison()?;
     verify(true)?;
     let patch = format!("{prefix}/base-plus-tests.patch");
@@ -10995,5 +10998,95 @@ required = false
     assert!(post("http://127.0.0.1:1", &[])?.status.success());
     assert!(!review.join("finalized_outcome.json").exists());
     assert!(legacy()?);
+    Ok(())
+}
+
+#[test]
+fn isolated_rust_test_insertion_keeps_the_baseline_production_code() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let mut outcomes = Vec::new();
+    for before_test in [true, false] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let repo = dir.join("repo");
+        write_file(&repo.join(".gitignore"), "/target/\n")?;
+        write_file(
+            &repo.join("Cargo.toml"),
+            "[package]\nname = \"paired\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )?;
+        write_file(
+            &repo.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"paired\"\nversion = \"0.1.0\"\n",
+        )?;
+        init_minimal_repo(&repo)?;
+        let common =
+            "pub fn answer() -> usize {\n    42\n}\n\npub fn unchanged() -> usize {\n    1\n}\n";
+        let existing = "\n#[test]\nfn existing() {\n    assert_eq!(unchanged(), 1);\n}\n";
+        let suffix = if before_test { existing } else { "" };
+        let base = format!("{common}{suffix}");
+        write_file(&repo.join("src/lib.rs"), &base)?;
+        run(&repo, "git", &["add", "."])?;
+        run(&repo, "git", &["commit", "-m", "keep a separate item"])?;
+        let test = if before_test {
+            "\n#[test]\nfn pins_43() {\n    assert_eq!(answer(), 43);\n}\n"
+        } else {
+            "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn pins_43() { assert_eq!(super::answer(), 43); }\n}\n"
+        };
+        let head = format!("{common}{test}{suffix}").replace("    42", "    43");
+        write_file(&repo.join("src/lib.rs"), &head)?;
+        run(&repo, "git", &["add", "."])?;
+        run(&repo, "git", &["commit", "-m", "pin the repaired answer"])?;
+        let config = dir.join("config.toml");
+        write_file(
+            &config,
+            r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "answer"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "cargo test --locked --offline --lib pins_43"
+reason = "Keep the test separate from the change in answer"
+cost = "focused-test"
+timeout_sec = 60
+required = true
+"#,
+        )?;
+        run_offline_cargo_proof(dir, &config)?;
+        let out = dir.join("packet");
+        let proof = read_json(&out.join("review/proof_receipts.json"))?;
+        let attempt = &proof[0];
+        assert_eq!(attempt["commands"][0]["exit_code"], 0, "{proof}");
+        let result = json_str_field(attempt, "result")?;
+        outcomes.push(result.to_owned());
+        if result == "discriminating" {
+            let baseline = &attempt["commands"][1];
+            assert_eq!(baseline["exit_code"], 101);
+            let output = fs::read_to_string(out.join(json_str_field(baseline, "stdout")?))?;
+            assert!(
+                output.contains("pins_43")
+                    && output.contains("left: 42")
+                    && output.contains("right: 43"),
+                "{output}"
+            );
+            let patch = fs::read_to_string(out.join(format!(
+                "proof/{}/base-plus-tests/base-plus-tests.patch",
+                json_str_field(attempt, "id")?
+            )))?;
+            assert!(
+                patch.contains("pins_43") && !patch.contains("+    43"),
+                "{patch}"
+            );
+            for script in [
+                "reconcile-task-projections.py",
+                "verify-bun-review-artifacts.py",
+            ] {
+                finalized_outcome::verify(&out, script, true)?;
+            }
+        }
+    }
+    assert_eq!(outcomes, ["discriminating", "discriminating"]);
     Ok(())
 }

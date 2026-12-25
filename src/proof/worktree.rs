@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use super::rust_test_regions::file_blocks;
 use crate::*;
 
 mod integration;
@@ -373,7 +374,7 @@ pub(crate) fn base_plus_tests_selection<'a>(
             ));
             continue;
         }
-        match classify_rust_patch_file(root, &old_rev, &diff.head, file)? {
+        match classify_rust_patch_file(root, &old_rev, diff, file)? {
             RustFileDecision::Split { slices, dropped } => {
                 sections.push(render_selected_slices(file, &slices)?);
                 selection.files.push(BasePlusTestsFileSelection {
@@ -436,7 +437,7 @@ enum RustFileDecision {
 fn classify_rust_patch_file(
     root: &Path,
     old_rev: &str,
-    head_rev: &str,
+    diff: &DiffContext,
     file: &PatchFile,
 ) -> Result<RustFileDecision> {
     if file.hunks.is_empty() {
@@ -450,10 +451,9 @@ fn classify_rust_patch_file(
         ));
     }
     let mentions_test = patch_file_mentions_test_code(file);
-    let Some(head_regions) = git_show_content(root, head_rev, &file.new_path)
-        .as_deref()
-        .and_then(rust_test_regions)
-    else {
+    let head_rev = &diff.head;
+    let head_contents = git_show_content(root, head_rev, &file.new_path);
+    let Some(head_regions) = head_contents.as_deref().and_then(rust_test_regions) else {
         return Ok(unscannable(
             mentions_test,
             &format!("{} at {head_rev}", file.new_path),
@@ -482,6 +482,18 @@ fn classify_rust_patch_file(
     };
 
     let new_file = file.old_path.is_empty() || file.header_has("new file mode");
+    // Only mixed slices need the stricter insertion check. Never infer a
+    // position on a divergent baseline from the merge-base diff.
+    let boundaries = std::cell::LazyCell::new(|| {
+        if file.old_path != file.new_path {
+            return None;
+        }
+        let old = git_show_content(root, old_rev, &file.old_path)?;
+        if old_rev != diff.base && old != git_show_content(root, &diff.base, &file.old_path)? {
+            return None;
+        }
+        Some((file_blocks(&old)?, file_blocks(head_contents.as_deref()?)?))
+    });
     let mut slices = Vec::new();
     let mut dropped = 0_usize;
     for (index, hunk) in file.hunks.iter().enumerate() {
@@ -495,6 +507,12 @@ fn classify_rust_patch_file(
                         format!("{}{NEW_MIXED}", file.new_path),
                         true,
                     ));
+                }
+                None if boundaries.as_ref().is_some_and(|(old, head)| {
+                    isolated_test_insertion(&hunk.lines[range.clone()], &head_regions, old, head)
+                }) =>
+                {
+                    kept.push(range)
                 }
                 None => {
                     return Ok(RustFileDecision::Refused(
@@ -579,6 +597,83 @@ fn classify_hunk_slice(
         // An empty slice cannot exist (parsing rejects changeless hunks), and a
         // mixed slice is exactly the case we must not guess at.
         _ => None,
+    }
+}
+
+/// Rustfmt separates top-level tests with an empty line. Git can attach
+/// that separator to either end of one inserted item. Recognize just that
+/// shape, anchored after the same standalone block on both revisions.
+/// No deletion, other whitespace, extra item or partial test can qualify.
+fn isolated_test_insertion(
+    lines: &[PatchLine],
+    regions: &[TestRegion],
+    old: &std::collections::BTreeMap<usize, usize>,
+    head: &std::collections::BTreeMap<usize, usize>,
+) -> bool {
+    let Some(offset) = lines
+        .iter()
+        .position(|line| line.kind != PatchLineKind::Context)
+    else {
+        return false;
+    };
+    let mut prefix = &lines[..offset];
+    if prefix.last().is_some_and(|line| line.raw == " ") {
+        prefix = &prefix[..prefix.len() - 1];
+    }
+    if !prefix.last().is_some_and(|anchor| {
+        anchor.raw == " }"
+            && anchor.old_line.is_some_and(|n| old.contains_key(&n))
+            && anchor.new_line.is_some_and(|n| head.contains_key(&n))
+    }) {
+        return false;
+    }
+    let Some(end) = lines
+        .iter()
+        .rposition(|line| line.kind != PatchLineKind::Context)
+    else {
+        return false;
+    };
+    let Some(run) = lines.get(offset..=end) else {
+        return false;
+    };
+    if run
+        .iter()
+        .any(|line| line.kind != PatchLineKind::Addition || line.no_newline)
+    {
+        return false;
+    }
+    let item = match run {
+        [blank, item @ ..] if blank.raw == "+" => item,
+        [item @ .., blank] if blank.raw == "+" => item,
+        _ => return false,
+    };
+    let [attribute, declaration, .., close] = item else {
+        return false;
+    };
+    let (Some(first), Some(last)) = (attribute.new_line, close.new_line) else {
+        return false;
+    };
+    if close.raw != "+}"
+        || !regions.contains(&TestRegion {
+            start: first,
+            end: last,
+        })
+        || head.get(&last).copied() != declaration.new_line
+    {
+        return false;
+    }
+    match attribute.raw.as_str() {
+        "+#[cfg(test)]" => declaration.raw == "+mod tests {",
+        "+#[test]" => declaration
+            .raw
+            .strip_prefix("+fn ")
+            .and_then(|signature| signature.split_once("()"))
+            .is_some_and(|(name, tail)| {
+                !name.is_empty()
+                    && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                    && matches!(tail, " {" | " -> Result<()> {")
+            }),
+        _ => false,
     }
 }
 
@@ -1031,6 +1126,103 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("expected one selection record"))?;
         assert_eq!(record.mode, "excluded");
         assert!(record.reason.contains("production-only"), "{record:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn test_separator_cannot_admit_production_edits_or_partial_items() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        init_repo(root)?;
+        fs::create_dir_all(root.join("src"))?;
+        let path = root.join("src/lib.rs");
+        let source = "pub fn answer() -> usize {\n    42\n}\n";
+        let test = "#[test]\nfn check() {\n    assert_eq!(answer(), 43);\n}\n";
+        fs::write(&path, source)?;
+        let base = commit_all(root, "base")?;
+        for (label, addition) in [
+            (
+                "production before",
+                format!("\npub fn also_changed() {{}}\n{test}"),
+            ),
+            (
+                "production after",
+                format!("\n{test}pub fn also_changed() {{}}\n"),
+            ),
+            ("two separators", format!("\n\n{test}")),
+            ("whitespace", format!(" \n{test}")),
+            ("comment", format!("// deliberately not blank\n{test}")),
+            ("unterminated", format!("\n{}", test.trim_end())),
+            ("extra item", format!("\n{test}{test}")),
+            (
+                "joined declarations",
+                "\n#[test]\nfn check() {\n} pub fn changed() {\n}\n".to_owned(),
+            ),
+            (
+                "inline production",
+                "\n#[test]\nfn check() {\n} pub fn changed() {}\n".to_owned(),
+            ),
+            (
+                "attribute alias",
+                "\n#[custom::test]\nfn check() {\n}\n".to_owned(),
+            ),
+        ] {
+            fs::write(&path, format!("{source}{addition}"))?;
+            let head = commit_all(root, label)?;
+            let diff = diff_context(&base, &head, &["src/lib.rs"]);
+            let selection = base_plus_tests_selection(root, &diff)?;
+            assert!(
+                selection.patch.is_empty() && selection.refusal.is_some(),
+                "{label}: {selection:?}"
+            );
+        }
+        for (label, before, after) in [
+            ("macro", "accept!(\n", ");\n"),
+            ("nested", "mod nested {\n", "}\n"),
+            ("replacement", "", "pub fn deleted() {}\n"),
+        ] {
+            fs::write(&path, format!("{before}{source}{after}"))?;
+            let base = commit_all(root, "shape")?;
+            let suffix = if label == "replacement" { "" } else { after };
+            fs::write(&path, format!("{before}{source}\n{test}{suffix}"))?;
+            let head = commit_all(root, label)?;
+            let diff = diff_context(&base, &head, &["src/lib.rs"]);
+            let selection = base_plus_tests_selection(root, &diff)?;
+            assert!(
+                selection.patch.is_empty() && selection.refusal.is_some(),
+                "{label}: {selection:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_insertion_on_a_changed_merge_base_stays_unavailable() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        init_repo(root)?;
+        fs::create_dir_all(root.join("src"))?;
+        let path = root.join("src/lib.rs");
+        let source = "pub fn answer() -> usize {\n    42\n}\n";
+        fs::write(&path, source)?;
+        let fork = commit_all(root, "fork")?;
+        fs::write(
+            &path,
+            format!("{source}\n#[test]\nfn check() -> Result<()> {{\n    Ok(())\n}}\n"),
+        )?;
+        let head = commit_all(root, "test")?;
+        let selected =
+            base_plus_tests_selection(root, &diff_context(&fork, &head, &["src/lib.rs"]))?;
+        assert!(selected.patch.contains("+fn check() -> Result<()> {"));
+        run_test_command(root, "git", &["checkout", "-b", "advanced", &fork])?;
+        fs::write(&path, format!("// changed baseline\n{source}"))?;
+        let base = commit_all(root, "advance")?;
+        let selection =
+            base_plus_tests_selection(root, &diff_context(&base, &head, &["src/lib.rs"]))?;
+        assert!(
+            selection.refusal.is_some() && selection.patch.is_empty(),
+            "{selection:?}"
+        );
         Ok(())
     }
 
