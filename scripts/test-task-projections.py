@@ -1572,6 +1572,24 @@ class Projections(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaisesRegex(subject.FinalizationError, "run_event_mismatch"):
                 verify(rows)
 
+    def test_run_policy_requires_exact_tokens_and_effective_preset(self):
+        for preset, mode, forward in [(None, "intelligent-ci", True), ("gate", "intelligent-ci", False),
+                                      ("strict", "intelligent-ci", True), ("advisory", "review-byok", False)]:
+            metrics = dict(mode=mode, model_mode="off", posting="artifact-only")
+            config = {"gate": {"review_forward": forward}}
+            selected = dict(metrics, schema="ub-review.run_policy.v1", review_forward=forward, review_mode=preset)
+            self.assertEqual(subject.verify_run_policy({"run_policy": selected}, metrics, config), selected)
+            for policy in [None, [], {**selected, "schema": "future"}, dict(selected, mode="review-direct"),
+                           dict(selected, review_mode="future"), dict(selected, review_forward=int(forward)),
+                           dict(selected, posting="review"), dict(selected, model_mode="auto"),
+                           dict(selected, extra=True), {k: v for k, v in selected.items() if k != "review_mode"}]:
+                with self.subTest(policy=policy), self.assertRaisesRegex(subject.FinalizationError, "run_policy_mismatch"):
+                    subject.verify_run_policy({"run_policy": policy}, metrics, config)
+            if preset:
+                with self.assertRaisesRegex(subject.FinalizationError, "run_policy_mismatch"):
+                    subject.verify_run_policy({"run_policy": dict(selected, review_forward=not forward)}, metrics,
+                                              {"gate": {"review_forward": not forward}})
+
     def test_fill_is_keyed_by_role_and_optional_investment_excludes_required_sensors(self):
         name = "review/fill-ledger.json"
         optional = {"schema": "ub-review.fill_ledger.v1", "catalog_scope": "executed_work_queue_v1",
@@ -1675,7 +1693,8 @@ def negative_proofs(root: Path, report: dict, foreign: dict) -> list[dict]:
     outcome = "review/finalized_outcome.json"
     manifest = "review/finalization_sources.json"
     originals = {name: (root / name).read_bytes() for name in
-                 (ledger, snapshot, proofs, gate, outcome, manifest, "events.ndjson")}
+                 (ledger, snapshot, proofs, gate, outcome, manifest, "events.ndjson",
+                  "review/review.json", "review/metrics.json")}
     binding = report["revision"]
     events = [(row["task_id"], row["event"]) for row in map(subject.strict_json, originals[ledger].splitlines())]
     sensor = "sensor-cargo-fmt"
@@ -1727,6 +1746,21 @@ def negative_proofs(root: Path, report: dict, foreign: dict) -> list[dict]:
     latest["dry_run"] = not latest["dry_run"]
     reject("wrong_execution_mode", "run_event_mismatch",
            {"events.ndjson": b"".join(map(subject.canonical, stream))})
+    latest["dry_run"] = not latest["dry_run"]
+    latest["run_policy_sha256"] = "f" * 64
+    reject("wrong_admission_digest", "run_policy_mismatch",
+           {"events.ndjson": b"".join(map(subject.canonical, stream))})
+    # A model-off packet has identical CI and review facts after this
+    # edit. Reseal both copies to test the admission boundary directly.
+    altered = subject.strict_json(originals[manifest])
+    changes = {}
+    for name in ("review/review.json", "review/metrics.json"):
+        item = subject.strict_json(originals[name])
+        check_integration(item["mode"] == "intelligent-ci", "unexpected review mode")
+        changes[name] = subject.canonical(dict(item, mode="review-byok"))
+        altered["run_sources"][name] = sha(changes[name])
+    changes[manifest] = subject.canonical(altered)
+    reject("resealed_terminal_mode", "run_policy_mismatch", changes)
     check_integration(subject.reconcile(root, require_finalized=True) == report, "replay changed after controls")
     return results
 
@@ -1804,20 +1838,23 @@ def current_run(root: Path, expected: tuple, inventory: dict) -> tuple[dict, dic
                       and outcome["revision"] == report["revision"] and outcome["current_post"] is False,
                       "packet does not match declared revision")
     action = dict(base=base, reviewed=reviewed, pr_head=head, posting="artifact-only",
-                  post_outcome="skipped", model_mode="off")
+                  post_outcome="skipped", model_mode="off", mode="intelligent-ci", review_mode="")
     tokens = subject.action_outputs(report, **action)
     # Preserve the two commit roles even when candidate_head aliases both.
-    for key, wrong in (("pr_head", reviewed if head != reviewed else base),
-                       ("reviewed", head if head != reviewed else base)):
+    errors = {}
+    for key, wrong, token in (("pr_head", reviewed if head != reviewed else base, "stale_action_revision"),
+                              ("reviewed", head if head != reviewed else base, "stale_action_revision"),
+                              ("mode", "review-byok", "wrong_action_mode"),
+                              ("review_mode", "strict", "wrong_action_mode")):
         try:
             subject.action_outputs(report, **dict(action, **{key: wrong}))
         except subject.FinalizationError as error:
-            check_integration(str(error) == "stale_action_revision", "unexpected Action rejection")
+            check_integration(str(error) == token, "unexpected Action rejection")
+            errors["wrong_" + key] = str(error)
         else:
-            raise ValueError("stale Action revision accepted")
+            raise ValueError(f"wrong Action {key} accepted")
     projection = {"tokens": dict(line.split("=", 1) for line in tokens.decode("ascii").splitlines()),
-                  "sha256": sha(tokens), "wrong_pr_head": "stale_action_revision",
-                  "wrong_reviewed": "stale_action_revision"}
+                  "sha256": sha(tokens), **errors}
     gate = frozen_json(root, "review/gate_outcome.json")
     delivery = gate["prepared_delivery"]
     check_integration(outcome["posting"] == "artifact-only" and outcome["model_mode"] == "off"

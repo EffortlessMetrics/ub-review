@@ -15,6 +15,8 @@ use sources::Sources;
 
 mod checks;
 pub(crate) use checks::{Guidance, Problem};
+mod invocation;
+pub(crate) use invocation::RunPolicy;
 mod projections;
 mod proof_summary;
 pub(crate) use proof_summary::check_summary_proofs;
@@ -103,6 +105,7 @@ pub(crate) fn after_post(args: &PostArgs) {
 }
 
 pub(crate) struct Seal<'a> {
+    pub(crate) run_policy: &'a RunPolicy,
     pub(crate) executed_checkout: Option<&'a Path>,
     pub(crate) admission: &'a RevisionAdmission,
     pub(crate) plan: &'a Plan,
@@ -121,7 +124,7 @@ pub(crate) fn after_run(root: &Path, seal: Seal<'_>) {
 struct PacketOutcome {
     advisory_unrequested: Option<usize>,
     guidance: BTreeMap<String, Guidance>,
-    resolved: Value,
+    historical: bool,
     gate: Value,
     manifest: Vec<u8>,
     outcome: Vec<u8>,
@@ -130,11 +133,16 @@ struct PacketOutcome {
 fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
     let posted = seal.is_none();
     let packet = reduce_packet(root, seal, posted)?;
+    ensure!(
+        !packet.historical,
+        "cannot finalize without admitted run policy"
+    );
     sources::persist(root, MANIFEST, &packet.manifest)?;
     sources::persist(root, OUTCOME, &packet.outcome)
 }
 
 pub(crate) struct RecordedOutcome {
+    pub(crate) historical: bool,
     pub(crate) advisory_unrequested: Option<usize>,
     pub(crate) ripr_preview: Option<(u64, &'static str)>,
     pub(crate) guidance: BTreeMap<String, Guidance>,
@@ -150,6 +158,7 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
     if !posted
         && !sources::present(root, OUTCOME)?
         && !sources::present(root, MANIFEST)?
+        && !sources::present(root, CHECKOUT)?
         && ![
             "prepared_delivery",
             "code_gate_result",
@@ -161,18 +170,20 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
         ]
         .iter()
         .any(|key| gate.get(*key).is_some())
-        && (!sources::present(root, RESOLVED)?
-            || serde_json::from_slice::<Value>(&sources::read(root, RESOLVED)?)?
-                .get("shadow_outcome")
+        && (!sources::present(root, RESOLVED)? || {
+            let plan: Value = serde_json::from_slice(&sources::read(root, RESOLVED)?)?;
+            plan.get("shadow_outcome").is_none() && plan.get("run_policy").is_none()
+        })
+        && (!sources::present(root, "events.ndjson")?
+            || crate::summary_render::latest_completed_summary_run(root)?
+                .run_policy_sha256
                 .is_none())
     {
         return Ok(None);
     }
     let packet = reduce_packet(root, None, posted)?;
-    let event = crate::summary_render::latest_completed_summary_run(root)?;
     ensure!(
-        event.describes(&packet.resolved)
-            && packet.gate == *gate
+        packet.gate == *gate
             && sources::read(root, MANIFEST)? == packet.manifest
             && sources::read(root, OUTCOME)? == packet.outcome,
         "saved finalization disagrees with its sources"
@@ -180,6 +191,7 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
     let manifest: Value = serde_json::from_slice(&packet.manifest)?;
     projections::check_retained_delivery(root, gate, &manifest, posted)?;
     Ok(Some(RecordedOutcome {
+        historical: packet.historical,
         advisory_unrequested: packet.advisory_unrequested,
         ripr_preview: recorded_ripr_preview(root, &manifest["run_sources"]),
         guidance: packet.guidance,
@@ -235,7 +247,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
     let identity = admission.validate()?;
     let revision = identity.revision_ref();
     let gate = sources.publication(GATE)?;
-    let resolved = sources.json(RESOLVED)?;
+    let (resolved, run_policy) = invocation::read_plan(&sources.raw(RESOLVED)?)?;
     let plan = sources.json("plan.json")?;
     let config = sources.json("effective-config.json")?;
     let accounting = sources.json(ACCOUNTING)?;
@@ -278,7 +290,8 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
             );
         }
         ensure!(
-            current.accounting == sources.run[ACCOUNTING]
+            run_policy.as_ref() == Some(current.run_policy)
+                && current.accounting == sources.run[ACCOUNTING]
                 && current.admission.validate()? == identity
                 && current.admission.worktree_dirty == admission.worktree_dirty
                 && serde_json::to_value(current.plan)? == plan
@@ -296,7 +309,12 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         sources.json(CHECKOUT)? == observation,
         "unverified execution checkout"
     );
-    let metrics = sources.json("review/metrics.json")?;
+    let metrics = invocation::read_projection(&sources.raw("review/metrics.json")?)?;
+    let policy_digest = run_policy
+        .as_ref()
+        .map(|policy| policy.verified_digest(&metrics, &config))
+        .transpose()
+        .context("review/metrics.json or gate settings disagree with the admitted run policy")?;
     let mut diff = DiffContext {
         base: serde_json::from_value(plan["base"].clone())?,
         head: serde_json::from_value(plan["head"].clone())?,
@@ -406,6 +424,11 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         "outcome_sha256": sha256_hex(&bytes),
     });
     if seal.is_none() {
+        let event = crate::summary_render::latest_completed_summary_run(root)?;
+        ensure!(
+            event.describes(&resolved, policy_digest.as_deref()),
+            "run event mismatch"
+        );
         let previous: Value = serde_json::from_slice(&sources::read(root, MANIFEST)?)?;
         for key in [
             "schema",
@@ -431,7 +454,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
     Ok(PacketOutcome {
         advisory_unrequested: advisory_unrequested(&metrics, &gate, &run.requests, &resolved),
         guidance: run.guidance,
-        resolved,
+        historical: policy_digest.is_none(),
         gate,
         manifest: serde_json::to_vec_pretty(&manifest)?,
         outcome: bytes,

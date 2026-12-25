@@ -13,7 +13,7 @@ pub(super) fn review(
     metrics: &Value,
     run: &Run<'_>,
 ) -> Result<Review> {
-    let review = sources.json("review/review.json")?;
+    let review = super::invocation::read_projection(&sources.raw("review/review.json")?)?;
     let graph = sources.json("review/claim_graph.json")?;
     let terminal = sources.json("review/terminal_state.json")?;
     let stages = sources.json("review/model_stages.json")?;

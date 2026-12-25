@@ -54,6 +54,37 @@ Inspect `compatibility` for the legacy conclusion, combined gate, original
 delivery state and their disagreements. Existing required checks still
 apply independently.
 
+## Check what the run actually requested
+
+Before execution, `run` applies any review preset and records
+`ub-review.run_policy.v1` under `resolved-plan.json#/run_policy`. It includes
+`mode`, `model_mode`, `posting`, `review_forward` and `review_mode` (null for
+no preset). The latest start event binds the SHA-256 of that object encoded
+as compact sorted-key UTF-8 JSON with no trailing newline. The seal compares
+the plan to the in-memory invocation. A saved post or summary must still
+match the completed attempt. The independent reader checks the resolved
+configuration and terminal copies even after their hashes have been refreshed.
+
+A missing declaration fails strict verification with `missing_run_policy`.
+An inconsistent start digest, selection or preset produces
+`run_policy_mismatch`. For older outcomes lacking both witnesses, the
+ordinary projection report can show `historical_replay_only` in
+`coverage.finalized_outcome`. That diagnostic cannot produce Action tokens.
+
+The shadow Action compares its own mode, preset, model and posting inputs.
+The legacy `review-direct` alias selects `review-byok`. With a preset, the
+effective selection must match the documented advisory, gate or strict
+mapping. An explicit model-off run can complete with review disabled.
+An unavailable required reviewer leaves the run result `evidence_unavailable`
+even when CI passed. Advisory unavailability stays visible in
+`review_availability`. None of these review choices changes the frozen
+deterministic digest for the same obligations and receipts.
+
+This checks agreement within a packet and against supplied caller inputs.
+A party able to rewrite the entire packet can also replace the start event.
+Use a trusted producer and independent current pins for any qualification.
+An offline replay alone grants no authority over a new run.
+
 ## Coverage and limits
 
 The run records `review/execution_checkout.json` after validating the

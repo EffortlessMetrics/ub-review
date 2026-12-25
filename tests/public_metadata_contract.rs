@@ -384,6 +384,10 @@ fn shadow_action_results_are_current_independent_and_advisory() -> Result<()> {
         "--expected-posting",
         "--post-outcome",
         "--expected-model-mode",
+        "--expected-mode",
+        "--expected-review-mode",
+        "RUN_MODE: ${{ inputs.mode }}",
+        "REVIEW_MODE: ${{ inputs['review-mode'] }}",
         "shadow-verified=false",
         "shadow-ci-evidence-result=not_proven",
     ] {

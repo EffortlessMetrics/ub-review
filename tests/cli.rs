@@ -10803,6 +10803,14 @@ required = false
         Ok(())
     };
     shadow("prepared")?;
+    if posting == "review" {
+        let restored = finalized_outcome::reject_unadmitted_skip(&out)?;
+        assert_eq!(restored["finalized_outcome"]["delivery_result"], "prepared");
+        assert_eq!(
+            restored["finalized_outcome"]["ci_inputs_sha256"],
+            initial["ci_inputs_sha256"]
+        );
+    }
     let payload = review.join("github-review.json");
     assert!(fs::read_to_string(&payload)?.contains(finding));
     assert_eq!(prepared["analysis_result"], "findings");

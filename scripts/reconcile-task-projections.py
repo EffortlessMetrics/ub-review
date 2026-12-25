@@ -1506,6 +1506,31 @@ def focused_display(argv: list[str], test: bool) -> str | None:
     return " ".join(arg if re.fullmatch(r"[-a-zA-Z0-9_./:]+", arg) else f"'{arg}'" for arg in argv)
 
 
+REVIEW_PRESETS = {"advisory": ("review-byok", False), "gate": ("intelligent-ci", False),
+                  "strict": ("intelligent-ci", True)}
+
+
+def verify_run_policy(resolved: dict, metrics: dict, config: dict) -> dict | None:
+    # Only a historical, diagnostic read may lack both the plan declaration
+    # and the corresponding start event digest. Never infer admission from
+    # the review or the reducer's terminal facts.
+    mode, model, posting = metrics["mode"], metrics["model_mode"], metrics["posting"]
+    forward = config["gate"]["review_forward"]
+    require_fact(mode in ("review-byok", "intelligent-ci") and model in ("auto", "off")
+                 and posting in ("review", "artifact-only") and type(forward) is bool,
+                 "run_policy_mismatch")
+    if "run_policy" not in resolved:
+        return None
+    policy = resolved["run_policy"]
+    require_fact(isinstance(policy, dict), "run_policy_mismatch")
+    preset = policy.get("review_mode")
+    require_fact((preset is None or isinstance(preset, str) and REVIEW_PRESETS.get(preset) == (mode, forward))
+                 and same(policy, {"schema": "ub-review.run_policy.v1", "mode": mode, "model_mode": model,
+                                   "posting": posting, "review_mode": preset, "review_forward": forward}),
+                 "run_policy_mismatch")
+    return policy
+
+
 def verify_completed_run(packet: Packet, resolved: dict) -> None:
     # The stream appends across retries. A newer start invalidates an older
     # completion. Only the last completed generation can support this plan.
@@ -1525,6 +1550,10 @@ def verify_completed_run(packet: Packet, resolved: dict) -> None:
                  and all(isinstance(completed.get(field), str) and completed[field] == resolved.get(key)
                          for field, key in (("base", "base"), ("head", "head"), ("profile", "profile_name"))),
                  "run_event_mismatch")
+    if "run_policy" in resolved:
+        require_fact(completed.get("run_policy_sha256") == json_digest(resolved["run_policy"]), "run_policy_mismatch")
+    else:
+        require_fact("run_policy_sha256" not in completed, "run_policy_mismatch")
 
 
 class Finalization:
@@ -1550,6 +1579,7 @@ class Finalization:
         self.config = self.data("effective-config.json")
         self.metrics = self.data("review/metrics.json")
         verify_completed_run(packet, self.resolved)
+        self.run_policy = verify_run_policy(self.resolved, self.metrics, self.config)
         dry = self.resolved["dry_run"]
         dirty = self.admission["worktree_dirty"]
         require_fact(type(dry) is bool and type(dirty) is bool and same(
@@ -2161,6 +2191,7 @@ class Finalization:
         require_fact(all(same(actual.get(k), v) for k, v in deterministic.items()), "post_join_ci_mismatch")
         require_fact(same(actual, expected), "finalized_outcome_mismatch")
         return {**expected, "compatibility": compatibility, "base_commit": self.base,
+                "run_policy": self.run_policy,
                 "pr_head_commit": self.publication_head, "posting": self.metrics["posting"],
                 "current_post": "review/post-current.json" in self.delivery_sources, "model_mode": self.metrics["model_mode"]}
 
@@ -2169,13 +2200,15 @@ def verify_finalization(packet: Packet, binding: dict | None, verified: set[str]
     try:
         declaration = packet.read("resolved-plan.json")
         plan = strict_json(declaration) if declaration is not None else {}
-        if (not required and "shadow_outcome" not in plan and packet.read(OUTCOME) is None
+        if (not required and "shadow_outcome" not in plan and "run_policy" not in plan and packet.read(OUTCOME) is None
                 and packet.read(FINAL_SOURCES) is None):
             return None
         require_fact(binding is not None and plan.get("shadow_outcome") == OUTCOME_SCHEMA,
                      "missing_finalization_contract")
+        require_fact(not required or "run_policy" in plan, "missing_run_policy")
         outcome = Finalization(packet, binding, verified).verify()
-        packet.coverage["finalized_outcome"] = "recomputed"
+        packet.coverage["finalized_outcome"] = ("recomputed" if outcome["run_policy"] is not None
+                                                else "historical_replay_only")
         return outcome
     except FinalizationError as error:
         packet.issue(str(error), OUTCOME)
@@ -2899,7 +2932,7 @@ def publish_report(root: Path, report: dict) -> None:
 
 
 def action_outputs(report: dict, *, base: str, reviewed: str, pr_head: str, posting: str,
-                   post_outcome: str, model_mode: str) -> bytes:
+                   post_outcome: str, model_mode: str, mode: str, review_mode: str) -> bytes:
     """Only return bounded, independently derived tokens for this invocation."""
     if report["input_unavailable"] or report["status"] != "coherent":
         raise PacketError("unverified report")
@@ -2907,7 +2940,16 @@ def action_outputs(report: dict, *, base: str, reviewed: str, pr_head: str, post
     expected_head = pr_head or reviewed
     require_fact(result["base_commit"] == base and result["revision"]["reviewed_commit"] == reviewed
                  and result["pr_head_commit"] == expected_head, "stale_action_revision")
-    require_fact(result["posting"] == posting and result["model_mode"] == model_mode, "wrong_action_mode")
+    policy = result["run_policy"]
+    mode = "review-byok" if mode == "review-direct" else mode
+    require_fact(isinstance(policy, dict) and mode in ("review-byok", "intelligent-ci")
+                 and (not review_mode or review_mode in REVIEW_PRESETS)
+                 and policy["review_mode"] == (review_mode or None), "wrong_action_mode")
+    if review_mode:
+        mode, forward = REVIEW_PRESETS[review_mode]
+        require_fact(policy["review_forward"] is forward, "wrong_action_mode")
+    require_fact(policy["mode"] == mode and result["posting"] == posting and result["model_mode"] == model_mode,
+                 "wrong_action_mode")
     if posting == "review":
         require_fact(post_outcome in ("success", "failure") and result["current_post"]
                      and (post_outcome == "success" or result["delivery_result"] == "failed"), "missing_current_post")
@@ -2933,10 +2975,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--legacy", action="store_true", help="inspect retained legacy contradictions; never grants current authority")
     parser.add_argument("--action-outputs", action="store_true", help="emit verified shadow tokens for the composite Action")
     for option in ("expected-base", "expected-reviewed", "expected-pr-head", "expected-posting",
-                   "post-outcome", "expected-model-mode"):
+                   "post-outcome", "expected-model-mode", "expected-mode", "expected-review-mode"):
         parser.add_argument("--" + option, default="")
     parser.add_argument("--require-finalized-outcome", action="store_true",
-                        help="refuse a legacy packet, missing declaration, or missing shadow output")
+                        help="require admitted run policy, current declaration and recomputed shadow output")
     parser.add_argument("--write-report", action="store_true", help=f"atomically write only {REPORT_PATH}")
     args = parser.parse_args(argv)
     if args.action_outputs and (args.legacy or args.kind != "review" or args.write_report):
@@ -2951,7 +2993,8 @@ def main(argv: list[str]) -> int:
         if args.action_outputs:
             sys.stdout.buffer.write(action_outputs(
                 report, base=args.expected_base, reviewed=args.expected_reviewed, pr_head=args.expected_pr_head,
-                posting=args.expected_posting, post_outcome=args.post_outcome, model_mode=args.expected_model_mode))
+                posting=args.expected_posting, post_outcome=args.post_outcome, model_mode=args.expected_model_mode,
+                mode=args.expected_mode, review_mode=args.expected_review_mode))
             return 0
         if args.write_report:
             publish_report(args.packet, report)

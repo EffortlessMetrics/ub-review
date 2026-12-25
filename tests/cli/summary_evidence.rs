@@ -132,13 +132,37 @@ fn legacy_summary_inputs(fixture: &Fixture, out: &Path, gate: &mut Value) -> Res
     );
     let plan_path = out.join("resolved-plan.json");
     let mut plan = read_json(&plan_path)?;
-    plan.as_object_mut()
-        .context("plan")?
-        .remove("shadow_outcome");
+    let fields = plan.as_object_mut().context("plan")?;
+    fields.remove("shadow_outcome");
+    fields.remove("run_policy");
     fs::write(&plan_path, serde_json::to_vec(&plan)?)?;
-    for file in ["finalized_outcome.json", "finalization_sources.json"] {
+    for file in [
+        "finalized_outcome.json",
+        "finalization_sources.json",
+        "execution_checkout.json",
+    ] {
         fs::remove_file(out.join("review").join(file))?;
     }
+    // A start event alone still identifies the admitted format.
+    assert!(
+        fixture
+            .summary(out)?
+            .contains("Recorded evidence unavailable")
+    );
+    let events = out.join("events.ndjson");
+    let mut legacy = Vec::new();
+    for event in serde_json::Deserializer::from_slice(&fs::read(&events)?).into_iter::<Value>() {
+        let mut row = event?;
+        if row["kind"] == "run_started" {
+            row["payload"]
+                .as_object_mut()
+                .context("start")?
+                .remove("run_policy_sha256");
+        }
+        serde_json::to_writer(&mut legacy, &row)?;
+        legacy.push(b'\n');
+    }
+    fs::write(events, legacy)?;
     Ok(())
 }
 
@@ -1140,6 +1164,7 @@ fn latest_review_attempt_must_agree_with_the_recorded_plan() -> Result<()> {
         ("base", Value::from("other-base")),
         ("head", Value::from("other-revision")),
         ("profile", Value::from("other-profile")),
+        ("run_policy_sha256", Value::from("0".repeat(64))),
         ("dry_run", Value::from(false)),
     ] {
         let mut stream = Vec::new();

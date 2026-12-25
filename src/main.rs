@@ -4613,11 +4613,17 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     // attempt before changing its plan, even if publication later fails.
     let event_log = Arc::new(EventLog::open(&args.review.out.join("events.ndjson"))?);
     let mut run_loop_tracker = RunLoopTracker::new();
+    let run_policy = finalized_outcome::shadow::RunPolicy::admitted(&args, &config);
     event_log.append(
         "run_started",
         // Trusted dry runs admit explicit objects independently of CLI
         // default refs. Record the plan that will actually be serialized.
-        serde_json::json!({"base": plan.base, "head": plan.head, "profile": plan.profile_name, "dry_run": args.dry_run, "run_pass": run_pass.key(), "sensor_phases": args.sensor_phases.key()}),
+        serde_json::json!({
+            "base": plan.base, "head": plan.head, "profile": plan.profile_name,
+            "dry_run": args.dry_run, "run_pass": run_pass.key(),
+            "sensor_phases": args.sensor_phases.key(),
+            "run_policy_sha256": run_policy.digest()?,
+        }),
     )?;
 
     fs::write(
@@ -4775,6 +4781,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
     finalized_outcome::shadow::after_run(
         &args.review.out,
         finalized_outcome::shadow::Seal {
+            run_policy: &run_policy,
             executed_checkout: (!args.dry_run).then_some(args.review.root.as_path()),
             admission: &revision,
             plan: &plan,

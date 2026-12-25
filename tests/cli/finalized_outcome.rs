@@ -345,6 +345,161 @@ fn missing_required_proofs_replay_the_three_incidents_without_using_historical_a
 }
 
 #[test]
+fn matching_terminal_copies_cannot_replace_the_admitted_run_policy() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    historical_policy_packet(dir)?;
+    let packet = dir.join("packet");
+    let original = fs::read(packet.join(MANIFEST))?;
+    let review = "review/review.json";
+    let metrics = "review/metrics.json";
+    let saved = [
+        (review, fs::read(packet.join(review))?),
+        (metrics, fs::read(packet.join(metrics))?),
+    ];
+    let initial = verify(&packet, TASKS, true)?;
+    assert_eq!(
+        initial["finalized_outcome"]["review_availability"],
+        "disabled"
+    );
+    verify(&packet, PACKET, true)?;
+    // Intentionally disabled review has identical terminal facts under both
+    // modes. A hash of the projections cannot say which one was selected.
+    for mode in ["review-byok", "future"] {
+        let mut manifest: Value = serde_json::from_slice(&original)?;
+        for (name, bytes) in &saved {
+            let mut item: Value = serde_json::from_slice(bytes)?;
+            assert_eq!(item["mode"], "intelligent-ci");
+            item["mode"] = json!(mode);
+            let encoded = serde_json::to_vec_pretty(&item)?;
+            fs::write(packet.join(name), &encoded)?;
+            manifest["run_sources"][*name] = json!(format!("{:x}", Sha256::digest(&encoded)));
+        }
+        fs::write(packet.join(MANIFEST), serde_json::to_vec_pretty(&manifest)?)?;
+        let refused = verify(&packet, TASKS, false)?;
+        assert!(
+            json_array_field(&refused, "issues")?
+                .iter()
+                .any(|issue| issue["code"] == "run_policy_mismatch")
+        );
+        verify(&packet, PACKET, false)?;
+        run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+        let text = fs::read_to_string(packet.join("running-summary.md"))?;
+        assert!(text.contains("Recorded evidence unavailable."), "{text}");
+        assert!(!text.contains("Shadow CI `"), "{text}");
+    }
+    for (name, bytes) in saved {
+        fs::write(packet.join(name), bytes)?;
+    }
+    fs::write(packet.join(MANIFEST), original)?;
+    let restored = verify(&packet, TASKS, true)?;
+    assert_eq!(initial["finalized_outcome"], restored["finalized_outcome"]);
+    verify(&packet, PACKET, true)?;
+    Ok(())
+}
+
+#[test]
+fn a_packet_missing_both_policy_witnesses_is_only_a_historical_replay() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    historical_policy_packet(dir)?;
+    let packet = dir.join("packet");
+    let plan = "resolved-plan.json";
+    let mut resolved = read_json(&packet.join(plan))?;
+    let mut manifest = read_json(&packet.join(MANIFEST))?;
+    let admitted = resolved
+        .as_object_mut()
+        .context("plan")?
+        .remove("run_policy")
+        .context("review admission")?;
+    assert_eq!(admitted["model_mode"], "off");
+    let bytes = serde_json::to_vec_pretty(&resolved)?;
+    fs::write(packet.join(plan), &bytes)?;
+    manifest["run_sources"][plan] = json!(format!("{:x}", Sha256::digest(&bytes)));
+    fs::write(packet.join(MANIFEST), serde_json::to_vec_pretty(&manifest)?)?;
+    let summarize = || -> Result<String> {
+        run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+        Ok(fs::read_to_string(packet.join("running-summary.md"))?)
+    };
+    assert!(summarize()?.contains("Recorded evidence unavailable."));
+    let file = packet.join("events.ndjson");
+    let mut history = Vec::new();
+    for event in serde_json::Deserializer::from_slice(&fs::read(&file)?).into_iter::<Value>() {
+        let mut row = event?;
+        if row["kind"] == "run_started" {
+            let digest = row["payload"]
+                .as_object_mut()
+                .context("start")?
+                .remove("run_policy_sha256")
+                .context("policy digest")?;
+            assert_eq!(
+                digest,
+                format!("{:x}", Sha256::digest(serde_json::to_vec(&admitted)?))
+            );
+        }
+        serde_json::to_writer(&mut history, &row)?;
+        history.push(b'\n');
+    }
+    fs::write(&file, history)?;
+    assert!(summarize()?.contains("Historical replay only."));
+    let report = Command::new("python3")
+        .args(["-I", "-B"])
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("scripts")
+                .join(TASKS),
+        )
+        .arg(&packet)
+        .output()?;
+    assert!(report.status.success());
+    let replay: Value = serde_json::from_slice(&report.stdout)?;
+    assert_eq!(
+        replay["coverage"]["finalized_outcome"],
+        "historical_replay_only"
+    );
+    assert!(replay["finalized_outcome"]["run_policy"].is_null());
+    let strict = verify(&packet, TASKS, false)?;
+    assert!(
+        json_array_field(&strict, "issues")?
+            .iter()
+            .any(|issue| issue["code"] == "missing_run_policy")
+    );
+    verify(&packet, PACKET, false)?;
+    Ok(())
+}
+
+pub(super) fn reject_unadmitted_skip(packet: &Path) -> Result<Value> {
+    let outcome = fs::read(packet.join(OUTCOME))?;
+    let sources = fs::read(packet.join(MANIFEST))?;
+    let mut manifest: Value = serde_json::from_slice(&sources)?;
+    let mut result: Value = serde_json::from_slice(&outcome)?;
+    assert_eq!(manifest["facts"]["delivery"]["state"], "prepared");
+    assert_eq!(result["delivery_result"], "prepared");
+    assert_eq!(result["ci_evidence_result"], "not_proven");
+    verify(packet, TASKS, true)?;
+    // Keeping the prepared payload, unchanged code and an unposted gate
+    // cannot support a terminal decision that no delivery was needed.
+    manifest["facts"]["delivery"] = json!({"state":"not_needed"});
+    result["delivery_result"] = json!("not_needed");
+    let altered = serde_json::to_vec_pretty(&result)?;
+    manifest["outcome_sha256"] = json!(format!("{:x}", Sha256::digest(&altered)));
+    manifest["compatibility"]["delivery_result_disagrees"] = json!(true);
+    fs::write(packet.join(OUTCOME), &altered)?;
+    fs::write(packet.join(MANIFEST), serde_json::to_vec_pretty(&manifest)?)?;
+    let refused = verify(packet, TASKS, false)?;
+    assert!(
+        json_array_field(&refused, "issues")?
+            .iter()
+            .any(|issue| issue["code"] == "finalization_sources_mismatch")
+    );
+    fs::write(packet.join(OUTCOME), outcome)?;
+    fs::write(packet.join(MANIFEST), sources)?;
+    verify(packet, TASKS, true)
+}
+
+#[test]
 fn forged_sources_and_a_rehashed_outcome_cannot_pass_either_reader() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
@@ -516,10 +671,14 @@ fn action_only_projects_verified_current_revision_and_legacy_gate_stays_separate
     let (_, script) = rest.split_once("      run: |\n").context("shell")?;
     let (script, _) = script.split_once("    # ").context("next step")?;
     let out = temp.path().join("shadow-output");
-    for (build, head, positive) in [
-        ("success", "HEAD", true),
-        ("failure", "HEAD", false),
-        ("success", "HEAD~1", false),
+    for (build, head, mode, preset, positive) in [
+        ("success", "HEAD", "intelligent-ci", "", true),
+        ("failure", "HEAD", "intelligent-ci", "", false),
+        ("success", "HEAD~1", "intelligent-ci", "", false),
+        ("success", "HEAD", "review-byok", "", false),
+        ("success", "HEAD", "intelligent-ci", "gate", false),
+        ("success", "HEAD", "intelligent-ci", "strict", false),
+        ("success", "HEAD", "", "", false),
     ] {
         let result = isolated_command("bash", temp.path())
             .args(["-c", script])
@@ -534,6 +693,8 @@ fn action_only_projects_verified_current_revision_and_legacy_gate_stays_separate
             .env("TRUSTED_TREE", "")
             .env("POSTING", "artifact-only")
             .env("MODEL_MODE", "off")
+            .env("RUN_MODE", mode)
+            .env("REVIEW_MODE", preset)
             .env("GITHUB_ACTION_PATH", env!("CARGO_MANIFEST_DIR"))
             .env("GITHUB_OUTPUT", &out)
             .output()?;

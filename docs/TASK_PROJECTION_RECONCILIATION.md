@@ -203,7 +203,10 @@ the baseline plus the test. The second run reviews a two-parent merge that
 includes a separate change to the base. The PR head stays the same.
 The command checks the Git trees and parents, compares the two offline
 replays byte for byte and exercises the Action's shadow output command.
-A wrong PR head must produce no output tokens.
+A wrong PR head, execution mode or review preset must produce no output
+tokens. The pilot also replaces the admitted policy digest and separately
+changes both terminal mode fields with updated source hashes. Each change
+must fail with `run_policy_mismatch` on the candidate and the merge.
 
 Open `authority_integration_receipt.json`. Each run lists its identity,
 task dispositions, receipt references, releases, proof leases, sensor and

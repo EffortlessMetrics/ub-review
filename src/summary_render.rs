@@ -90,16 +90,26 @@ pub(crate) fn plan_lane_model_display(plan: &Plan, lane_id: &str) -> Option<Stri
 pub(crate) struct SummaryRun {
     pub(crate) run_pass: String,
     pub(crate) dry_run: bool,
-    // Older event records can still delimit a legacy summary. A current
-    // finalization needs all three fields from the actual selected plan.
+    // Older event records can still delimit a legacy summary.
+    #[serde(default, deserialize_with = "present_policy_digest")]
+    pub(crate) run_policy_sha256: Option<String>,
     base: Option<String>,
     head: Option<String>,
     profile: Option<String>,
 }
 
+// Only an omitted field can describe an event from before policy admission.
+fn present_policy_digest<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    String::deserialize(deserializer).map(Some)
+}
+
 impl SummaryRun {
-    pub(crate) fn describes(&self, resolved: &serde_json::Value) -> bool {
-        resolved["dry_run"] == self.dry_run
+    pub(crate) fn describes(&self, resolved: &serde_json::Value, policy: Option<&str>) -> bool {
+        self.run_policy_sha256.as_deref() == policy
+            && resolved["dry_run"] == self.dry_run
             && resolved["run_pass"] == self.run_pass
             && self
                 .base
@@ -1061,6 +1071,9 @@ impl RecordedEvidence {
             )
         {
             let delivery = if let Some(outcome) = &recorded {
+                if outcome.historical {
+                    text.push_str("- Historical replay only. This packet predates admission of review and posting policy.\n");
+                }
                 scope = ProofSummary::Admitted(outcome.advisory_unrequested);
                 render_shadow_result(
                     text,
@@ -1479,6 +1492,33 @@ pub(crate) use tests::{bind_gate_fixture, write_pre_transaction_gate_fixture};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn present_policy_digest_cannot_be_deleted_by_a_null_or_duplicate_start_field() -> Result<()> {
+        for record in [
+            r#"{"dry_run":true,"run_pass":"manual","run_policy_sha256":null}"#,
+            r#"{"dry_run":true,"run_pass":"manual","run_policy_sha256":"old","run_policy_sha256":"new"}"#,
+        ] {
+            assert!(serde_json::from_str::<SummaryRun>(record).is_err());
+        }
+        let malformed = present_policy_digest(serde_json::Value::Null);
+        assert_eq!(
+            malformed.err().map(|error| error.to_string()).as_deref(),
+            Some("invalid type: null, expected a string")
+        );
+        assert_eq!(
+            present_policy_digest(serde_json::json!("abc"))?,
+            Some(String::from("abc"))
+        );
+        let mut digest = serde_json::Deserializer::from_str(r#""first-attempt""#);
+        assert_eq!(
+            present_policy_digest(&mut digest)?.as_deref(),
+            Some("first-attempt")
+        );
+        let earlier: SummaryRun = serde_json::from_str(r#"{"dry_run":true,"run_pass":"manual"}"#)?;
+        assert_eq!(earlier.run_policy_sha256, None);
+        Ok(())
+    }
 
     #[test]
     fn render_available_review_metrics_only_labels_explicit_off_as_disabled() {

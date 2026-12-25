@@ -19,6 +19,7 @@ pub(crate) fn resolved_plan_artifact(
     serde_json::json!({
         "schema": RESOLVED_PLAN_SCHEMA,
         "shadow_outcome": run_args.map(|_| crate::finalized_outcome::shadow::SCHEMA),
+        "run_policy": run_args.map(|args| crate::finalized_outcome::shadow::RunPolicy::admitted(args, config)),
         "dry_run": run_args.map(|args| args.dry_run),
         "base": &plan.base,
         "head": &plan.head,

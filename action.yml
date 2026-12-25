@@ -928,6 +928,8 @@ runs:
         TRUSTED_TREE: ${{ inputs['trusted-base-tree'] }}
         POSTING: ${{ inputs.posting }}
         MODEL_MODE: ${{ inputs['model-mode'] }}
+        RUN_MODE: ${{ inputs.mode }}
+        REVIEW_MODE: ${{ inputs['review-mode'] }}
       run: |
         set -euo pipefail
         shadow_results() {
@@ -946,7 +948,8 @@ runs:
             --require-finalized-outcome --action-outputs --expected-base "$base" \
             --expected-reviewed "$reviewed" --expected-pr-head "$PR_HEAD" \
             --expected-posting "$POSTING" --post-outcome "$POST_OUTCOME" \
-            --expected-model-mode "$MODEL_MODE" -- "$PACKET_PATH"
+            --expected-model-mode "$MODEL_MODE" --expected-mode "$RUN_MODE" \
+            --expected-review-mode "$REVIEW_MODE" -- "$PACKET_PATH"
         }
         if records="$(shadow_results)"; then
           printf '%s\n' "$records" >> "$GITHUB_OUTPUT"

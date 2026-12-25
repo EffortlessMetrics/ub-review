@@ -50,6 +50,12 @@ A successful verification can report a deterministic failure or missing
 evidence. Inspect the individual obligations. The legacy gate remains
 responsible for enforcement.
 
+A current run records the normalized mode, optional review preset, effective
+review-forward setting, model mode and posting choice under
+`resolved-plan.json#/run_policy`. Match its SHA-256 with the latest completed
+attempt's `run_started.payload.run_policy_sha256` in `events.ndjson`.
+A saved result without these witnesses can only describe history.
+
 ## Trace a proof across broker passes
 
 Start with `review/proof_portfolio_terminal.json` for the admitted revision.

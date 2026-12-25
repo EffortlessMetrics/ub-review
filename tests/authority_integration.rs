@@ -236,6 +236,11 @@ phase = "late"
 requires_lease = false
 "#,
     );
+    disable_other_tools(&mut text);
+    text
+}
+
+fn disable_other_tools(text: &mut String) {
     // Only this miniature subject has a reduced tool set. Keep the entire
     // inventory, including the status of each deliberately disabled tool.
     for tool in [
@@ -267,7 +272,6 @@ requires_lease = false
             "\n[tools.{tool}]\nenabled = false\nrequired = false\n"
         ));
     }
-    text
 }
 
 fn path(path: &Path) -> Result<&str> {
@@ -458,6 +462,8 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
                     "skipped",
                     "--expected-model-mode",
                     "off",
+                    "--expected-mode",
+                    "intelligent-ci",
                     "--",
                     path(&packet)?,
                 ])
@@ -496,8 +502,11 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
                 .as_array()
                 .context("controls")?
                 .len(),
-            9
+            11
         );
+        for key in ["wrong_mode", "wrong_review_mode"] {
+            assert_eq!(row["action_projection"][key], "wrong_action_mode");
+        }
         assert!(
             !row["observations"]
                 .as_array()
@@ -526,5 +535,161 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
         }))?,
     )?;
     fs::write(out.join(RECEIPT), receipt)?;
+    Ok(())
+}
+
+// The same real rustfmt check can finish with three different review states.
+// Keep the terminal projections, prepared policy and deterministic result separate.
+#[test]
+fn a_passing_check_cannot_disable_a_required_but_unavailable_review() -> Result<()> {
+    let volume = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(volume)?;
+    let dir = tempfile::tempdir_in(volume)?;
+    let repo = dir.path().join("subject");
+    let pins = subject(&repo)?;
+    git(&repo, &["switch", "-q", "--detach", &pins.head])?;
+    let config = dir.path().join("fmt.toml");
+    let mut text = String::from(
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[review]
+enable_default_lanes = false
+[[lanes]]
+id = "correctness"
+role = "Correctness"
+focus = "Check the price calculation"
+[tools.cargo-fmt]
+enabled = true
+required = true
+default = "always"
+[tools.cargo-check]
+enabled = false
+"#,
+    );
+    disable_other_tools(&mut text);
+    fs::write(&config, text)?;
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut digests = std::collections::BTreeSet::new();
+    for (name, mode, model, expected) in [
+        ("disabled", "review-byok", "off", "success"),
+        ("required", "review-byok", "auto", "evidence_unavailable"),
+        ("advisory", "intelligent-ci", "auto", "success"),
+    ] {
+        let packet = dir.path().join(name);
+        // local() clears all provider inputs. No remote request is made.
+        run(
+            &repo,
+            BIN,
+            &[
+                "run",
+                "--root",
+                ".",
+                "--base",
+                &pins.candidate_base,
+                "--head",
+                &pins.head,
+                "--out",
+                path(&packet)?,
+                "--config",
+                path(&config)?,
+                "--mode",
+                mode,
+                "--model-mode",
+                model,
+                "--posting",
+                "artifact-only",
+                "--provider-policy",
+                "minimax-only",
+                "--lanes",
+                "correctness",
+                "--run-pass",
+                "opened",
+                "--no-github-summary",
+                "--fail-on-gate",
+                "false",
+            ],
+        )?;
+        let verify = |reason: Option<&str>| -> Result<()> {
+            for reader in [
+                "scripts/reconcile-task-projections.py",
+                "scripts/verify-bun-review-artifacts.py",
+            ] {
+                let mut cmd = local(workspace, "python3")?;
+                cmd.args(["-I", "-B", reader, "--require-finalized-outcome"]);
+                if reader.contains("verify-bun") {
+                    cmd.args(["--expected-repo-kind", "rust"]);
+                }
+                let result = cmd.arg(&packet).output()?;
+                let diagnostic = format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(
+                    result.status.success(),
+                    reason.is_none(),
+                    "{reader} {diagnostic}"
+                );
+                if let Some(token) = reason {
+                    assert!(diagnostic.contains(token), "{reader} {diagnostic}");
+                }
+            }
+            Ok(())
+        };
+        verify(None)?;
+        let manifest_path = packet.join("review/finalization_sources.json");
+        let outcome_path = packet.join("review/finalized_outcome.json");
+        let manifest: Value = serde_json::from_slice(&fs::read(&manifest_path)?)?;
+        let mut result: Value = serde_json::from_slice(&fs::read(&outcome_path)?)?;
+        assert_eq!(result["ci_evidence_result"], "pass", "{name} {result}");
+        assert_eq!(
+            result["obligations"],
+            json!([{"id":"sensor:cargo-fmt","result":"satisfied"}])
+        );
+        assert_eq!(
+            result["ci_inputs_sha256"],
+            manifest["ci_before_join"]["ci_inputs_sha256"]
+        );
+        digests.insert(serde_json::to_vec(&manifest["ci_before_join"])?);
+        assert_eq!(result["run_result"], expected);
+        if model == "off" {
+            assert_eq!(manifest["facts"]["review"], json!({"state":"disabled"}));
+            continue;
+        }
+        assert_eq!(
+            manifest["facts"]["review"],
+            json!({"state":"unavailable","reason":"provider_unavailable","policy":name})
+        );
+        if name == "required" {
+            // Keep CI identical. Recompute even the outcome and manifest hashes.
+            let reseal = |mut changed: Value, result: &Value| -> Result<()> {
+                fs::write(&outcome_path, serde_json::to_vec_pretty(result)?)?;
+                changed["outcome_sha256"] = json!(sha(&outcome_path)?);
+                fs::write(&manifest_path, serde_json::to_vec_pretty(&changed)?)?;
+                Ok(())
+            };
+            result["run_result"] = json!("success");
+            let mut disabled = manifest.clone();
+            disabled["facts"]["review"] = json!({"state":"disabled"});
+            let mut forged = result.clone();
+            forged["review_availability"] = json!("disabled");
+            reseal(disabled, &forged)?;
+            verify(Some("finalization_sources_mismatch"))?;
+            let mut advisory = manifest;
+            advisory["facts"]["review"]["policy"] = json!("advisory");
+            for file in ["review/review.json", "review/metrics.json"] {
+                let raw = packet.join(file);
+                let mut data: Value = serde_json::from_slice(&fs::read(&raw)?)?;
+                data["mode"] = json!("intelligent-ci");
+                fs::write(&raw, serde_json::to_vec_pretty(&data)?)?;
+                advisory["run_sources"][file] = json!(sha(&raw)?);
+            }
+            reseal(advisory, &result)?;
+            verify(Some("run_policy_mismatch"))?;
+        }
+    }
+    assert_eq!(digests.len(), 1);
     Ok(())
 }
