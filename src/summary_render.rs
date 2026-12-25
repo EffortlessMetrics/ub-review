@@ -2014,7 +2014,9 @@ mod tests {
         assert!(!text.contains("`1/2` proven"));
         assert_eq!(text.matches("Required planner proof unproven:").count(), 1);
         assert!(text.contains("`outstanding` (focused-test, skipped)"));
-        assert!(text.contains("requests: `request-one`"));
+        assert!(
+            text.contains("requests: request-one; satisfying receipts: none; revision `abc123`")
+        );
         text.clear();
         render_compatibility_gate(&mut text, &admitted, &gate, ProofSummary::Invalid);
         assert!(!text.contains("`outstanding`"));
