@@ -183,6 +183,7 @@ receipt satisfies the obligation.
 | Baseline compilation failed | Open the compiler location when available. Make the test compile with the old API before checking the assertion. |
 | No head test ran | Check the target and filter against the actual test names. |
 | Different test harnesses | Run the same case in the same Cargo test target on both revisions. |
+| Different sets of tests passed | Check the feature flags and select the same case in the same test target. A shared control may pass without running the regression. |
 | The case passed on the baseline | Add a check that distinguishes the broken behavior from the repair. |
 
 The summary only explains attempts it can trace to the saved run. Keep an

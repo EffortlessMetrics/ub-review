@@ -19,6 +19,11 @@ pub(crate) enum Problem {
     DifferentHarnesses,
     NoComparison,
     PassedOnBase,
+    DifferentPasses {
+        head: usize,
+        base: usize,
+        shared: usize,
+    },
 }
 
 pub(super) struct Attempt<'a> {
@@ -84,6 +89,8 @@ impl Run<'_> {
                 if record.base != self.identity.base_commit()
                     || record.head != self.revision.reviewed_commit
                     || record.patch_sha256.is_some()
+                    || !output.is_empty()
+                    || !errors.is_empty()
                     || execution["reason"] != format!("base+tests patch failed: {refusal}")
                     || execution["status"] != "skipped"
                     || execution["exit_code"] != Value::Null
@@ -123,18 +130,31 @@ impl Run<'_> {
             if record.base != self.identity.base_commit()
                 || record.head != self.revision.reviewed_commit
                 || record.refusal.is_some()
+                || !complete_selection(record, diff)
             {
                 return None;
             }
             let head = head.as_ref()?;
             return match result {
-                "non_discriminating"
-                    if passed && cases.as_ref().is_some_and(|base| !base.is_disjoint(head)) =>
-                {
-                    Some(Problem::PassedOnBase)
+                "non_discriminating" if passed => {
+                    let base = cases.as_ref()?;
+                    let shared = head.intersection(base).count();
+                    if head == base {
+                        Some(Problem::PassedOnBase)
+                    } else if shared > 0 {
+                        Some(Problem::DifferentPasses {
+                            head: head.len(),
+                            base: base.len(),
+                            shared,
+                        })
+                    } else {
+                        None
+                    }
                 }
                 "test_execution_unproven" if execution["exit_code"] == 101 && cases.is_none() => {
-                    let Some(error) = sensors::compiler_error(&errors) else {
+                    let Some(error) = sensors::compiler_error(&errors)
+                        .filter(|_| compile_failed_before_tests(&output, &errors))
+                    else {
                         return Some(Problem::NoComparison);
                     };
                     let path = format!("{}.rs", error.stem.replace('\\', "/"));
@@ -167,6 +187,51 @@ impl Run<'_> {
         }
         None
     }
+}
+
+// An attempted, non-refused comparison should account for every changed
+// path exactly once, even when it applies no test patch.
+fn complete_selection(record: &BasePlusTestsSelection, diff: &DiffContext) -> bool {
+    let mut paths = diff
+        .changed_files
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut patch = false;
+    for row in &record.files {
+        if !paths.remove(&row.path) {
+            return false;
+        }
+        match row.mode.as_str() {
+            "excluded" if row.kept_hunks == 0 => {}
+            "whole-file" | "legacy-path-filter" => patch = true,
+            "hunk-split" if row.kept_hunks > 0 => patch = true,
+            _ => return false,
+        }
+    }
+    paths.is_empty() && record.patch_sha256.is_some() == patch
+}
+
+// Test programs can emit compiler diagnostics and even exit with Cargo's
+// status 101. Require Cargo's own compile failure, before any test ran.
+fn compile_failed_before_tests(output: &[u8], errors: &[u8]) -> bool {
+    if !output.is_empty() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(errors) else {
+        return false;
+    };
+    let mut failed = false;
+    for line in text.lines().map(str::trim_start) {
+        if line.starts_with("Running ")
+            || line.starts_with("Finished ")
+            || line.starts_with("error: test failed")
+            || line.starts_with("Doc-tests ")
+        {
+            return false;
+        }
+        failed |= line.starts_with("error: could not compile `") && line.contains(" due to ");
+    }
+    failed
 }
 
 // Render only bounded relative Rust paths in the exact admitted change.

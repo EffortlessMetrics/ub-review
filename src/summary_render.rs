@@ -1122,6 +1122,7 @@ fn render_shadow_result(
                 },
                 Problem::DifferentHarnesses => "The matching case names came from different test harnesses. Select the same Cargo test target and case on both revisions.".to_owned(),
                 Problem::NoComparison => "The test runs did not establish a comparable failure. Check the selected Cargo inputs, harness and case on both revisions.".to_owned(),
+                Problem::DifferentPasses { head, base, shared } => format!("Different sets of tests passed ({head} on head, {base} on baseline, {shared} shared). Check features and select the same regression case on both revisions."),
                 Problem::PassedOnBase => "The test also passed on the baseline. Add an assertion that fails without the fix.".to_owned(),
             };
             text.push_str(&format!(

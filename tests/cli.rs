@@ -9791,6 +9791,124 @@ fn audit_ci_rejects_unrepresentable_history_window() -> Result<()> {
 }
 
 #[test]
+fn saved_summary_requires_identical_passing_cases_and_cargo_compile_evidence() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
+    let manifest = "[package]\nname = \"paired\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[features]\nv2 = []\n";
+    write_file(&repo.join("Cargo.toml"), manifest)?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"paired\"\nversion = \"0.1.0\"\n",
+    )?;
+    // Cargo runs the control on both sides. Only the head enables v2.
+    write_file(
+        &repo.join("src/checks.rs"),
+        r#"#[test]
+fn regression_control() { assert!(super::answer() > 0); }
+#[cfg(feature = "v2")]
+#[test]
+fn regression_repaired() { assert_eq!(super::answer(), 43); }
+#[test]
+fn interrupted_harness() -> std::io::Result<()> {
+    use std::io::Write;
+    if super::answer() == 42 {
+        std::io::stderr().write_all(b"error[E7777]: sample\n --> src/lib.rs:1:1\n |\nerror: could not compile `paired` (lib test) due to 1 previous error\n")?;
+        std::process::exit(101);
+    }
+    Ok(())
+}
+"#,
+    )?;
+    init_minimal_repo(&repo)?;
+    write_file(
+        &repo.join("src/lib.rs"),
+        "pub fn answer() -> usize { 42 }\n#[cfg(test)]\nmod checks;\n",
+    )?;
+    run(&repo, "git", &["add", "."])?;
+    run(&repo, "git", &["commit", "-m", "record both filters"])?;
+    write_file(
+        &repo.join("Cargo.toml"),
+        &format!("{manifest}default = [\"v2\"]\n"),
+    )?;
+    write_file(
+        &repo.join("src/lib.rs"),
+        "pub fn answer() -> usize { 43 }\n#[cfg(test)]\nmod checks;\n",
+    )?;
+    run(&repo, "git", &["add", "."])?;
+    run(&repo, "git", &["commit", "-m", "enable repaired case"])?;
+    let config = dir.join("config.toml");
+    let mut policy =
+        "profile = \"gh-runner-full\"\n[repo]\nkind = \"rust\"\nledger = \"\"\n".to_owned();
+    for filter in ["regression", "interrupted_harness"] {
+        policy.push_str(&format!(
+            r#"[[proof.required]]
+id = "{filter}"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "cargo test --locked --offline --lib {filter}"
+reason = "Exercise both filters"
+cost = "focused-test"
+timeout_sec = 60
+required = true
+"#
+        ));
+    }
+    write_file(&config, &policy)?;
+    run_impact_fixture_with_config(dir, &config)?;
+    let out = dir.join("packet");
+    let proofs = read_json(&out.join("review/proof_receipts.json"))?;
+    let rows = proofs.as_array().context("proofs")?;
+    for (filter, result) in [
+        ("regression", "non_discriminating"),
+        ("interrupted_harness", "test_execution_unproven"),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| {
+                row["commands"][0]["command"]
+                    .as_str()
+                    .is_some_and(|cmd| cmd.ends_with(filter))
+            })
+            .context("missing proof")?;
+        assert_eq!(row["result"], result, "{proofs}");
+        let baseline = &row["commands"][1];
+        let text = |row: &serde_json::Value, stream| -> Result<String> {
+            Ok(fs::read_to_string(out.join(json_str_field(row, stream)?))?)
+        };
+        if filter == "regression" {
+            let head = text(&row["commands"][0], "stdout")?;
+            let base = text(baseline, "stdout")?;
+            assert!(head.contains("regression_repaired") && !base.contains("regression_repaired"));
+            assert!(base.contains("regression_control"));
+        } else {
+            assert_eq!(baseline["exit_code"], 101);
+            assert!(text(baseline, "stdout")?.contains("running 1 test"));
+            assert!(text(baseline, "stderr")?.contains("error[E7777]"));
+        }
+    }
+    let summary = fs::read_to_string(out.join("running-summary.md"))?;
+    assert!(summary.contains("Shadow CI `NOT_PROVEN`"), "{summary}");
+    assert!(
+        !summary.contains("also passed on the baseline")
+            && !summary.contains("Baseline compilation failed")
+            && !summary.contains("E7777"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("Different sets of tests passed (2 on head, 1 on baseline, 1 shared)"),
+        "{summary}"
+    );
+    assert!(
+        summary.contains("did not establish a comparable failure"),
+        "{summary}"
+    );
+    Ok(())
+}
+
+#[test]
 fn saved_summary_distinguishes_a_case_that_already_passed_on_base() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     let temp = tempfile::tempdir()?;
