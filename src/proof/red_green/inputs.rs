@@ -242,6 +242,26 @@ fn rule(dep: &Path) -> Result<(String, CargoOutput)> {
     Ok((sources.to_owned(), output(dep, &info, sources)?))
 }
 
+// A similarly named, unused file must not authorize a narrower patch.
+pub(super) fn compiled_module(
+    root: &Path,
+    target: &str,
+    stderr: &Path,
+    tree: Option<&str>,
+    module: &str,
+) -> bool {
+    let read = || -> Result<Inputs> {
+        let diagnostics = read_stream(stderr)?;
+        collect(
+            root,
+            target,
+            std::str::from_utf8(&diagnostics)?,
+            tree.context("missing admitted tree")?,
+        )
+    };
+    read().is_ok_and(|inputs| inputs.contains_key(module))
+}
+
 fn collect(root: &Path, target: &str, diagnostics: &str, tree: &str) -> Result<Inputs> {
     let root = root.canonicalize()?;
     let dep = dep_file(&root, target, diagnostics)?;
@@ -326,7 +346,7 @@ pub(super) fn capture(
         let mut harness = collect(root, target, std::str::from_utf8(&diagnostic_bytes)?, tree)?;
         let production = production::collect(root, tree, &mut harness)?;
         let transplant = if let Some(selection) = &selection {
-            let actual = production::transplant(root, tree, selection)?;
+            let actual = production::transplant(root, tree, selection, &harness)?;
             record["transplanted_paths"] = serde_json::to_value(&actual)?;
             actual
         } else {
@@ -347,6 +367,21 @@ pub(super) fn capture(
     fs::write(stderr.with_file_name("cargo-test-inputs.json"), &bytes)?;
     *digest = Some(crate::sha256_hex(&bytes));
     result
+}
+
+fn require_module<'a>(
+    module: &str,
+    transplant: &BTreeSet<String>,
+    harness: &'a Inputs,
+) -> Result<&'a str> {
+    ensure!(
+        transplant.len() == 1 && transplant.contains(module),
+        "unexpected Cargo test transplant for {module}"
+    );
+    harness
+        .get(module)
+        .map(String::as_str)
+        .with_context(|| format!("module {module} absent from Cargo harness"))
 }
 
 pub(super) fn check(head: Result<Observed>, base: Option<Result<Observed>>) -> Result<()> {
@@ -426,6 +461,35 @@ mod tests {
     }
 
     #[test]
+    fn a_compiled_module_is_both_a_harness_input_and_the_only_transplant() -> Result<()> {
+        let module = "tests/cli/checks.rs";
+        let harness = Inputs::from([(module.to_owned(), "a".repeat(40))]);
+        let actual = BTreeSet::from([module.to_owned()]);
+        let blob = "a".repeat(40);
+        assert_eq!(require_module(module, &actual, &harness)?, blob.as_str());
+        let error = |transplant: &BTreeSet<String>, inputs: &Inputs| {
+            require_module(module, transplant, inputs)
+                .err()
+                .map(|error| error.to_string())
+        };
+        assert_eq!(
+            error(&actual, &Inputs::new()),
+            Some(format!("module {module} absent from Cargo harness"))
+        );
+        for transplant in [
+            BTreeSet::new(),
+            BTreeSet::from(["tests/other.rs".to_owned()]),
+            BTreeSet::from([module.to_owned(), "src/lib.rs".to_owned()]),
+        ] {
+            assert_eq!(
+                error(&transplant, &harness),
+                Some(format!("unexpected Cargo test transplant for {module}"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn recorded_comparison_rechecks_tree_blobs_transplants_and_both_streams() -> Result<()> {
         use recorded::RecordedInputs;
         use serde_json::{Value, json};
@@ -450,7 +514,7 @@ mod tests {
             let right: RecordedInputs = serde_json::from_value(right.clone())?;
             left.bind_streams("out", "err", diagnostic)?;
             right.bind_streams("out", "err", diagnostic)?;
-            left.compare(right, target, &oid, &selected)
+            left.compare(right, target, &oid, &selected, None)
         };
         compare(&head, &base)?;
         for (key, bad) in [

@@ -925,3 +925,129 @@ default = "always"
     }
     Ok(())
 }
+
+// A changed integration module and an unrelated unit hunk can be cleanly
+// separated even when the Cargo test root itself did not change.
+#[test]
+fn changed_integration_module_requires_the_compiled_case_and_a_clean_split() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let module = "tests/cli/checks.rs";
+    let assertion = "#[test]\nfn answer() { assert_eq!(example::answer(), 42); }\n";
+    for case in ["compiled", "unused", "mixed", "production"] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let repo = dir.join("repo");
+        let packet = dir.join("packet");
+        write_file(&repo.join(".gitignore"), "/target/\n")?;
+        write_file(
+            &repo.join("Cargo.toml"),
+            "[package]\nname='example'\nversion='0.1.0'\nedition='2021'\n",
+        )?;
+        write_file(
+            &repo.join("Cargo.lock"),
+            "version = 4\n\n[[package]]\nname = \"example\"\nversion = \"0.1.0\"\n",
+        )?;
+        init_minimal_repo(&repo)?;
+        let harness = if case == "unused" {
+            format!("mod checks {{\n{assertion}}}\n")
+        } else {
+            "#[path = \"cli/checks.rs\"] mod checks;\n".to_owned()
+        };
+        write_file(&repo.join("tests/cli.rs"), &harness)?;
+        let extra = if case == "production" {
+            "#[path = \"../tests/cli/checks.rs\"] mod shared;\n"
+        } else {
+            ""
+        };
+        let commit = |answer: usize, test: &str| -> Result<()> {
+            write_file(
+                &repo.join("src/lib.rs"),
+                &format!(
+                    "{extra}pub fn answer() -> usize {{\n    {answer}\n}}\n\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn unit() {{\n        assert_eq!(super::answer(), {answer});\n    }}\n}}\n"
+                ),
+            )?;
+            write_file(&repo.join(module), test)?;
+            run(&repo, "git", &["add", "."])?;
+            run(&repo, "git", &["commit", "-m", &format!("return {answer}")])
+        };
+        commit(41, "// existing module\n")?;
+        if case == "mixed" {
+            write_file(
+                &repo.join("src/mixed.rs"),
+                "pub fn value() -> u8 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn unit() { assert_eq!(super::value(), 1); }\n}\n",
+            )?;
+        }
+        commit(42, assertion)?;
+        let config = dir.join("config.toml");
+        write_file(
+            &config,
+            r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "answer"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "cargo test --locked --offline --test cli checks::answer -- --exact"
+reason = "Compare the exact changed case."
+cost = "focused-test"
+timeout_sec = 60
+required = true
+"#,
+        )?;
+        super::run_offline_cargo_proof(dir, &config)?;
+        let receipts = read_json(&packet.join("review/proof_receipts.json"))?;
+        let proof = &receipts[0];
+        let commands = json_array_field(proof, "commands")?;
+        assert_eq!(commands[0]["exit_code"], 0, "{case}: {proof}");
+        let policy = read_json(&packet.join(OUTCOME))?;
+        let obligation = json_array_field(&policy, "obligations")?
+            .iter()
+            .find(|row| row["id"] == "proof-policy:answer")
+            .context("answer policy")?;
+        let base = packet.join(json_str_field(&commands[1], "stderr")?);
+        let selection = read_json(&base.with_file_name("base-plus-tests-selection.json"))?;
+        if case == "mixed" {
+            assert_eq!(proof["result"], "base_patch_failed", "{proof}");
+            assert_eq!(commands[1]["exit_code"], Value::Null);
+            assert!(json_str_field(&selection, "refusal")?.contains("src/mixed.rs"));
+        } else {
+            assert_eq!(commands[1]["exit_code"], 101, "{case}: {proof}");
+            let output = fs::read_to_string(packet.join(json_str_field(&commands[1], "stdout")?))?;
+            assert!(
+                output.contains("test checks::answer ... FAILED"),
+                "{case}: {output}"
+            );
+            if case == "compiled" {
+                assert_eq!(proof["result"], "discriminating", "{}", proof["reason"]);
+                assert_eq!(selection["cargo_integration"], "tests/cli.rs");
+                assert_eq!(selection["cargo_test_module"], module);
+                let patch = fs::read_to_string(base.with_file_name("base-plus-tests.patch"))?;
+                assert!(patch.contains(module) && !patch.contains("src/lib.rs"));
+                let inventory = read_json(&base.with_file_name("cargo-test-inputs.json"))?;
+                assert_eq!(inventory["transplanted_paths"], json!([module]));
+                assert!(inventory["inputs"][module].is_string());
+            } else {
+                assert_eq!(
+                    proof["result"], "test_execution_unproven",
+                    "{case}: {proof}"
+                );
+                if case == "production" {
+                    assert!(
+                        json_str_field(proof, "reason")?
+                            .contains("production input tests/cli/checks.rs")
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            obligation["result"] == "satisfied",
+            case == "compiled",
+            "{case}"
+        );
+        verify(&packet, TASKS, true)?;
+        verify(&packet, PACKET, true)?;
+    }
+    Ok(())
+}

@@ -50,6 +50,9 @@ pub(crate) struct BasePlusTestsSelection {
     pub(crate) proof_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) cargo_integration: Option<String>,
+    /// Present only for a compiled test module under an unchanged root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cargo_test_module: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) patch_sha256: Option<String>,
     #[serde(skip)]
@@ -104,6 +107,27 @@ impl<'a> From<&'a DiffContext> for BasePlusTestsRequest<'a> {
     }
 }
 
+impl<'a> BasePlusTestsRequest<'a> {
+    // Only an explicitly changed integration root can use the existing
+    // mixed-file fallback. A compiled child can omit clean unit hunks,
+    // but must never turn a refusal into a baseline run.
+    fn test_tree_source(self, general: &BasePlusTestsSelection) -> Option<&'a str> {
+        let target = self.cargo_integration?;
+        if !self.allow_test_tree_only || !integration::supports(self.diff) {
+            return None;
+        }
+        let separated =
+            general.refusal.is_none() && general.files.iter().any(|row| row.mode == "hunk-split");
+        if self.diff.changed_files.iter().any(|file| file == target) {
+            return (general.mixed_rust || separated).then_some(target);
+        }
+        if !separated || general.mixed_rust {
+            return None;
+        }
+        self.head_witness?.observed_module(target, self.diff)
+    }
+}
+
 pub(crate) fn prepare_base_plus_tests_worktree(
     root: &Path,
     out: &Path,
@@ -120,14 +144,12 @@ pub(crate) fn prepare_base_plus_tests_worktree(
             ..diff.into()
         },
     )?;
-    let unit_hunks =
-        selection.refusal.is_none() && selection.files.iter().any(|row| row.mode == "hunk-split");
-    let scoped = (selection.mixed_rust || unit_hunks)
-        && request.allow_test_tree_only
-        && request.cargo_integration.is_some()
-        && integration::supports(diff);
-    if scoped {
+    let source = request.test_tree_source(&selection);
+    if let Some(path) = source {
         selection = base_plus_tests_selection(root, request)?;
+        if Some(path) != request.cargo_integration {
+            selection.cargo_test_module = Some(path.to_owned());
+        }
     }
     // Both packet readers cap individual comparison files at 4 MiB.
     // Never claim a qualifying result which cannot be checked offline.
@@ -176,7 +198,7 @@ pub(crate) fn prepare_base_plus_tests_worktree(
         if request.cargo_integration.is_some() {
             apply_args.push("--index".as_ref());
         }
-        if scoped {
+        if source.is_some() {
             for pattern in [
                 "--include=tests/*",
                 "--include=test/*",
@@ -288,6 +310,7 @@ pub(crate) fn base_plus_tests_selection<'a>(
         refusal: None,
         proof_id: None,
         cargo_integration: cargo_integration.map(str::to_owned),
+        cargo_test_module: None,
         patch_sha256: None,
         mixed_rust: false,
         patch: String::new(),
@@ -907,6 +930,42 @@ mod tests {
             &head,
             &["fixtures/limit.txt", "tests/boundary.rs", "src/mixed.rs"],
         ))
+    }
+
+    #[test]
+    fn module_selection_never_overrides_a_mixed_file_or_failed_split() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let mixed = integration_subject(root, false)?;
+        let refusal = base_plus_tests_selection(root, &mixed)?;
+        let base = mixed.head;
+        fs::write(root.join("src/lib.rs"), HEAD_SOURCE)?;
+        fs::create_dir_all(root.join("tests/boundary"))?;
+        let path = "tests/boundary/checks.rs";
+        fs::write(root.join(path), "#[test] fn limit() {}")?;
+        let head = commit_all(root, "separated unit change and test module")?;
+        let diff = diff_context(&base, &head, &["src/lib.rs", path]);
+        let mut general = base_plus_tests_selection(root, &diff)?;
+        assert_eq!(general.cargo_test_module, None);
+        assert_eq!(general.files[0].mode, "hunk-split");
+        let target = "tests/boundary.rs";
+        let witness =
+            CargoWitness::Cases(BTreeSet::from([(target.into(), "checks::limit".into())]));
+        let mut request = BasePlusTestsRequest {
+            cargo_integration: Some(target),
+            head_witness: Some(&witness),
+            ..(&diff).into()
+        };
+        assert_eq!(request.test_tree_source(&general), None);
+        request.allow_test_tree_only = true;
+        assert_eq!(request.test_tree_source(&general), Some(path));
+        assert_eq!(request.test_tree_source(&refusal), None);
+        general.refusal = Some("unavailable".to_owned());
+        assert_eq!(request.test_tree_source(&general), None);
+        general.refusal = None;
+        general.files.retain(|row| row.mode != "hunk-split");
+        assert_eq!(request.test_tree_source(&general), None);
+        Ok(())
     }
 
     #[test]

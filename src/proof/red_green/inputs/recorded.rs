@@ -124,7 +124,18 @@ impl RecordedInputs {
         target: &str,
         reviewed: &str,
         applied: &BTreeSet<String>,
+        module: Option<&str>,
     ) -> Result<()> {
+        if let Some(module) = module {
+            let blob = |side: &Self| -> Result<String> {
+                let harness = side
+                    .inputs
+                    .as_ref()
+                    .context("missing Cargo harness inputs")?;
+                Ok(super::require_module(module, applied, harness)?.to_owned())
+            };
+            ensure!(blob(&self)? == blob(&base)?, "Cargo module input changed");
+        }
         check(
             self.observation(target, reviewed, None),
             Some(base.observation(target, reviewed, Some(applied))),

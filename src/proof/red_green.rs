@@ -98,6 +98,35 @@ impl CargoWitness {
         cases.len() == 1 && cases.contains(&(harness, name.to_owned()))
     }
 
+    /// Recheck the sole changed module against the observed case before
+    /// narrowing the patch, independently of the filter supplied by the caller.
+    pub(super) fn observed_module<'a>(
+        &self,
+        target: &str,
+        diff: &'a DiffContext,
+    ) -> Option<&'a str> {
+        let Self::Cases(cases) = self else {
+            return None;
+        };
+        let (observed, case) = cases.first()?;
+        if cases.len() != 1 || observed != target {
+            return None;
+        }
+        module_path(target, case, diff)
+    }
+
+    pub(crate) fn changed_test_module<'a>(
+        &self,
+        spec: &ProofCommandSpec,
+        diff: &'a DiffContext,
+    ) -> Option<&'a str> {
+        let (target, case, module) = named_test_module(spec, diff)?;
+        let Self::Cases(cases) = self else {
+            return None;
+        };
+        (cases.len() == 1 && cases.contains(&(target, case.to_owned()))).then_some(module)
+    }
+
     /// Only an observed, single root integration harness permits limiting
     /// the test transplant to tests/. Neither a request label nor a filter
     /// proves which binary Cargo actually ran.
@@ -123,6 +152,60 @@ impl CargoWitness {
 // test. No Cargo invocation may opt out of the run's checkout admission.
 fn is_cargo_test(spec: &ProofCommandSpec) -> bool {
     matches!(spec.argv.as_slice(), [cargo, test, ..] if cargo == "cargo" && test == "test")
+}
+
+// Keep the module case narrow: one offline, locked target, one exact case,
+// and one changed test-tree path. Require its actual dep-info separately.
+fn named_test_module<'s, 'd>(
+    spec: &'s ProofCommandSpec,
+    diff: &'d DiffContext,
+) -> Option<(String, &'s str, &'d str)> {
+    let argv: Vec<_> = spec.argv.iter().map(String::as_str).collect();
+    let [
+        "cargo",
+        "test",
+        flags @ ..,
+        "--test",
+        name,
+        case,
+        "--",
+        "--exact",
+    ] = argv.as_slice()
+    else {
+        return None;
+    };
+    if !spec.env.is_empty()
+        || !matches!(
+            flags,
+            ["--locked", "--offline"] | ["--offline", "--locked"] | ["--frozen"]
+        )
+        || name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    let target = format!("tests/{name}.rs");
+    let module = module_path(&target, case, diff)?;
+    Some((target, *case, module))
+}
+
+fn module_path<'a>(target: &str, case: &str, diff: &'a DiffContext) -> Option<&'a str> {
+    let prefix = target.strip_suffix(".rs")?;
+    let (module, function) = case.split_once("::")?;
+    for item in [module, function] {
+        if !item.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            || !item.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return None;
+        }
+    }
+    let mut paths = diff.changed_files.iter().filter(|path| {
+        path.starts_with("tests/") || path.starts_with("test/") || path.starts_with("fixtures/")
+    });
+    let path = paths.next()?;
+    (paths.next().is_none() && *path == format!("{prefix}/{module}.rs")).then_some(path)
 }
 
 fn changed_integration_target<'a>(
@@ -383,6 +466,7 @@ where
         let refusal = if profile.limits.tests == 0 {
             Some("profile allows zero focused test leases".to_owned())
         } else if changed_integration_target(&head_spec, diff).is_some()
+            || named_test_module(&head_spec, diff).is_some()
             || (task_ledger
                 .and_then(ProofTaskLedger::admitted_base)
                 .is_some()
@@ -671,7 +755,22 @@ where
     let cargo_integration = head_witness.integration_root();
     let allow_test_tree_only = head_witness
         .changed_integration_test(&head_spec, &base_spec, diff)
-        .is_some();
+        .is_some()
+        || (head_spec.argv == base_spec.argv
+            && head_spec.env == base_spec.env
+            && head_witness
+                .changed_test_module(&head_spec, diff)
+                .is_some_and(|module| {
+                    cargo_integration.is_some_and(|target| {
+                        inputs::compiled_module(
+                            root,
+                            target,
+                            &out.join(&head.stderr),
+                            head_tree.as_deref(),
+                            module,
+                        )
+                    })
+                }));
     // The head command can outlive a fetch or branch update. Never resolve
     // mutable labels again when choosing the patch or the actual base.
     let pinned = task_ledger
@@ -1135,6 +1234,66 @@ mod tests {
             witness.changed_integration_test(&valid, &valid, &unchanged),
             None
         );
+    }
+
+    #[test]
+    fn changed_test_module_needs_one_offline_exact_case_in_one_harness() {
+        let path = "tests/cli/checks.rs";
+        let mut diff = test_diff();
+        diff.changed_files = vec!["src/lib.rs".into(), path.into()];
+        let spec = |args: &str| ProofCommandSpec {
+            argv: args.split_whitespace().map(str::to_owned).collect(),
+            env: BTreeMap::new(),
+        };
+        let case = ("tests/cli.rs".to_owned(), "checks::answer".to_owned());
+        let witness = CargoWitness::Cases(BTreeSet::from([case.clone()]));
+        for flags in ["--locked --offline", "--offline --locked", "--frozen"] {
+            let cmd = spec(&format!(
+                "cargo test {flags} --test cli checks::answer -- --exact"
+            ));
+            assert_eq!(
+                named_test_module(&cmd, &diff),
+                Some(("tests/cli.rs".into(), "checks::answer", path))
+            );
+            assert_eq!(witness.changed_test_module(&cmd, &diff), Some(path));
+        }
+        for args in [
+            "cargo test --offline --test cli checks::answer -- --exact",
+            "cargo test --locked --test cli checks::answer -- --exact",
+            "cargo test --frozen --test cli checks::answer",
+            "cargo test --frozen --package other --test cli checks::answer -- --exact",
+            "cargo test --frozen --test cli checks::answer -- --exact --ignored",
+            "cargo test --frozen --test cli checks::different -- --exact",
+            "cargo test --frozen --test cli checks::other::answer -- --exact",
+            "cargo test --frozen --test cli ../checks::answer -- --exact",
+            "cargo test --frozen --test other checks::answer -- --exact",
+        ] {
+            assert_eq!(
+                witness.changed_test_module(&spec(args), &diff),
+                None,
+                "{args}"
+            );
+        }
+        let mut cmd = spec("cargo test --frozen --test cli checks::answer -- --exact");
+        let other = ("tests/other.rs".to_owned(), case.1.clone());
+        for cases in [vec![other.clone()], vec![case, other]] {
+            assert_eq!(
+                CargoWitness::Cases(cases.into_iter().collect()).changed_test_module(&cmd, &diff),
+                None
+            );
+        }
+        for extra in [
+            "tests/cli.rs",
+            "tests/cli/helper.rs",
+            "fixtures/data",
+            "test/common",
+        ] {
+            let mut changed = diff.clone();
+            changed.changed_files.push(extra.into());
+            assert_eq!(named_test_module(&cmd, &changed), None, "{extra}");
+        }
+        cmd.env.insert("VAR".into(), "altered".into());
+        assert_eq!(witness.changed_test_module(&cmd, &diff), None);
     }
 
     #[test]

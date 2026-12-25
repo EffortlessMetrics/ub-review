@@ -127,31 +127,52 @@ impl Comparison {
         );
         let Some(target) = head.integration_root() else {
             ensure!(
-                self.inputs.is_empty() && selection.cargo_integration.is_none(),
+                self.inputs.is_empty()
+                    && selection.cargo_integration.is_none()
+                    && selection.cargo_test_module.is_none(),
                 "unexpected Cargo integration evidence"
             );
             return Ok(());
         };
-        let selected = selection
-            .files
-            .iter()
-            .any(|row| row.path == target && row.mode == "whole-file");
+        let whole_file = |path: &str| {
+            selection
+                .files
+                .iter()
+                .any(|row| row.path == path && row.mode == "whole-file")
+        };
+        let scope = selection.cargo_integration.as_deref();
+        let module = selection.cargo_test_module.as_deref();
         ensure!(
             head.only_harness(target)
                 && base.only_harness(target)
-                && selected == diff.changed_files.iter().any(|path| path == target)
-                && selection
-                    .cargo_integration
-                    .as_deref()
-                    .is_none_or(|scope| scope == target
-                        && head.changed_integration_test(spec, spec, diff) == Some(target)),
+                && whole_file(target) == diff.changed_files.iter().any(|path| path == target),
             "invalid Cargo comparison scope"
         );
+        if let Some(path) = module {
+            ensure!(
+                scope == Some(target)
+                    && whole_file(path)
+                    && head.changed_test_module(spec, diff) == module
+                    && base.changed_test_module(spec, diff) == module,
+                "invalid Cargo module scope"
+            );
+        } else if let Some(scope) = scope {
+            ensure!(
+                scope == target && head.changed_integration_test(spec, spec, diff) == Some(target),
+                "invalid Cargo integration scope"
+            );
+        }
         let inputs = self.inputs.remove("head").context("missing head inputs")?;
         let baseline = self
             .inputs
             .remove("base-plus-tests")
             .context("missing baseline inputs")?;
-        inputs.compare(baseline, target, run.identity.reviewed_tree(), &applied)
+        inputs.compare(
+            baseline,
+            target,
+            run.identity.reviewed_tree(),
+            &applied,
+            module,
+        )
     }
 }

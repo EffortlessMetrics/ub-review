@@ -9700,6 +9700,20 @@ def named_integration_target(argv: list[str]) -> str | None:
     return f"tests/{name}.rs" if name and re.fullmatch("[A-Za-z0-9_-]+", name) else None
 
 
+def changed_cargo_module(argv: list[str], paths: list[str], target: str) -> str | None:
+    """Require one locked, offline, explicitly selected module case."""
+    if (len(argv) not in (8, 9) or argv[:2] != ["cargo", "test"]
+            or argv[2:-5] not in (["--locked", "--offline"], ["--offline", "--locked"], ["--frozen"])
+            or argv[-5:-3] != ["--test", target[6:-3]] or argv[-2:] != ["--", "--exact"]):
+        return None
+    match = re.fullmatch(r"([a-zA-Z_][a-zA-Z_0-9]*)::[a-zA-Z_][a-zA-Z_0-9]*", argv[-3])
+    if not match:
+        return None
+    module = f"{target[:-3]}/{match[1]}.rs"
+    support = [p for p in paths if p.startswith(("tests/", "test/", "fixtures/"))]
+    return module if support == [module] else None
+
+
 def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                             cases: list[set[tuple[str, str]]],
                             read_extra: Callable[[str], bytes | None] | None) -> bool:
@@ -9794,6 +9808,7 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
     inputs = []
     production = set()
     transplanted = set()
+    module_proven = True
     for command in commands:
         base_side = command["side"] == "base-plus-tests"
         directory = f"proof/{receipt['id']}/{command['side']}/"
@@ -9853,14 +9868,24 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                     or selection.get("refusal") is not None
                     or selection.get("cargo_integration") not in (None, target)):
                 fail("cargo comparison selection mismatch")
-            if selection.get("cargo_integration") is not None and (
-                    named_integration_target(argv) != target or target not in paths
-                    or any(harness != target for harness, _ in cases[0])):
-                fail("cargo comparison selection exceeds allowed scope")
             changed = target in paths
             files = selection.get("files")
             if not isinstance(files, list) or not all(isinstance(row, dict) for row in files):
                 fail("invalid cargo comparison selection")
+            if "cargo_test_module" in selection:
+                module = changed_cargo_module(argv, paths, target)
+                if (not module or selection["cargo_test_module"] != module or commands[0]["env"]
+                        or selection.get("cargo_integration") != target
+                        or cases[0] != {(target, argv[-3])}
+                        or [(row.get("path"), row.get("mode")) for row in files
+                            if row.get("mode") != "excluded"] != [(module, "whole-file")]):
+                    fail("invalid cargo test module scope")
+                module_proven = (cases[1] == cases[0]
+                                 and all(isinstance(side, dict) and module in side for side in inputs))
+            elif selection.get("cargo_integration") is not None and (
+                    named_integration_target(argv) != target or target not in paths
+                    or any(harness != target for harness, _ in cases[0])):
+                fail("cargo comparison selection exceeds allowed scope")
             selected = any(row.get("path") == target and row.get("mode") == "whole-file" for row in files)
             if reviewed_tree is not None and selected != changed:
                 fail("cargo comparison does not select the changed integration root")
@@ -9885,7 +9910,7 @@ def cargo_comparison_inputs(root: pathlib.Path, receipt: dict, argv: list[str],
                 fail("missing or unexpected cargo comparison patch")
     # A fixture imported by the library or binary is production code, even
     # if the other revision no longer includes it or the harness is unchanged.
-    return (inputs[0] is not None and inputs[0] == inputs[1] and production.isdisjoint(transplanted)
+    return (module_proven and inputs[0] is not None and inputs[0] == inputs[1] and production.isdisjoint(transplanted)
             and all({harness for harness, _ in side} == {target} for side in cases))
 
 

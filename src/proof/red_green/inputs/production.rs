@@ -309,7 +309,12 @@ pub(super) fn collect(root: &Path, tree: &str, harness: &mut Inputs) -> Result<I
     Ok(production)
 }
 
-pub(super) fn transplant(root: &Path, tree: &str, selection: &[u8]) -> Result<BTreeSet<String>> {
+pub(super) fn transplant(
+    root: &Path,
+    tree: &str,
+    selection: &[u8],
+    harness: &Inputs,
+) -> Result<BTreeSet<String>> {
     let decision: serde_json::Value = serde_json::from_slice(selection)?;
     let base = decision["base"].as_str().context("missing base revision")?;
     ensure!(
@@ -344,6 +349,10 @@ pub(super) fn transplant(root: &Path, tree: &str, selection: &[u8]) -> Result<BT
         })
         .collect::<Result<_>>()?;
     ensure!(actual == selected, "unaccounted Cargo test transplant");
+    if let Some(module) = decision.get("cargo_test_module") {
+        let path = module.as_str().context("invalid Cargo module scope")?;
+        super::require_module(path, &actual, harness)?;
+    }
     // Also refuse newly introduced or removed packages, including those
     // whose explicit target path lies outside their package directory.
     ensure!(
