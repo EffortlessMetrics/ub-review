@@ -54,6 +54,10 @@ fn local(dir: &Path, tool: &str) -> Result<Command> {
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_BUILD_JOBS", "2")
         .env("CARGO_TERM_COLOR", "never")
+        // Only this temporary Git subject is synthetic. User ignores,
+        // signing preferences and filters must not alter its commits.
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" })
         .env("GIT_AUTHOR_DATE", "2026-12-25T07:01:00Z")
         .env("GIT_COMMITTER_DATE", "2026-12-25T07:01:00Z");
     Ok(command)
@@ -227,6 +231,7 @@ requires_lease = false
     // Only this miniature subject has a reduced tool set. Keep the entire
     // inventory, including the status of each deliberately disabled tool.
     for tool in [
+        "tokmd",
         "cargo-doc",
         "cargo-test",
         "cargo-clippy",

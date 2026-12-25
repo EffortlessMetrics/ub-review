@@ -187,7 +187,11 @@ still owns that work.
 
 Use a clean, trusted workspace with the locked dependencies already cached,
 Git, Python 3.10 or later, Cargo and rustfmt. Use a new output directory.
-The profile's ordinary host limits apply on Cargo's build volume.
+The profile's ordinary host limits apply on Cargo's build volume. The
+temporary subject runs fast rustfmt and late Cargo check. Other tools,
+including optional tokmd, remain in its inventory as disabled. The child
+processes isolate synthetic commits from user and system Git settings.
+The workspace keeps its own tool selection.
 
 ```sh
 cargo xtask authority-integration --out target/authority-pair
