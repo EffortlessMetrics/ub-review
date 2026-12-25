@@ -1330,20 +1330,56 @@ mod tests {
     // A nested test report on the parent process's stdout would be
     // indistinguishable from another Cargo harness to receipt readers.
     // Capture the child locally and also rule out a stale, zero-test filter.
-    fn verify_probe(output: &std::process::Output, name: &str) -> Result<()> {
-        let stdout = std::str::from_utf8(&output.stdout)?;
-        let passed = format!("test {name} ... ok");
-        ensure!(
-            output.status.success()
-                && stdout.lines().any(|line| line == "running 1 test")
-                && stdout.lines().any(|line| line == passed)
-                && stdout
-                    .lines()
-                    .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; ")),
-            "probe {name} did not pass exactly once: {}",
-            output.status
-        );
-        Ok(())
+    fn passed_probe_case(output: &std::process::Output) -> Option<&str> {
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = std::str::from_utf8(&output.stdout).ok()?;
+        // The probe runs libtest directly, without a Cargo harness heading.
+        // Parse the complete summary and return the actual, unmodified case name.
+        let lines: Vec<_> = stdout.lines().filter(|line| !line.is_empty()).collect();
+        let ["running 1 test", case, _] = lines.as_slice() else {
+            return None;
+        };
+        crate::proof::libtest_cases_for_harnesses(stdout, true, &[], std::iter::once("probe"))?;
+        case.strip_prefix("test ")?.strip_suffix(" ... ok")
+    }
+
+    #[test]
+    fn a_probe_requires_one_complete_matching_case() {
+        let result = "running 1 test\ntest probe ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n";
+        let output = |stdout: &str| std::process::Output {
+            status: std::process::ExitStatus::default(),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: Vec::new(),
+        };
+        for case in ["probe", "other::probe", "probe - should panic"] {
+            let stdout = result.replace("test probe ...", &format!("test {case} ..."));
+            assert_eq!(passed_probe_case(&output(&stdout)), Some(case));
+            assert_eq!(
+                passed_probe_case(&output(&stdout.replace('\n', "\r\n"))),
+                Some(case)
+            );
+        }
+        let mut invalid = output(result);
+        invalid.stdout.push(0xff);
+        assert_eq!(passed_probe_case(&invalid), None);
+        for stdout in [
+            String::new(),
+            result.repeat(2),
+            result.replace("test probe ... ok", "test probe ... ok\ntest probe ... ok"),
+            result.replace("probe ... ok", "probe ... FAILED"),
+            result.replace("0 ignored", "1 ignored"),
+            result.replace("0 measured", "1 measured"),
+            result.replace("running 1 test", "running 0 tests"),
+            result.replace("running 1 test", "running 2 tests"),
+            result.replace("finished in 0.01s", "incomplete"),
+            result.replace("0 filtered out", "unknown filtered out"),
+            result.replace("1 passed", "0 passed"),
+            result.replace("0 failed", "1 failed"),
+        ] {
+            assert_eq!(passed_probe_case(&output(&stdout)), None, "{stdout}");
+        }
     }
 
     #[cfg(unix)]
@@ -1387,7 +1423,11 @@ mod tests {
                 .env("LANG", lang)
                 .env(key, value)
                 .output()?;
-            verify_probe(&output, name).with_context(|| format!("{label} probe"))?;
+            ensure!(
+                passed_probe_case(&output) == Some(name),
+                "{label} probe failed: {}",
+                output.status
+            );
         }
         Ok(())
     }
@@ -1438,7 +1478,12 @@ mod tests {
             .env("ACTIONS_RUNTIME_TOKEN", "sentinel-runner")
             .env("PATH", "sentinel-path")
             .output()?;
-        verify_probe(&output, name)
+        ensure!(
+            passed_probe_case(&output) == Some(name),
+            "probe {name} failed: {}",
+            output.status
+        );
+        Ok(())
     }
 
     #[test]
@@ -1503,7 +1548,12 @@ mod tests {
             .env("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "sentinel-oidc")
             .env("ACTIONS_RUNTIME_TOKEN", "sentinel-runner")
             .output()?;
-        verify_probe(&output, name)
+        ensure!(
+            passed_probe_case(&output) == Some(name),
+            "probe {name} failed: {}",
+            output.status
+        );
+        Ok(())
     }
 
     #[test]

@@ -333,10 +333,8 @@ fn workspace_harnesses(stderr: &str) -> Option<Vec<String>> {
         }
         let source = label.strip_prefix("unittests ")?;
         let (dir, binary) = path.rsplit_once('/')?;
-        let (name, hash) = binary
-            .strip_suffix(".exe")
-            .unwrap_or(binary)
-            .rsplit_once('-')?;
+        let binary = binary.strip_suffix(".exe").unwrap_or(binary);
+        let (name, hash) = binary.rsplit_once('-')?;
         if !source.ends_with(".rs")
             || !dir.ends_with("/debug/deps")
             || dir.split('/').any(|part| part == "..")
@@ -381,6 +379,36 @@ mod tests {
     const COMMAND: &str = "cargo test --workspace --all-targets --locked";
     const PASSED: &str = "running 1 test\ntest shared ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
     const DIAGNOSTICS: &str = "     Running unittests src/main.rs (target/debug/deps/alpha-0123456789abcdef)\n     Running unittests src/main.rs (target/debug/deps/beta-123456789abcdef0)\n";
+
+    #[test]
+    fn workspace_executables_need_a_separate_target_and_build_hash() {
+        let diagnostics = DIAGNOSTICS;
+        assert_eq!(
+            workspace_harnesses(diagnostics),
+            Some(vec![
+                "unittests src/main.rs\0alpha".to_owned(),
+                "unittests src/main.rs\0beta".to_owned(),
+            ])
+        );
+        let binary_without_separator = diagnostics.replace("beta-", "beta");
+        assert_eq!(workspace_harnesses(&binary_without_separator), None);
+        let status = json!({"cargo_harness_identity":crate::sensors::CARGO_WORKSPACE_HARNESSES});
+        let stdout = PASSED.repeat(2);
+        assert!(cargo_sensor_witness(
+            &status,
+            COMMAND,
+            stdout.as_bytes(),
+            diagnostics.as_bytes(),
+            true,
+        ));
+        assert!(!cargo_sensor_witness(
+            &status,
+            COMMAND,
+            stdout.as_bytes(),
+            binary_without_separator.as_bytes(),
+            true,
+        ));
+    }
 
     #[test]
     fn a_single_sensor_can_separate_two_distinct_workspace_members() {

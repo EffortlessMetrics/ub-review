@@ -892,6 +892,36 @@ mod tests {
     const EMPTY: &str = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s\n";
 
     #[test]
+    fn each_summary_belongs_to_the_corresponding_cargo_harness() {
+        let diagnostics = "warning: control\n Running tests/a.rs (a)\n Running tests/b.rs (b)\n";
+        let output = format!("{PASS}{FAIL}");
+        let expected = Some(BTreeSet::from([(
+            "tests/b.rs".to_owned(),
+            "classifies_boundary".to_owned(),
+        )]));
+        // Both targets run the same name. Only the second one failed.
+        assert_eq!(libtest_cases(&output, false, diagnostics, &[]), expected);
+        assert_eq!(
+            libtest_cases_for_harnesses(
+                &output,
+                false,
+                &[],
+                ["tests/a.rs", "tests/b.rs"].into_iter()
+            ),
+            expected
+        );
+        assert_eq!(
+            libtest_cases(
+                &output,
+                false,
+                &diagnostics.replace("tests/b.rs", "tests/a.rs"),
+                &[]
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn rust_test_credit_requires_matching_completed_cases() -> Result<()> {
         let read = |text: &str, success| libtest_cases(text, success, LIBTEST_FIXTURE_STDERR, &[]);
         assert!(read(EMPTY, true).is_none());
