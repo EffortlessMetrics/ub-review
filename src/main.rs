@@ -114,6 +114,7 @@ pub(crate) use cross_lane_messages::*;
 mod ndjson;
 mod reporter;
 pub(crate) use reporter::*;
+mod cache_doctor;
 mod calibration;
 pub(crate) use calibration::{
     CalibrationArtifact, read_messages_ndjson, write_calibration_artifact,
@@ -1518,7 +1519,8 @@ struct GitHubReviewSkipReceipt {
     missing_or_failed_model_evidence: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct CacheWarmManifest {
     schema_version: u32,
     profile: String,
@@ -1531,7 +1533,8 @@ struct CacheWarmManifest {
     tools: Vec<ToolCacheReceipt>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct ToolCacheReceipt {
     tool: String,
     command: String,
@@ -4291,39 +4294,46 @@ fn cmd_doctor(args: DoctorArgs) -> Result<()> {
         doctor_binary_install_status(current_exe.as_deref().ok())
     );
     println!("Profile hash: {}", profile_hash);
+    // Probe each tool once for both metadata checks and the tool table.
+    let probes: Vec<_> = config
+        .tools
+        .values()
+        .map(|tool| (tool, command_version(&tool.id, &tool.command)))
+        .collect();
+    let metadata = cache_doctor::Metadata::new(&cache_root, &profile_hash);
+    let mut scope = cache_doctor::RuleScope::for_request(args.base.as_deref());
     if let Some(base) = args.base.as_deref() {
         match git_tree_sha(&args.root, base) {
             Ok(tree) => {
                 let base_dir = base_cache_dir(&cache_root, &tree);
-                let hit = base_dir.join("manifest.json").exists();
+                let hit = metadata.base_hit(&tree, &profile.name, &probes);
                 println!(
                     "Base cache: {} {} ({})",
                     if hit { "hit" } else { "miss" },
                     tree,
                     base_dir.display()
                 );
+                scope = cache_doctor::RuleScope::Tree(tree);
             }
             Err(err) => println!("Base cache: unknown ({err:#})"),
         }
     }
+    println!(
+        "A cache hit confirms matching tool metadata. Review, proof and model reuse need separate evidence."
+    );
     println!();
     println!("Tools:");
-    for tool in config.tools.values() {
+    for (tool, probe) in probes {
         let command_path = command_path(&tool.command);
         let found = command_path.is_some();
         let status = if found { "found" } else { "missing" };
-        let probe = command_version(&tool.id, &tool.command);
+        let rule_hit = metadata.rule_hit(&scope, tool, &probe);
         let version = probe.version;
         let version_text = version.as_deref().unwrap_or("-");
         let path_text = command_path
             .as_ref()
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "-".to_owned());
-        let rule_hit = cache_root
-            .join("rules")
-            .join(&tool.id)
-            .join("manifest.json")
-            .exists();
         let expected = expected_standard_image_tool_version(&tool.id);
         let fix_entry = if !found {
             Some(format!(

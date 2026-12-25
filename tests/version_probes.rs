@@ -134,6 +134,37 @@ impl Harness {
         Ok(h)
     }
 
+    fn cache_tree(&self) -> Result<String> {
+        let repo = self.temp.path();
+        ensure!(
+            Command::new("git")
+                .current_dir(repo)
+                .args(["init", "--quiet"])
+                .status()?
+                .success(),
+            "could not initialize the cache fixture"
+        );
+        // Empty tree object, requiring no commit or identity.
+        let tree = Command::new("git")
+            .current_dir(repo)
+            .args(["mktree"])
+            .stdin(Stdio::null())
+            .output()
+            .context("create empty cache tree")?;
+        ensure!(
+            tree.status.success(),
+            "git mktree failed: {}",
+            String::from_utf8_lossy(&tree.stderr)
+        );
+        let tree = String::from_utf8(tree.stdout)?;
+        let tree = tree.trim();
+        ensure!(
+            matches!(tree.len(), 40 | 64) && tree.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "unexpected empty tree id {tree:?}"
+        );
+        Ok(tree.to_owned())
+    }
+
     fn state_path(&self, extension: &str) -> PathBuf {
         PathBuf::from(format!("{}.{}", self.fixture.display(), extension))
     }
@@ -333,25 +364,101 @@ fn required_doctor_rejects_failed_probe() -> Result<()> {
 }
 
 #[test]
+fn doctor_matches_the_warmed_tree_profile_and_current_tool_versions() -> Result<()> {
+    let h = Harness::new()?;
+    let tree = h.cache_tree()?;
+    h.mode("stderr")?;
+    let warm = || -> Result<()> {
+        let (output, _) = h.invoke(&["cache", "warm", "--base", &tree, "--out", "cache"])?;
+        ensure!(output.status.success(), "{}", text(&output));
+        Ok(())
+    };
+    let inspect = |profile: &str, base_hit: bool, rule_hit: bool| -> Result<()> {
+        let (output, _) = h.invoke(&[
+            "doctor",
+            "--base",
+            &tree,
+            "--profile",
+            profile,
+            "--cache-dir",
+            "cache",
+        ])?;
+        let report = text(&output);
+        ensure!(output.status.success(), "{report}");
+        let tokmd = report
+            .lines()
+            .find(|line| line.trim_start().starts_with("tokmd "))
+            .context("tokmd status")?;
+        let base_status = if base_hit { "hit" } else { "miss" };
+        let rule_status = if rule_hit { "hit" } else { "miss" };
+        ensure!(
+            report.contains(&format!("Base cache: {base_status} {tree}")),
+            "expected base {base_status} for {profile}: {report}"
+        );
+        ensure!(
+            tokmd.contains(&format!("rule-cache={rule_status}")),
+            "expected rule {rule_status}: {tokmd}"
+        );
+        Ok(())
+    };
+    inspect("gh-runner", false, false)?;
+    warm()?;
+    inspect("gh-runner", true, true)?;
+    inspect("gh-runner-full", false, false)?;
+    for (extra, base_status, rule) in [
+        (&[][..], None, "rule-cache=hit"),
+        (
+            &["--base", "missing-revision"][..],
+            Some("Base cache: unknown"),
+            "rule-cache=miss",
+        ),
+    ] {
+        let mut args = vec!["doctor", "--cache-dir", "cache"];
+        args.extend_from_slice(extra);
+        let (output, _) = h.invoke(&args)?;
+        let report = text(&output);
+        ensure!(output.status.success(), "{report}");
+        let actual = report.lines().find(|l| l.starts_with("Base cache:"));
+        assert_eq!(
+            actual.map(|s| s.split(" (").next().unwrap_or(s)),
+            base_status
+        );
+        let tokmd = report
+            .lines()
+            .find(|line| line.trim_start().starts_with("tokmd "))
+            .context("tokmd status")?;
+        ensure!(tokmd.contains(rule), "expected {rule}: {tokmd}");
+    }
+    h.mode("version:tokmd 1.14.0")?;
+    inspect("gh-runner", false, false)?;
+    h.mode("nonzero")?;
+    inspect("gh-runner", false, false)?;
+    warm()?;
+    inspect("gh-runner", false, false)?;
+    h.mode("stderr")?;
+    warm()?;
+    inspect("gh-runner", true, true)?;
+    let cache = h.temp.path().join("cache");
+    let base = cache.join("bases").join(&tree);
+    for (path, base_hit, rule_hit) in [
+        (base.join("manifest.json"), false, true),
+        (base.join("tokmd/manifest.json"), false, true),
+        (cache.join("rules/tokmd/manifest.json"), true, false),
+    ] {
+        let original = fs::read(&path)?;
+        fs::write(&path, b"{")?;
+        inspect("gh-runner", base_hit, rule_hit)?;
+        assert_eq!(fs::read(&path)?, b"{");
+        fs::write(&path, original)?;
+    }
+    inspect("gh-runner", true, true)?;
+    Ok(())
+}
+
+#[test]
 fn cache_warm_keeps_failed_versions_unavailable() -> Result<()> {
     let h = Harness::new()?;
-    let git = Command::new("git")
-        .args(["-C"])
-        .arg(h.temp.path())
-        .args(["init", "--quiet"])
-        .status()?;
-    ensure!(git.success());
-    // Empty tree object, requiring no commit or identity.
-    let git = Command::new("git")
-        .arg("-C")
-        .arg(h.temp.path())
-        .args(["hash-object", "-t", "tree", "--stdin", "-w"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    let tree = git.wait_with_output()?;
-    ensure!(tree.status.success());
-    let tree = String::from_utf8(tree.stdout)?;
+    let tree = h.cache_tree()?;
     for (mode, expected) in [
         ("nonzero", "nonzero"),
         ("blank", "unknown"),

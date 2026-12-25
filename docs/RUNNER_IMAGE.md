@@ -186,6 +186,14 @@ Doctor reports:
 - base cache hit or miss;
 - rule cache hit or miss.
 
+A base hit means the recorded tree, profile, configuration hash and core
+tool versions match the current probes and per-tool base manifests. A rule
+hit is independent and checks its own tool manifest against that profile
+and the requested tree, if supplied. Missing, invalid or stale metadata is a
+miss. Refresh it with `ub-review cache warm` using the same base, profile and
+cache directory. Warming records metadata only. A review needs separate
+evidence of reused analysis, proof results or provider prompt tokens.
+
 Doctor does not check `FACTORY_API_KEY`; the current action has no Factory
 provider input. The artifact verifier still treats raw Factory key assignments
 as secret leaks.
