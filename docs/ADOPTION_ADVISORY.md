@@ -170,6 +170,25 @@ GitHub delivery. A missing packet is a failed evidence collection, not an
 expected-quiet review. Keep diagnostic failure separate from deterministic code
 failure, and retain successful Required evidence separately from review prose.
 
+### When the regression is unproven
+
+Run `ub-review summary --run-dir <packet>` on the retained packet and open
+`running-summary.md`. A link such as `review/proof_receipts.json#/1` points to
+the second attempt in that array. An attempt can be recorded even when no
+receipt satisfies the obligation.
+
+| What the summary reports | What to check next |
+| --- | --- |
+| Baseline skipped | Separate the test from the fix in the named file. The baseline needs the test alone. |
+| Baseline compilation failed | Open the compiler location when available. Make the test compile with the old API before checking the assertion. |
+| No head test ran | Check the target and filter against the actual test names. |
+| Different test harnesses | Run the same case in the same Cargo test target on both revisions. |
+| The case passed on the baseline | Add a check that distinguishes the broken behavior from the repair. |
+
+The summary only explains attempts it can trace to the saved run. Keep an
+unverified attempt open. After changing the test or the fix, run a fresh review
+at the new commit and check the assertion on both sides of the comparison.
+
 ## Move to model-on advisory review deliberately
 
 Model-on review is a separate, explicitly reviewed pilot. Its goal is one useful

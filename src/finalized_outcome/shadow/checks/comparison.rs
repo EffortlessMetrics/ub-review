@@ -15,7 +15,7 @@ use crate::proof::{
 #[derive(Default)]
 pub(super) struct Comparison {
     inputs: BTreeMap<String, RecordedInputs>,
-    selection: Option<BasePlusTestsSelection>,
+    pub(super) selection: Option<BasePlusTestsSelection>,
     witnesses: BTreeMap<String, CargoWitness>,
 }
 

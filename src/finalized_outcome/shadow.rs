@@ -14,6 +14,7 @@ use crate::{
 use sources::Sources;
 
 mod checks;
+pub(crate) use checks::{Guidance, Problem};
 mod projections;
 mod reporter;
 pub(crate) use reporter::record_reporter;
@@ -116,6 +117,7 @@ pub(crate) fn after_run(root: &Path, seal: Seal<'_>) {
 }
 
 struct PacketOutcome {
+    guidance: BTreeMap<String, Guidance>,
     resolved: Value,
     gate: Value,
     manifest: Vec<u8>,
@@ -130,6 +132,7 @@ fn publish(root: &Path, seal: Option<Seal<'_>>) -> Result<()> {
 }
 
 pub(crate) struct RecordedOutcome {
+    pub(crate) guidance: BTreeMap<String, Guidance>,
     pub(crate) result: Value,
     pub(crate) publication_head: Option<String>,
 }
@@ -172,6 +175,7 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
     let manifest: Value = serde_json::from_slice(&packet.manifest)?;
     projections::check_retained_delivery(root, gate, &manifest, posted)?;
     Ok(Some(RecordedOutcome {
+        guidance: packet.guidance,
         result: serde_json::from_slice(&packet.outcome)?,
         publication_head: manifest["facts"]["delivery"]["pr_head_commit"]
             .as_str()
@@ -379,6 +383,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         }
     }
     Ok(PacketOutcome {
+        guidance: run.guidance,
         resolved,
         gate,
         manifest: serde_json::to_vec_pretty(&manifest)?,

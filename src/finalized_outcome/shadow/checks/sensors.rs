@@ -186,7 +186,9 @@ pub(super) fn violation(id: &str, output: &[u8], diagnostics: &[u8], code: &Valu
             stdout.lines().any(|line| line.starts_with("Diff in "))
                 && stdout.lines().any(|line| line.starts_with(['+', '-']))
         }
-        "cargo-check" | "cargo-clippy" | "cargo-doc" => code == 101 && compiler_error(diagnostics),
+        "cargo-check" | "cargo-clippy" | "cargo-doc" => {
+            code == 101 && compiler_error(diagnostics).is_some()
+        }
         _ => false,
     }
 }
@@ -210,19 +212,24 @@ pub(super) fn cargo_built(diagnostics: &[u8]) -> bool {
 // Require a single primary diagnostic. An unrelated warning's span followed
 // by a build script failure, lack of disk space or a killed compiler is not
 // a deterministic error in the reviewed source.
-fn compiler_error(diagnostics: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(diagnostics) else {
-        return false;
-    };
+pub(super) struct CompilerError<'a> {
+    pub(super) code: Option<&'a str>,
+    pub(super) stem: &'a str,
+    pub(super) line: &'a str,
+}
+
+pub(super) fn compiler_error(diagnostics: &[u8]) -> Option<CompilerError<'_>> {
+    let text = std::str::from_utf8(diagnostics).ok()?;
     let mut lines = text.lines();
     while let Some(header) = lines.next() {
         let code = header
             .strip_prefix("error[E")
             .and_then(|rest| rest.split_once("]: "))
-            .is_some_and(|(n, msg)| {
+            .filter(|(n, msg)| {
                 n.len() == 4 && n.bytes().all(|c| c.is_ascii_digit()) && !msg.is_empty()
-            });
-        if !code && header.strip_prefix("error: ").is_none_or(str::is_empty) {
+            })
+            .map(|(n, _)| n);
+        if code.is_none() && header.strip_prefix("error: ").is_none_or(str::is_empty) {
             continue;
         }
         let mut block = lines.clone();
@@ -245,10 +252,14 @@ fn compiler_error(diagnostics: &[u8]) -> bool {
             && positive(col)
             && block.next().is_some_and(|s| s.trim() == "|")
         {
-            return true;
+            return Some(CompilerError {
+                code,
+                stem: path,
+                line: row,
+            });
         }
     }
-    false
+    None
 }
 
 pub(super) fn cargo_cases(

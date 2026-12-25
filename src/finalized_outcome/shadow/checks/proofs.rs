@@ -17,7 +17,7 @@ fn includes(values: &Value, name: &str) -> bool {
 
 impl Run<'_> {
     pub(super) fn proof(
-        &self,
+        &mut self,
         sources: &mut Sources<'_>,
         policy: &str,
         command: &str,
@@ -137,6 +137,30 @@ impl Run<'_> {
             "timed_out" => return Ok(Err(Gap::TimedOut)),
             "skipped_profile" | "skipped_budget" => return Ok(Err(Gap::Deferred)),
             "test_execution_unproven" | "non_discriminating" | "base_patch_failed" => {
+                // An explanation never upgrades this attempt to evidence.
+                if cost == "focused-test"
+                    && request["status"] != "satisfied"
+                    && task["state"]["TerminallyDeclined"] == "Superseded"
+                    && let Some(problem) = self.explain(
+                        sources,
+                        diff,
+                        super::guidance::Attempt {
+                            proof,
+                            receipt: *index,
+                            command,
+                            timeout,
+                            selection: comparison.selection.as_ref(),
+                        },
+                    )
+                {
+                    self.guidance.insert(
+                        policy.to_owned(),
+                        super::Guidance {
+                            receipt: *index,
+                            problem,
+                        },
+                    );
+                }
                 return Ok(Err(Gap::InvalidReceipt));
             }
             _ => return Ok(Err(Gap::RunnerUnavailable)),

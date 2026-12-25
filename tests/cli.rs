@@ -9791,6 +9791,120 @@ fn audit_ci_rejects_unrepresentable_history_window() -> Result<()> {
 }
 
 #[test]
+fn saved_summary_distinguishes_a_case_that_already_passed_on_base() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    write_file(&dir.join("repo/.gitignore"), "/target/\n")?;
+    write_file(
+        &dir.join("repo/tests/broad.rs"),
+        "#[test]\nfn positive() { assert!(impact_fixture::answer() > 0); }\n",
+    )?;
+    run_required_impact_fixture(
+        dir,
+        "gh-runner-full",
+        "cargo test --locked --offline --test broad",
+        "focused-test",
+    )?;
+    let out = dir.join("packet");
+    let proof = read_json(&out.join("review/proof_receipts.json"))?;
+    assert_eq!(proof[0]["result"], "non_discriminating", "{proof}");
+    assert_eq!(proof[0]["commands"][1]["exit_code"], 0);
+    let render = fs::read_to_string(out.join("running-summary.md"))?;
+    assert!(render.contains("also passed on the baseline"), "{render}");
+    assert!(render.contains("review/proof_receipts.json#/0"));
+    assert!(render.contains("Shadow CI `NOT_PROVEN`"));
+    Ok(())
+}
+
+#[test]
+fn saved_summary_explains_the_untransplanted_regression() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    write_file(&repo.join(".gitignore"), "/target/\n")?;
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"paired\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write_file(
+        &repo.join("Cargo.lock"),
+        "version = 4\n\n[[package]]\nname = \"paired\"\nversion = \"0.1.0\"\n",
+    )?;
+    init_minimal_repo(&repo)?;
+    write_file(
+        &repo.join("src/lib.rs"),
+        "mod paired;\npub use paired::answer;\n",
+    )?;
+    write_file(
+        &repo.join("src/paired.rs"),
+        "pub fn answer() -> usize { 43 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn changed_answer() { assert_eq!(super::answer(), 43); }\n}\n",
+    )?;
+    run(&repo, "git", &["add", "."])?;
+    run(&repo, "git", &["commit", "-m", "combine new code and test"])?;
+    let config = dir.join("config.toml");
+    write_file(
+        &config,
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[[proof.required]]
+id = "number"
+languages = ["rust"]
+diff_classes = ["all"]
+command = "cargo test --locked --offline --lib changed_answer"
+reason = "Exercise the changed answer"
+cost = "focused-test"
+timeout_sec = 60
+required = true
+"#,
+    )?;
+    run_impact_fixture_with_config(dir, &config)?;
+    let out = dir.join("packet");
+    let proof = read_json(&out.join("review/proof_receipts.json"))?;
+    assert_eq!(proof[0]["result"], "base_patch_failed", "{proof}");
+    assert_eq!(proof[0]["commands"][0]["exit_code"], 0);
+    assert_eq!(proof[0]["commands"][1]["status"], "skipped");
+    let summary = || -> Result<String> {
+        run(
+            dir,
+            env!("CARGO_BIN_EXE_ub-review"),
+            &["summary", "--run-dir", path_str(&out)?],
+        )?;
+        Ok(fs::read_to_string(out.join("running-summary.md"))?)
+    };
+    let initial = fs::read_to_string(out.join("running-summary.md"))?;
+    let rendered = summary()?;
+    for marker in [
+        "Shadow CI `NOT_PROVEN`",
+        "Baseline skipped",
+        "`src/paired.rs`",
+        "separate integration test",
+        "review/proof_receipts.json#/0",
+        "satisfying receipts: none",
+    ] {
+        assert!(
+            initial.contains(marker) && rendered.contains(marker),
+            "missing {marker} in {rendered}"
+        );
+    }
+    // A changed selection cannot keep a trusted diagnosis alive on replay.
+    let pid = json_str_field(&proof[0], "id")?;
+    fs::write(
+        out.join(format!(
+            "proof/{pid}/base-plus-tests/base-plus-tests-selection.json"
+        )),
+        b"{}",
+    )?;
+    let changed = summary()?;
+    assert!(!changed.contains("Baseline skipped"));
+    assert!(!changed.contains("Shadow CI"));
+    Ok(())
+}
+
+#[test]
 fn cargo_compile_failure_and_empty_test_filter_do_not_establish_a_repair() -> Result<()> {
     let _guard = cli_subprocess_test_lock()?;
     for filter in ["calls_new_api", "no_matching_case"] {
@@ -9862,6 +9976,20 @@ required = true
             );
         }
         assert_eq!(proof["result"], "test_execution_unproven", "{proof}");
+        let summary = fs::read_to_string(out.join("running-summary.md"))?;
+        let expected = if filter == "calls_new_api" {
+            "Baseline compilation failed"
+        } else {
+            "No head test ran"
+        };
+        assert!(summary.contains(expected), "{summary}");
+        if filter == "calls_new_api" {
+            assert!(
+                summary.contains("`E0425`") && summary.contains("`tests/check.rs:2`"),
+                "{summary}"
+            );
+        }
+        assert!(summary.contains("review/proof_receipts.json#/0"));
         let shadow = read_json(&out.join("review/finalized_outcome.json"))?;
         assert_eq!(shadow["ci_evidence_result"], "not_proven");
         assert_eq!(
@@ -9955,6 +10083,9 @@ required = true
         );
     }
     assert_eq!(proof["result"], "test_execution_unproven", "{proof}");
+    let summary = fs::read_to_string(out.join("running-summary.md"))?;
+    assert!(summary.contains("different test harnesses"), "{summary}");
+    assert!(!summary.contains("Baseline compilation failed"));
     let gate = read_json(&out.join("review/gate_outcome.json"))?;
     assert_eq!(gate["required_proof"]["passed"], 0);
     assert_eq!(gate["required_proof"]["skipped"], 1);

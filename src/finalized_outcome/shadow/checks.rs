@@ -15,6 +15,8 @@ use crate::revision_identity::RevisionIdentity;
 use crate::{RequiredProofPolicy, ToolPolicy, proof::proof_policy_requester};
 
 mod comparison;
+mod guidance;
+pub(crate) use guidance::{Guidance, Problem};
 mod proofs;
 mod sensors;
 
@@ -25,6 +27,7 @@ pub(super) struct Run<'a> {
     identity: &'a RevisionIdentity,
     pub(super) plan: &'a Value,
     pub(super) proofs: Value,
+    pub(super) guidance: BTreeMap<String, Guidance>,
     pub(super) requests: Value,
     pub(super) review_forward: bool,
     tasks: BTreeMap<&'a str, &'a Value>,
@@ -111,6 +114,7 @@ impl<'a> Run<'a> {
             identity,
             plan,
             proofs,
+            guidance: BTreeMap::new(),
             requests,
             review_forward: false,
             tasks,

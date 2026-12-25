@@ -789,7 +789,7 @@ fn render_planner_required_proofs(text: &mut String, gate: &serde_json::Value) {
             })
             .unwrap_or_else(|| "unknown".to_owned());
         text.push_str(&format!(
-            "- Required planner proof unproven: `{task_id}` ({kind}, {status}): {reason}; requests: {request_ids}; receipts: none; revision `{digest}` (`review/proof_portfolio.json`, `review/gate_outcome.json`)\n"
+            "- Required planner proof unproven: `{task_id}` ({kind}, {status}): {reason}; requests: {request_ids}; satisfying receipts: none; revision `{digest}` (`review/proof_portfolio.json`, `review/gate_outcome.json`)\n"
         ));
     }
 }
@@ -1003,7 +1003,7 @@ impl RecordedEvidence {
             )
         {
             let delivery = if let Some(outcome) = &recorded {
-                render_shadow_result(text, &outcome.result);
+                render_shadow_result(text, &outcome.result, &outcome.guidance);
                 gate["delivery_result"].as_str().unwrap_or("unknown")
             } else if publication == "posted" {
                 // Historical v1 wrote "posted" before a transport result existed.
@@ -1066,7 +1066,12 @@ impl RecordedEvidence {
 
 // Only values recomputed from the current sealed packet reach this surface.
 // Keep detailed receipts available without printing arbitrary command text.
-fn render_shadow_result(text: &mut String, outcome: &serde_json::Value) {
+fn render_shadow_result(
+    text: &mut String,
+    outcome: &serde_json::Value,
+    guidance: &BTreeMap<String, crate::finalized_outcome::shadow::Guidance>,
+) {
+    use crate::finalized_outcome::shadow::Problem;
     let ci = outcome["ci_evidence_result"]
         .as_str()
         .unwrap_or("not_proven")
@@ -1104,6 +1109,26 @@ fn render_shadow_result(text: &mut String, outcome: &serde_json::Value) {
         text.push_str(&format!(
             "  - Required `{id}` · `{reason}` (`#/obligations/{index}`)\n"
         ));
+        if reason == "invalid_receipt"
+            && let Some(hint) = guidance.get(id)
+        {
+            let action = match &hint.problem {
+                Problem::Mixed(path) => format!("Baseline skipped. UB Review could not isolate the tests in `{path}`. Keep test edits in their own hunk or use a separate integration test that runs without the fix."),
+                Problem::NoCases => "No head test ran. Check the Cargo test target and filter, then rerun a matching case.".to_owned(),
+                Problem::Compilation { code, location } => {
+                    let code = code.as_ref().map(|code| format!(" (`{code}`)")).unwrap_or_default();
+                    let location = location.as_ref().map(|path| format!(" at `{path}`")).unwrap_or_default();
+                    format!("Baseline compilation failed{code}{location}. Make the regression compile against the original API so its assertion can fail on the baseline.")
+                },
+                Problem::DifferentHarnesses => "The matching case names came from different test harnesses. Select the same Cargo test target and case on both revisions.".to_owned(),
+                Problem::NoComparison => "The test runs did not establish a comparable failure. Check the selected Cargo inputs, harness and case on both revisions.".to_owned(),
+                Problem::PassedOnBase => "The test also passed on the baseline. Add an assertion that fails without the fix.".to_owned(),
+            };
+            text.push_str(&format!(
+                "    - {action} (`review/proof_receipts.json#/{}`)\n",
+                hint.receipt
+            ));
+        }
     }
     if remaining > 5 {
         text.push_str(&format!(
@@ -1373,6 +1398,7 @@ mod tests {
         render_shadow_result(
             &mut text,
             &json!({"ci_evidence_result":"fail","review_result":"disabled","obligations":records}),
+            &BTreeMap::new(),
         );
         assert!(text.starts_with("- Shadow CI `FAIL` · review `disabled`"));
         assert!(text.contains("Required `sensor:fmt` · `violation` (`#/obligations/7`)"));

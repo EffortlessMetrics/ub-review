@@ -57,6 +57,29 @@ pub(crate) struct BasePlusTestsSelection {
     pub(crate) patch: String,
 }
 
+const NEW_MIXED: &str = " is a new Rust file adding production code and its tests together; a base+tests patch cannot add the test without the code under test";
+const HUNK_MIXED: &str = " mixes test and production changes; refusing to build a base+tests patch that could carry the fix";
+
+impl BasePlusTestsSelection {
+    /// Attribute a refusal only to a known, displayable path in the admitted
+    /// diff. Never copy free-form refusal text into the review.
+    pub(crate) fn mixed_path(&self) -> Option<&str> {
+        let refusal = self.refusal.as_deref()?;
+        let path = if let Some(path) = refusal.strip_suffix(NEW_MIXED) {
+            path
+        } else {
+            let (path, line) = refusal
+                .strip_suffix(HUNK_MIXED)?
+                .rsplit_once(" hunk at old line ")?;
+            if line.parse::<usize>().ok()?.to_string() != line {
+                return None;
+            }
+            path
+        };
+        Some(path)
+    }
+}
+
 /// The command's observed harness narrows only the test transplant. The
 /// admitted diff and all proof, task and gate identities remain unchanged.
 #[derive(Clone, Copy)]
@@ -469,17 +492,14 @@ fn classify_rust_patch_file(
                 Some(false) => dropped += 1,
                 None if new_file => {
                     return Ok(RustFileDecision::Refused(
-                        format!(
-                            "{} is a new Rust file adding production code and its tests together; a base+tests patch cannot add the test without the code under test",
-                            file.new_path
-                        ),
+                        format!("{}{NEW_MIXED}", file.new_path),
                         true,
                     ));
                 }
                 None => {
                     return Ok(RustFileDecision::Refused(
                         format!(
-                            "{} hunk at old line {} mixes test and production changes; refusing to build a base+tests patch that could carry the fix",
+                            "{} hunk at old line {}{HUNK_MIXED}",
                             file.new_path, hunk.old_start
                         ),
                         true,
