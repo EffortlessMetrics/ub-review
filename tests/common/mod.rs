@@ -406,21 +406,32 @@ pub fn spawn_fake_openai_provider_with_contents_and_delay(
     contents: Vec<String>,
     response_delay: Duration,
 ) -> Result<(String, thread::JoinHandle<Result<Vec<String>>>)> {
+    let envelopes = contents
+        .into_iter()
+        .map(|content| openai_envelope(&content))
+        .collect();
+    spawn_fake_provider_with_envelopes(envelopes, response_delay)
+}
+
+pub fn spawn_fake_provider_with_envelopes(
+    envelopes: Vec<serde_json::Value>,
+    response_delay: Duration,
+) -> Result<(String, thread::JoinHandle<Result<Vec<String>>>)> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     listener.set_nonblocking(true)?;
     let url = format!("http://{}/v1/chat/completions", listener.local_addr()?);
     let handle = thread::spawn(move || {
-        let expected_requests = contents.len();
+        let expected_requests = envelopes.len();
         serve_fake_http(
             listener,
             expected_requests,
             "provider",
             Duration::from_secs(120),
             move |idx, stream| {
-                let content = contents
+                let envelope = envelopes
                     .get(idx)
                     .ok_or_else(|| anyhow::anyhow!("fake provider response missing"))?;
-                handle_fake_openai_request(stream, content, response_delay)
+                handle_fake_provider_request(stream, envelope, response_delay, 200)
             },
         )
     });
@@ -489,17 +500,27 @@ pub fn fake_openai_lane_content() -> String {
     .to_string()
 }
 
-pub fn handle_fake_openai_request(
-    stream: TcpStream,
-    content: &str,
-    response_delay: Duration,
-) -> Result<String> {
-    handle_fake_openai_request_with_status(stream, content, response_delay, 200)
+fn openai_envelope(content: &str) -> serde_json::Value {
+    serde_json::json!({"choices": [{"message": {"content": content}}]})
 }
 
 fn handle_fake_openai_request_with_status(
-    mut stream: TcpStream,
+    stream: TcpStream,
     content: &str,
+    response_delay: Duration,
+    status: u16,
+) -> Result<String> {
+    let envelope = if status >= 400 {
+        serde_json::json!({"error": {"message": content}})
+    } else {
+        openai_envelope(content)
+    };
+    handle_fake_provider_request(stream, &envelope, response_delay, status)
+}
+
+fn handle_fake_provider_request(
+    mut stream: TcpStream,
+    envelope: &serde_json::Value,
     response_delay: Duration,
     status: u16,
 ) -> Result<String> {
@@ -539,21 +560,7 @@ fn handle_fake_openai_request_with_status(
     if status == 0 {
         return Ok(request_text);
     }
-    let response_body = if status >= 400 {
-        serde_json::to_vec(&serde_json::json!({
-            "error": {"message": content}
-        }))?
-    } else {
-        serde_json::to_vec(&serde_json::json!({
-            "choices": [
-                {
-                    "message": {
-                        "content": content
-                    }
-                }
-            ]
-        }))?
-    };
+    let response_body = serde_json::to_vec(envelope)?;
     let reason = match status {
         200 => "OK",
         429 => "Too Many Requests",

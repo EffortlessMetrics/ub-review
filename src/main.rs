@@ -3659,7 +3659,6 @@ fn lane_output_scalar_field_observation(
 
 #[derive(Debug, Deserialize)]
 struct RefuterOutput {
-    #[serde(default)]
     decisions: Vec<RefuterDecision>,
 }
 
@@ -16674,6 +16673,7 @@ required_proof_unprooven = true
             },
             || {
                 Ok(crate::ModelPromptContent {
+                    multiple_text_blocks: false,
                     json_payload: serde_json::json!({
                         "distillation": "replacement",
                         "verdict": "clear",
