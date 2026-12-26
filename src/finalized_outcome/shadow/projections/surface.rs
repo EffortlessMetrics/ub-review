@@ -5,6 +5,95 @@ use serde_json::{Value, json};
 
 use super::{Delivery, ReviewSurface, initial_delivery};
 
+const OUTPUT: &str = "review/output_degradation.json";
+
+/// An inline review may have no body. Conversely, skips can retain a private
+/// rendering. Only the prepared intent must match the compiler's final output.
+pub(super) fn check_body(
+    sources: &mut super::Sources<'_>,
+    metrics: &Value,
+    intent: &Value,
+) -> Result<crate::ReviewOutputDegradationReceipt> {
+    let body = intent["body"].as_str().context("missing prepared body")?;
+    let output = sources.json(OUTPUT)?;
+    let receipt = verify_body(&output, metrics, body)?;
+    if metrics.get("github_review_body_sha256").is_none() {
+        // Older v1 packets did not inventory the degradation receipt. Require
+        // and charge it above, while preserving their original manifest bytes.
+        sources.run.remove(OUTPUT);
+    }
+    Ok(receipt)
+}
+
+fn verify_body(
+    output: &Value,
+    metrics: &Value,
+    body: &str,
+) -> Result<crate::ReviewOutputDegradationReceipt> {
+    let receipt: crate::ReviewOutputDegradationReceipt = serde_json::from_value(output.clone())?;
+    let head = metrics["head"].as_str().context("missing review head")?;
+    ensure!(
+        receipt.schema == crate::OUTPUT_DEGRADATION_SCHEMA
+            && receipt.exact_head_sha == head
+            && receipt.max_bytes == crate::MAX_PR_REVIEW_BODY_BYTES
+            && receipt.max_bullets == crate::MAX_PR_REVIEW_BODY_BULLETS
+            && receipt.final_bytes == body.len()
+            && metrics
+                .get("github_review_body_sha256")
+                .is_none_or(|digest| *digest == crate::sha256_hex(body.as_bytes())),
+        "review body differs from compiler output"
+    );
+
+    let retained = &receipt.retained_topic_ids;
+    let dropped = &receipt.dropped_topics;
+    let mut ids = std::collections::BTreeSet::new();
+    ensure!(
+        receipt.final_bytes <= receipt.max_bytes
+            && receipt.final_bytes <= receipt.original_bytes
+            && receipt.final_item_count <= receipt.max_bullets
+            && receipt.final_item_count == retained.len()
+            && receipt.original_item_count == retained.len() + dropped.len()
+            && retained
+                .iter()
+                .all(|id| !id.trim().is_empty() && ids.insert(id))
+            && dropped.iter().all(|row| !row.topic_id.trim().is_empty()
+                && !row.reason.trim().is_empty()
+                && ids.insert(&row.topic_id)),
+        "invalid compiler output accounting"
+    );
+
+    if receipt.selected_mode == "full" {
+        // Full output is idempotent, including repeated occurrences.
+        let (_, expected) = crate::degrade_review_body(
+            body.to_owned(),
+            receipt.max_bytes,
+            receipt.max_bullets,
+            head,
+        );
+        ensure!(receipt == expected, "invalid compiler output mode");
+    } else if body.is_empty() {
+        ensure!(
+            retained.is_empty()
+                && matches!(
+                    receipt.selected_mode.as_str(),
+                    "inline_only" | "artifact_only"
+                ),
+            "invalid compiler output mode"
+        );
+    } else {
+        let mode = if dropped.is_empty() {
+            "recompressed"
+        } else {
+            "concise_summary"
+        };
+        ensure!(
+            !retained.is_empty() && receipt.selected_mode == mode,
+            "invalid compiler output mode"
+        );
+    }
+    Ok(receipt)
+}
+
 fn prepared(surface: &ReviewSurface<'_>, intent: &Value) -> Result<(String, usize)> {
     let terminal = &surface.terminal;
     let payload: crate::GitHubReview = serde_json::from_value(intent.clone())?;
@@ -261,6 +350,233 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn full_body_replays_exact_topics_and_commits_utf8_bytes() -> Result<()> {
+        let head = "head-a";
+        let body = "## Findings\n\n- Fix the café price.\n- Fix the café price.\n";
+        let (_, receipt) = crate::degrade_review_body(
+            body.to_owned(),
+            crate::MAX_PR_REVIEW_BODY_BYTES,
+            crate::MAX_PR_REVIEW_BODY_BULLETS,
+            head,
+        );
+        let output = json!(receipt);
+        let mut metrics =
+            json!({"head":head,"github_review_body_sha256":crate::sha256_hex(body.as_bytes())});
+        assert_eq!(verify_body(&output, &metrics, body)?, receipt);
+        assert_eq!(receipt.final_bytes, body.len());
+        assert_eq!(receipt.final_item_count, 2);
+        assert_ne!(receipt.retained_topic_ids[0], receipt.retained_topic_ids[1]);
+        let other = body.replace("price", "count");
+        assert_eq!(other.len(), body.len());
+        assert_eq!(
+            verify_body(&output, &metrics, &other).map_err(|e| e.to_string()),
+            Err(String::from("review body differs from compiler output"))
+        );
+        metrics["github_review_body_sha256"] = json!(crate::sha256_hex(other.as_bytes()));
+        assert_eq!(
+            verify_body(&output, &metrics, &other).map_err(|e| e.to_string()),
+            Err(String::from("invalid compiler output mode"))
+        );
+        let previous = json!({"head":head});
+        assert_eq!(verify_body(&output, &previous, body)?, receipt);
+        for (field, change, message) in [
+            (
+                "exact_head_sha",
+                json!("head-b"),
+                "review body differs from compiler output",
+            ),
+            (
+                "schema",
+                json!("unknown"),
+                "review body differs from compiler output",
+            ),
+            (
+                "max_bytes",
+                json!(6001),
+                "review body differs from compiler output",
+            ),
+            (
+                "max_bullets",
+                json!(13),
+                "review body differs from compiler output",
+            ),
+            (
+                "final_bytes",
+                json!(body.chars().count()),
+                "review body differs from compiler output",
+            ),
+            (
+                "original_bytes",
+                json!(1),
+                "invalid compiler output accounting",
+            ),
+            (
+                "original_item_count",
+                json!(3),
+                "invalid compiler output accounting",
+            ),
+            (
+                "final_item_count",
+                json!(1),
+                "invalid compiler output accounting",
+            ),
+            (
+                "retained_topic_ids",
+                json!(["a", "a"]),
+                "invalid compiler output accounting",
+            ),
+            (
+                "selected_mode",
+                json!("unknown"),
+                "invalid compiler output mode",
+            ),
+            (
+                "selected_mode",
+                json!("artifact_only"),
+                "invalid compiler output mode",
+            ),
+        ] {
+            let mut forged = output.clone();
+            forged[field] = change;
+            assert_eq!(
+                verify_body(&forged, &previous, body).map_err(|e| e.to_string()),
+                Err(message.to_owned()),
+                "{field}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_output_pins_new_receipts_and_checks_historical_bytes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        std::fs::create_dir(root.join("review"))?;
+        let head = "head-a";
+        let metrics = json!({"head":head,"github_review_body_sha256":crate::sha256_hex(b"")});
+        let previous = json!({"head":head});
+        let intent = json!({"body":""});
+        let (_, mut receipt) = crate::degrade_review_body(String::new(), 6000, 12, head);
+        receipt.original_bytes = 100;
+        receipt.original_item_count = 1;
+        receipt
+            .dropped_topics
+            .push(crate::ReviewOutputDroppedTopic {
+                topic_id: "topic-dropped".into(),
+                reason: "public_body_policy_suppressed".into(),
+            });
+        for mode in ["artifact_only", "inline_only"] {
+            receipt.selected_mode = mode.to_owned();
+            let raw = serde_json::to_vec(&receipt)?;
+            std::fs::write(root.join(OUTPUT), &raw)?;
+            let mut sources = super::super::Sources::new(root);
+            assert_eq!(check_body(&mut sources, &metrics, &intent)?, receipt);
+            assert_eq!(sources.run[OUTPUT], crate::sha256_hex(&raw));
+            let mut historical = super::super::Sources::new(root);
+            assert_eq!(check_body(&mut historical, &previous, &intent)?, receipt);
+            assert!(!historical.run.contains_key(OUTPUT));
+            assert!(
+                check_body(
+                    &mut historical,
+                    &previous,
+                    &json!({"body":"## Findings\nRestored."})
+                )
+                .is_err()
+            );
+        }
+        receipt.dropped_topics[0].reason.clear();
+        assert_eq!(
+            verify_body(&json!(receipt), &metrics, "").map_err(|e| e.to_string()),
+            Err(String::from("invalid compiler output accounting"))
+        );
+        std::fs::remove_file(root.join(OUTPUT))?;
+        assert!(check_body(&mut super::super::Sources::new(root), &previous, &intent).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn full_review_meets_both_public_limits_and_rejects_the_next_byte_or_item() -> Result<()> {
+        let head = "checked-head";
+        for count in [11, 12] {
+            let mut body = String::from("## Findings\n");
+            for i in 0..count {
+                body.push_str(&format!("- Topic {i}\n"));
+            }
+            let limit = if count == 12 { 6000 } else { 5999 };
+            body.push_str(&"x".repeat(limit - body.len()));
+            let (_, expected) = crate::degrade_review_body(body.clone(), 6000, 12, head);
+            let digest = crate::sha256_hex(body.as_bytes());
+            let metrics = json!({"head":head, "github_review_body_sha256":digest});
+            let receipt = verify_body(&json!(expected), &metrics, &body)?;
+            assert_eq!(receipt, expected);
+            assert_eq!(receipt.schema, crate::OUTPUT_DEGRADATION_SCHEMA);
+            assert_eq!(receipt.exact_head_sha, head);
+            assert_eq!(receipt.max_bytes, crate::MAX_PR_REVIEW_BODY_BYTES);
+            assert_eq!(receipt.max_bullets, crate::MAX_PR_REVIEW_BODY_BULLETS);
+            assert_eq!(receipt.final_bytes, body.len());
+            assert_eq!(receipt.final_bytes, limit);
+            assert_eq!(receipt.original_bytes, receipt.final_bytes);
+            assert_eq!(receipt.original_item_count, count);
+            assert_eq!(receipt.final_item_count, count);
+            assert_eq!(receipt.selected_mode, "full");
+            assert_eq!(digest, crate::sha256_hex(body.as_bytes()));
+            if count == 12 {
+                assert_eq!(receipt.final_bytes, receipt.max_bytes);
+                assert_eq!(receipt.final_item_count, receipt.max_bullets);
+                let mut too_many = receipt.clone();
+                too_many.retained_topic_ids.push("extra".to_owned());
+                too_many.final_item_count += 1;
+                too_many.original_item_count += 1;
+                let mut too_long = receipt.clone();
+                too_long.final_bytes += 1;
+                too_long.original_bytes += 1;
+                let next = format!("{body}y");
+                for (value, text) in [(too_many, body.as_str()), (too_long, next.as_str())] {
+                    let actual = json!({"head":head,"github_review_body_sha256":crate::sha256_hex(text.as_bytes())});
+                    assert_eq!(
+                        verify_body(&json!(value), &actual, text).map_err(|e| e.to_string()),
+                        Err(String::from("invalid compiler output accounting"))
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_bodies_keep_their_compiler_decision() -> Result<()> {
+        let head = "head-a";
+        for (mode, text) in [
+            (
+                "concise_summary",
+                format!(
+                    "## Findings\n{}",
+                    (0..14)
+                        .map(|i| format!("- Change {i}\n"))
+                        .collect::<String>()
+                ),
+            ),
+            (
+                "recompressed",
+                format!("## Findings\n- Fix the price.\n{}\n", " ".repeat(6100)),
+            ),
+        ] {
+            let (body, receipt) = crate::degrade_review_body(text, 6000, 12, head);
+            let metrics =
+                json!({"head":head,"github_review_body_sha256":crate::sha256_hex(body.as_bytes())});
+            assert_eq!(receipt.selected_mode, mode);
+            assert_eq!(verify_body(&json!(receipt), &metrics, &body)?, receipt);
+            assert_eq!(receipt.final_bytes, body.len());
+            assert_eq!(receipt.final_item_count, receipt.retained_topic_ids.len());
+            assert_eq!(
+                receipt.original_item_count,
+                receipt.retained_topic_ids.len() + receipt.dropped_topics.len()
+            );
+        }
+        Ok(())
     }
 
     #[test]

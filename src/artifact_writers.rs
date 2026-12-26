@@ -220,7 +220,7 @@ mod output_degradation_artifact_tests {
     fn output_degradation_artifact_round_trips_exact_head_and_receipt_fields() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let receipt = ReviewOutputDegradationReceipt {
-            schema: OUTPUT_DEGRADATION_SCHEMA,
+            schema: OUTPUT_DEGRADATION_SCHEMA.to_owned(),
             exact_head_sha: "head-artifact".to_owned(),
             original_bytes: 100,
             final_bytes: 80,

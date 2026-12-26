@@ -534,8 +534,8 @@ pub(crate) fn summary_only_body_policy_permits_post(
     }
 }
 
-const MAX_PR_REVIEW_BODY_BYTES: usize = 6_000;
-const MAX_PR_REVIEW_BODY_BULLETS: usize = 12;
+pub(crate) const MAX_PR_REVIEW_BODY_BYTES: usize = 6_000;
+pub(crate) const MAX_PR_REVIEW_BODY_BULLETS: usize = 12;
 
 pub(crate) fn is_suppressible_pr_body_policy_error(error: &anyhow::Error) -> bool {
     let text = error.to_string();

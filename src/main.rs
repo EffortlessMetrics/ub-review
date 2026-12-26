@@ -1985,6 +1985,8 @@ struct ReviewMetrics {
     review_body_bytes: usize,
     artifact_review_body_bytes: usize,
     github_review_body_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    github_review_body_sha256: Option<String>,
     review_body_truncated: bool,
     github_review_body_truncated: bool,
 }
@@ -6801,6 +6803,7 @@ fn build_review_metrics(input: ReviewMetricsInput<'_>) -> ReviewMetrics {
         review_body_bytes: review.body.len(),
         artifact_review_body_bytes: review.body.len(),
         github_review_body_bytes: github_review.map_or(0, |review| review.body.len()),
+        github_review_body_sha256: github_review.map(|review| sha256_hex(review.body.as_bytes())),
         review_body_truncated: review.body.contains(REVIEW_BODY_TRUNCATED_SUFFIX.trim()),
         github_review_body_truncated: github_review
             .is_some_and(|review| review.body.contains(REVIEW_BODY_TRUNCATED_SUFFIX.trim())),
@@ -20067,6 +20070,10 @@ index 1111111..2222222 100644
         assert_eq!(metrics.proof_receipts, 0);
         assert_eq!(metrics.resource_leases, 0);
         assert_eq!(metrics.github_review_body_bytes, "pr body".len());
+        assert_eq!(
+            metrics.github_review_body_sha256,
+            Some(sha256_hex(b"pr body"))
+        );
         assert_eq!(metrics.artifact_review_body_bytes, "artifact body".len());
     }
 

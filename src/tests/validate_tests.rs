@@ -528,6 +528,48 @@ fn review_patch_git_c_escapes_preserve_exact_anchor_paths() {
 }
 
 #[test]
+fn right_side_diff_keeps_marker_text_inside_a_hunk() {
+    let patch = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n\
+@@ -2,3 +2,3 @@\n---legacy\n+--mode=fast\n --verbose\n-flag\n+++ b/not-a-header\n\
+\\ No newline at end of file\n@@ -9 +9 @@\n--- old\n+++ new\n";
+    let lines = right_side_diff_line_text(patch);
+    let expected = [
+        (2, "--mode=fast"),
+        (3, "--verbose"),
+        (4, "++ b/not-a-header"),
+        (9, "++ new"),
+    ];
+    assert_eq!(lines.len(), expected.len());
+    // A deleted "--legacy" cannot consume the first new-side line.
+    let new_line = lines.keys().next().map(|(_, line_no)| *line_no);
+    assert_eq!(new_line, Some(2));
+    for (line_no, text) in expected {
+        assert_eq!(
+            lines
+                .get(&(String::from("src/lib.rs"), line_no))
+                .map(String::as_str),
+            Some(text)
+        );
+    }
+    assert!(!lines.contains_key(&(String::from("src/lib.rs"), 5)));
+    assert!(!lines.contains_key(&(String::from("not-a-header"), 9)));
+    let keep = |path: &str, line_no: u32| path == "src/lib.rs" && (line_no == 3 || line_no == 9);
+    let subset = right_side_diff_line_text_matching(patch, keep);
+    assert_eq!(
+        subset,
+        std::collections::BTreeMap::from([
+            ((String::from("src/lib.rs"), 3), String::from("--verbose")),
+            ((String::from("src/lib.rs"), 9), String::from("++ new")),
+        ])
+    );
+    let selected = lines
+        .into_iter()
+        .filter(|((path, line_no), _)| keep(path, *line_no))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(right_side_diff_line_text_matching(patch, keep), selected);
+}
+
+#[test]
 fn review_patch_unusable_file_headers_do_not_inherit_prior_file() {
     for header in [
         "",

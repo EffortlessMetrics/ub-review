@@ -353,9 +353,10 @@ pub(crate) fn is_parked_follow_up(finding: &SummaryOnlyFinding) -> bool {
 pub(crate) const REVIEW_BODY_TRUNCATED_SUFFIX: &str =
     "\n\n[review body truncated; see review artifacts]\n";
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReviewOutputDegradationReceipt {
-    pub(crate) schema: &'static str,
+    pub(crate) schema: String,
     pub(crate) exact_head_sha: String,
     pub(crate) original_bytes: usize,
     pub(crate) final_bytes: usize,
@@ -368,7 +369,8 @@ pub(crate) struct ReviewOutputDegradationReceipt {
     pub(crate) max_bullets: usize,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct ReviewOutputDroppedTopic {
     pub(crate) topic_id: String,
     pub(crate) reason: String,
@@ -524,7 +526,7 @@ fn output_degradation_receipt(
     max_bullets: usize,
 ) -> ReviewOutputDegradationReceipt {
     ReviewOutputDegradationReceipt {
-        schema: OUTPUT_DEGRADATION_SCHEMA,
+        schema: OUTPUT_DEGRADATION_SCHEMA.to_owned(),
         exact_head_sha: exact_head_sha.to_owned(),
         original_bytes,
         final_bytes,
@@ -885,8 +887,9 @@ pub(crate) fn right_side_diff_line_text_matching(
         if current_path.is_empty() {
             continue;
         }
-        let is_right_line =
-            (line.starts_with('+') && !line.starts_with("+++")) || line.starts_with(' ');
+        // Once a hunk has started, only the first byte is a diff marker.
+        // Deleting "--flag" or adding "++value" is ordinary patch data.
+        let is_right_line = line.starts_with(['+', ' ']);
         if is_right_line {
             // The leading marker is one ASCII byte, so byte index 1 is always
             // a char boundary; the rest is the file's own line text.
@@ -894,10 +897,6 @@ pub(crate) fn right_side_diff_line_text_matching(
                 let text = line.get(1..).unwrap_or_default();
                 lines.insert((current_path.clone(), line_no), text.to_owned());
             }
-            new_line = line_no.checked_add(1);
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            new_line = Some(line_no);
-        } else if !line.starts_with('\\') {
             new_line = line_no.checked_add(1);
         }
     }

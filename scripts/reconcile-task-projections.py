@@ -1683,9 +1683,10 @@ class InlineAnchors:
             self.number = int(start) if start.isascii() and start.isdecimal() and len(start) <= 10 else None
         elif self.path and self.number is not None:
             key = self.path, self.number
-            if key in self.wanted and (line.startswith(" ") or line.startswith("+") and not line.startswith("+++")):
-                self.found[key] = line[1:]
-            if not (line.startswith("-") and not line.startswith("---") or line.startswith("\\")):
+            # Inside a hunk, the first sign alone determines the side.
+            if line.startswith((" ", "+")):
+                if key in self.wanted:
+                    self.found[key] = line[1:]
                 self.number = self.number + 1 if self.number < 0xffffffff else None
 
     def projected(self, selected: list) -> list:
@@ -1696,8 +1697,9 @@ class InlineAnchors:
             comment = {k: row[k] for k in ("path", "line", "side", "body")}
             # A rejected edit leaves its finding intact. Preserve indentation.
             suggestion = (row.get("suggestion") or "").rstrip()
+            first = suggestion.partition("\n")[0]
             if suggestion and suggestion.strip() != anchor.strip() and (
-                    not anchor.strip() or suggestion[:len(suggestion) - len(suggestion.lstrip())] ==
+                    not anchor.strip() or first[:len(first) - len(first.lstrip())] ==
                     anchor[:len(anchor) - len(anchor.lstrip())]):
                 try:
                     with contextlib.redirect_stderr(io.StringIO()):
@@ -1707,6 +1709,50 @@ class InlineAnchors:
                     pass
             expected.append(comment)
         return expected
+
+
+def full_body_topics(body: str) -> list[str]:
+    """Verify the compiler's content and occurrence IDs in an unreduced review."""
+    topics, seen, section, fenced = [], {}, "", False
+    for line in body.split("\n"):
+        text = line.strip()
+        if text.startswith("```"):
+            fenced = not fenced
+        elif not fenced and line.startswith("## "):
+            section = text
+        elif not fenced and (line.lstrip().startswith("- ") or section == "## Reporter summary"):
+            topic = line.lstrip().removeprefix("- ").strip()
+            if topic:
+                index = seen.get(topic, 0)
+                value = hashlib.sha256(f"{topic}:{index}".encode()).hexdigest()
+                topics.append(f"topic-{value[:16]}-{index}")
+                seen[topic] = index + 1
+    return topics
+
+
+def verify_compiled_body(output: dict, metrics: dict, body: str) -> None:
+    verifier = verifier_module()
+    verifier.require_output_degradation(output)
+    raw = body.encode()
+    require_fact(set(output) == {"schema", "exact_head_sha", "original_bytes", "final_bytes",
+                 "original_item_count", "final_item_count", "selected_mode", "retained_topic_ids",
+                 "dropped_topics", "max_bytes", "max_bullets"}
+                 and all(set(topic) == {"topic_id", "reason"} for topic in output["dropped_topics"])
+                 and output["exact_head_sha"] == metrics["head"]
+                 and output["max_bytes"] == verifier.MAX_PR_REVIEW_BODY_BYTES
+                 and output["max_bullets"] == verifier.MAX_PR_REVIEW_BODY_BULLETS
+                 and output["final_bytes"] == len(raw)
+                 and ("github_review_body_sha256" not in metrics
+                      or metrics["github_review_body_sha256"] == hashlib.sha256(raw).hexdigest()),
+                 "invalid_compiler_output")
+    mode, retained, dropped = output["selected_mode"], output["retained_topic_ids"], output["dropped_topics"]
+    if mode == "full":
+        valid = not dropped and output["original_bytes"] == len(raw) and retained == full_body_topics(body)
+    elif mode in ("artifact_only", "inline_only"):
+        valid = not body and not retained
+    else:
+        valid = bool(body and retained) and bool(dropped) == (mode == "concise_summary")
+    require_fact(valid, "invalid_compiler_output_mode")
 
 
 def verify_prepared_metrics(metrics: dict, prepared: bool, intent: dict) -> None:
@@ -2336,6 +2382,16 @@ class Finalization:
         verify_posting_policy(self.config, self.gate, self.metrics, prepared, intent)
         verify_prepared_metrics(self.metrics, prepared, intent)
         if prepared:
+            # Older v1 manifests predate the explicit prepared-body digest.
+            # Both generations require the compiler receipt and charge its bytes.
+            output_path = "review/output_degradation.json"
+            if "github_review_body_sha256" in self.metrics:
+                output = self.data(output_path)
+            else:
+                output = strict_json(self.packet.read(output_path, True))
+            capture_validation(self.packet, output_path,
+                               lambda: verify_compiled_body(output, self.metrics, intent["body"]),
+                               "invalid_compiler_output")
             require_fact(set(intent) == {"event", "body", "comments"} and
                          same(intent["comments"], self.anchors.projected(self.selected)), "invalid_prepared_comments")
             capture_validation(self.packet, path, lambda: verifier_module().require_prepared_review(

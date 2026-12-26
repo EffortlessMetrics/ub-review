@@ -1703,6 +1703,57 @@ class Projections(unittest.TestCase):
         for malformed in ('/dev/null', '"b/\\400"', '"b/\\375"', '"b/\\000', '"b/\\q"', '"b/ x "'):
             self.assertEqual(subject.patch_new_path(malformed), "")
 
+    def test_compiler_output_joins_utf8_head_body_and_retained_topics(self):
+        text = "## Findings\n- Café\n- Café\n"
+        raw = text.encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        topics = [f"topic-{hashlib.sha256(f'Café:{i}'.encode()).hexdigest()[:16]}-{i}" for i in (0, 1)]
+        self.assertEqual(subject.full_body_topics(text), topics)
+        metrics = {"head": "reviewed", "github_review_body_sha256": digest}
+        old = {"head": "reviewed"}
+        output = {"schema": "ub-review.output_degradation.v1", "exact_head_sha": "reviewed",
+                  "original_bytes": len(raw), "final_bytes": len(raw), "selected_mode": "full",
+                  "original_item_count": 2, "final_item_count": 2, "retained_topic_ids": topics,
+                  "dropped_topics": [], "max_bytes": 6000, "max_bullets": 12}
+        subject.verify_compiled_body(output, metrics, text)
+        subject.verify_compiled_body(output, old, text)
+        other = text.replace("Café", "Rare!")
+        self.assertEqual(len(other.encode()), len(raw))
+        with self.assertRaises(subject.FinalizationError):
+            subject.verify_compiled_body(output, old, other)
+        for change in ({"exact_head_sha": "different"}, {"max_bytes": 6001}, {"max_bullets": 13},
+                       {"retained_topic_ids": topics[::-1]}, {"selected_mode": "artifact_only"}):
+            with self.assertRaises(subject.FinalizationError):
+                subject.verify_compiled_body(dict(output, **change), metrics, text)
+        for bad in (None, "", digest.upper(), True):
+            with self.assertRaises(subject.FinalizationError):
+                subject.verify_compiled_body(output, dict(metrics, github_review_body_sha256=bad), text)
+        suppressed = dict(output, selected_mode="artifact_only", final_bytes=0, final_item_count=0,
+                          retained_topic_ids=[], dropped_topics=[{"topic_id": x, "reason": "public_body_policy_suppressed"}
+                                                                for x in topics])
+        subject.verify_compiled_body(suppressed, old, "")
+        for invalid in (suppressed, dict(suppressed, final_bytes=len(raw))):
+            with self.assertRaises(subject.FinalizationError):
+                subject.verify_compiled_body(invalid, old, text)
+
+    def test_hunk_signs_are_patch_data_and_edits_use_only_first_line_indent(self):
+        item = {"path": "src/lib.rs", "side": "RIGHT", "body": "[correctness] Restore the option."}
+        patch = ("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,4 +2,4 @@\n"
+                 "---legacy\n+--mode=fast\n --verbose\n-flag\n+++ b/not-a-header\n"
+                 "\\ No newline at end of file\n     42")
+        selected = [dict(item, line=i) for i in range(2, 6)]
+        anchors = subject.InlineAnchors(selected)
+        for fragment in [patch[:15], patch[15:41], patch[41:], "\n"]:
+            anchors.feed(fragment)
+        self.assertEqual(anchors.found, {("src/lib.rs", i): text for i, text in
+                         enumerate(("--mode=fast", "--verbose", "++ b/not-a-header", "    42"), 2)})
+        for line, edit, retained in [(3, "--verbose", False), (2, "--legacy", True),
+                                     (2, "\n--legacy", True), (5, "    \n    41", True),
+                                     (5, "\n    41", False), (5, "    \n41", True)]:
+            comment = dict(item, line=line)
+            changed = dict(comment, suggestion=edit)
+            self.assertEqual(anchors.projected([changed]), [changed if retained else comment])
+
     def test_withheld_body_requires_a_real_inline_comment(self):
         comment = {"body": "[correctness] This returns 42 instead of 41.", "line": 2, "path": "x.rs", "side": "RIGHT"}
         payload = {"event": "COMMENT", "body": "", "comments": [comment]}

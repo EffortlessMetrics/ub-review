@@ -95,6 +95,15 @@ finding count remains available for accounting before filtering.
 A local skip copies the skip receipt and leaves delivery unattempted.
 Neither a prepared payload nor an edited reason establishes a post.
 
+Each new prepared payload has a UTF-8 body digest in the metrics and a
+pinned `review/output_degradation.json` in the run sources. Readers check
+the planned head, byte budget, output mode, topic counts and final size.
+For full bodies they reproduce the retained topic IDs in order. Older v1
+prepared packets still require the compiler receipt and consume the same
+read budget. Their original manifests lack that file's hash and their
+metrics lack the body digest. Replaying one cannot certify its provenance
+or authorize a new merge group.
+
 The shadow Action compares its own mode, preset, model, posting, pass and
 execution inputs. For `auto` the reader derives the pass from the GitHub
 event. It checks `objects_only` for trusted diff admission and `executed`

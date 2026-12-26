@@ -402,6 +402,9 @@ pub(super) fn delivery(
     let intent = sources.json(path)?;
     let posting = policy.verify_intent(gate, prepared, &intent)?;
     let expected = surface::initial_kind(surface, policy.metrics, &intent, prepared)?;
+    if prepared {
+        surface::check_body(sources, policy.metrics, &intent)?;
+    }
     let snapshot = &gate["prepared_delivery"];
     ensure!(
         *snapshot == json!({"kind":expected.kind,"sha256":sources.run[path]}),

@@ -1593,7 +1593,10 @@ def require_common_tree(root: pathlib.Path) -> None:
 def require_output_degradation_artifact(root: pathlib.Path) -> None:
     path = root / "review" / "output_degradation.json"
     require_file(path)
-    artifact = load_json(path)
+    require_output_degradation(load_json(path))
+
+
+def require_output_degradation(artifact: dict) -> None:
     if not isinstance(artifact, dict):
         fail("output_degradation.json is not an object")
     if artifact.get("schema") != "ub-review.output_degradation.v1":
