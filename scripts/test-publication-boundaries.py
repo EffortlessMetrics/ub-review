@@ -241,7 +241,7 @@ class CurrentPostBoundaries(unittest.TestCase):
         self.head = identity["pr_head_commit"]
         self.gate = self.get("gate_outcome")
         self.revision = self.gate["revision"]
-        self.put("terminal_state", dict(self.get("terminal_state"), inline_comments=0,
+        self.put("terminal_state", dict(self.get("terminal_state"), inline_comments=0, model_mode="auto",
                                         summary_only_findings=1, substantive_summary_only_findings=1))
         self.put("claim_graph", {"schema": "ub-review.claim_graph.v1", "head_sha": "HEAD",
                                  "revision": self.revision, "topics": []})
@@ -327,6 +327,20 @@ class CurrentPostBoundaries(unittest.TestCase):
             self.assertEqual(report["status"], "coherent", report["issues"])
             self.assertEqual(report["delivery_state"], state)
         return report
+
+    def test_current_preparation_needs_model_mode_and_nonempty_surface(self):
+        terminal = self.get("terminal_state")
+        self.replay("confirmed")
+        for mode in ("off", "future", None, False):
+            with self.subTest(mode=mode):
+                self.put("terminal_state", dict(terminal, model_mode=mode))
+                self.replay()
+        self.put("terminal_state", {k: v for k, v in terminal.items() if k != "model_mode"})
+        self.replay()
+        self.put("terminal_state", terminal)
+        self.put("github-review", dict(self.get("github-review"), body="  "))
+        report = self.replay()
+        self.assertIn("invalid_github_review", {r["code"] for r in report["issues"]})
 
     def test_summary_only_replay_separates_gate_digest_from_current_bytes(self):
         report = self.replay("confirmed")

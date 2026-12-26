@@ -1617,8 +1617,9 @@ class Projections(unittest.TestCase):
                 gate = dict(conclusion=conclusion)
                 for status in ["prepared", "skipped_pass_policy", "skipped_empty_smoke", "skipped_artifact_only_body",
                                "skipped_gate_failure_artifact_only", "future"]:
-                    metrics = dict(posting=mode, run_pass=label, terminal_state="artifact-only", model_mode="off",
-                                   review_payload_status=status)
+                    metrics = dict(posting=mode, run_pass=label, review_payload_status=status,
+                                   terminal_state="needs-reviewer-attention" if status == "prepared" else "artifact-only",
+                                   model_mode="auto" if status == "prepared" else "off")
                     skip = dict(metrics, status="skipped", schema_version=1, github_review_json=None)
                     valid = ({"prepared", "skipped_artifact_only_body", "skipped_empty_smoke" if conclusion == "pass"
                               else "skipped_gate_failure_artifact_only"} if allowed else {"skipped_pass_policy"})
@@ -1627,7 +1628,10 @@ class Projections(unittest.TestCase):
                     with self.subTest(label=label, mode=mode, status=status, conclusion=conclusion):
                         if status in valid:
                             subject.verify_posting_policy(*args, {} if prepared else skip)
-                            if not prepared:
+                            if prepared:
+                                with self.assertRaisesRegex(subject.FinalizationError, "posting_policy_mismatch"):
+                                    subject.verify_posting_policy(config, gate, dict(metrics, model_mode="off"), True, {})
+                            else:
                                 for key, value in [("model_mode", "auto"), ("terminal_state", "published"),
                                                    ("status", "posted"), ("review_payload_status", "prepared"),
                                                    ("schema_version", True), ("github_review_json", "stale")]:
@@ -1638,6 +1642,81 @@ class Projections(unittest.TestCase):
                                 subject.verify_posting_policy(*args, skip)
                         with self.assertRaisesRegex(subject.FinalizationError, "posting_policy_mismatch"):
                             subject.verify_posting_policy(config, gate, metrics, not prepared, skip)
+
+    def test_payload_metrics_are_utf8_bytes_and_physical_comments(self):
+        for payload, size, count, body in [
+            (None, 0, 0, False),
+            ({"body": "é", "comments": []}, 2, 0, True),
+            ({"body": "", "comments": [{"line": 1}]}, 0, 1, False),
+        ]:
+            metrics = dict(github_review_body_bytes=size, prepared_review_body=body,
+                           prepared_inline_comments=count, github_review_comments=count)
+            subject.verify_prepared_metrics(metrics, payload is not None, payload or {})
+            for k, value in metrics.items():
+                for invalid in [None, int(not value), not value]:
+                    with self.subTest(payload=payload, field=k, invalid=invalid):
+                        with self.assertRaisesRegex(subject.FinalizationError, "prepared_metrics_mismatch"):
+                            subject.verify_prepared_metrics(dict(metrics, **{k: invalid}), payload is not None, payload or {})
+        for invalid in [{}, {"body": " ", "comments": []}, {"body": "a", "comments": False}]:
+            with self.assertRaisesRegex(subject.FinalizationError, "invalid_prepared_surface"):
+                subject.verify_prepared_metrics({}, True, invalid)
+
+    def test_selected_comments_replay_filter_rank_and_limits_before_delivery(self):
+        base = {"lane": "correctness", "body": "[correctness] Restore the contract. Please run cargo test.",
+                "line": 2, "path": "b/é.rs", "side": "RIGHT", "evidence": "executed a focused test",
+                "severity": "high", "confidence": "high", "suggestion": "    41  \n"}
+        clean = dict(base, body="[correctness] Restore the contract.")
+        rows = [dict(base, line=1, body="[correctness] Duplicate inline."),
+                dict(base, path="a.rs", severity="blocker", evidence="source"),
+                dict(base, line=1, confidence="medium"), dict(base, line=1, severity="low"),
+                dict(base, line=3), base]
+        self.assertEqual(subject.selected_inline_comments(rows, 0), [])
+        self.assertEqual(subject.selected_inline_comments(rows, 2), [clean, dict(clean, line=3)])
+        self.assertEqual(len(subject.selected_inline_comments(rows, 9)), 5)
+        self.assertEqual(subject.public_inline_body("Proof skipped; Fix X. Cargo test not executed."), "Fix X.")
+        self.assertEqual(subject.public_inline_body("Confirm by running pytest."), "")
+        self.assertEqual(subject.public_inline_body("  Keep   this.\nUse X. "), "Keep   this.\nUse X.")
+        for value in (-1, True, 2.0, "2"):
+            with self.assertRaises(subject.FinalizationError):
+                subject.selected_inline_comments(rows, value)
+        for change in ({"line": True}, {"body": 3}, {"suggestion": []}, {"path": None}):
+            with self.assertRaises(subject.FinalizationError):
+                subject.selected_inline_comments([dict(base, **change)], 1)
+
+    def test_selected_suggestions_require_the_admitted_anchor_and_exact_edit(self):
+        comment = {"body": "[correctness] Restore the contract.", "line": 2, "path": "b/é.rs", "side": "RIGHT"}
+        selected = [dict(comment, suggestion="    41  \n")]
+        patch = ('diff --git a/b/é.rs b/b/é.rs\n+++ "b/b/\\303\\251.rs"\t\n'
+                 '@@ -1,2 +1,2 @@\n x\n-    41\n+    42\r\n\\ No newline at end of file\n'
+                 'diff --git a/b/f.rs b/b/f.rs\n+++ b/b/f.rs\n@@ -1 +2 @@\n+    41\n')
+        for size in (1, 7, 64, len(patch)):
+            reader = subject.InlineAnchors(selected)
+            for start in range(0, len(patch), size):
+                reader.feed(patch[start:start + size])
+            self.assertEqual(reader.found, {("b/é.rs", 2): "    42"})
+            self.assertEqual(reader.projected(selected), [dict(comment, suggestion="    41")])
+            for invalid in (None, "41", "    42", "    " + chr(96) * 3, " "):
+                self.assertEqual(reader.projected([dict(comment, suggestion=invalid)]), [comment])
+            for invalid in (dict(comment, line=3), dict(comment, path="é.rs")):
+                with self.assertRaisesRegex(subject.FinalizationError, "unreviewed_inline_anchor"):
+                    reader.projected([invalid])
+        for malformed in ('/dev/null', '"b/\\400"', '"b/\\375"', '"b/\\000', '"b/\\q"', '"b/ x "'):
+            self.assertEqual(subject.patch_new_path(malformed), "")
+
+    def test_withheld_body_requires_a_real_inline_comment(self):
+        comment = {"body": "[correctness] This returns 42 instead of 41.", "line": 2, "path": "x.rs", "side": "RIGHT"}
+        payload = {"event": "COMMENT", "body": "", "comments": [comment]}
+        path = Path("review/github-review.json")
+        verifier.require_prepared_review(payload, path, 1, False)
+        verifier.require_prepared_review(dict(payload, body="## Findings\né", comments=[]), path, 1, False)
+        invalid = [dict(payload, body=body) for body in (" ", "Check the caller.", None)]
+        invalid += [dict(payload, comments=items) for items in ([], [None], [comment] * 2)]
+        invalid += [dict(payload, comments=[dict(comment, **change)]) for change in (
+            {"line": True}, {"line": 0}, {"line": -1}, {"side": "LEFT"}, {"body": "No prefix."})]
+        with contextlib.redirect_stderr(io.StringIO()):
+            for value in invalid:
+                with self.subTest(value=value), self.assertRaises(SystemExit):
+                    verifier.require_prepared_review(value, path, 1, False)
 
     def test_run_policy_requires_exact_tokens_and_effective_preset(self):
         for preset, mode, forward in [(None, "intelligent-ci", True), ("gate", "intelligent-ci", False),

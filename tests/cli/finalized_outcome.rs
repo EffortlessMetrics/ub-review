@@ -1747,3 +1747,300 @@ fn posting_permission_follows_the_admitted_pass_even_after_policy_rehash() -> Re
     }
     Ok(())
 }
+
+fn gate_source_digest(mut gate: Value) -> Result<Value> {
+    let source = gate.as_object_mut().context("gate")?;
+    for key in [
+        "publication_result",
+        "gate_result",
+        "delivery_result",
+        "delivery_reason",
+        "delivery_attempt",
+        "delivery_receipt_sha256",
+        "delivery_review_sha256",
+    ] {
+        source.remove(key);
+    }
+    gate["not_proven_reasons"]
+        .as_array_mut()
+        .context("gate reasons")?
+        .retain(|v| !v.as_str().is_some_and(|s| s.starts_with("publication:")));
+    let raw = serde_json::to_vec(&gate)?;
+    Ok(json!(format!("{:x}", Sha256::digest(&raw))))
+}
+
+fn write_bound_source(packet: &Path, path: &str, data: &Value) -> Result<Value> {
+    let raw = serde_json::to_vec_pretty(data)?;
+    fs::write(packet.join(path), &raw)?;
+    Ok(json!(format!("{:x}", Sha256::digest(&raw))))
+}
+
+#[test]
+fn quiet_model_off_packet_cannot_claim_reviewer_value_or_a_prepared_body() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    historical_policy_packet(dir)?;
+    let packet = dir.join("packet");
+    let terminal_path = "review/terminal_state.json";
+    let review_path = "review/review.json";
+    let metrics_path = "review/metrics.json";
+    let gate_path = "review/gate_outcome.json";
+    let skip = "review/github-review-skip.json";
+    let payload = "review/github-review.json";
+    let mut terminal = read_json(&packet.join(terminal_path))?;
+    let mut review = read_json(&packet.join(review_path))?;
+    let mut metrics = read_json(&packet.join(metrics_path))?;
+    let mut manifest = read_json(&packet.join(MANIFEST))?;
+    let original = verify(&packet, TASKS, true)?;
+    assert_eq!(
+        original["finalized_outcome"]["review_availability"],
+        "disabled"
+    );
+    assert_eq!(terminal["status"], "artifact-only");
+    assert_eq!(terminal["reviewer_value_present"], false);
+    let store = |name: &str, data: &Value| write_bound_source(&packet, name, data);
+    let refuse = |expected: &str| -> Result<()> {
+        let report = verify(&packet, TASKS, false)?;
+        assert!(
+            json_array_field(&report, "issues")?
+                .iter()
+                .any(|issue| issue["code"] == expected),
+            "{:?}",
+            report["issues"]
+        );
+        verify(&packet, PACKET, false)?;
+        run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+        let summary = fs::read_to_string(packet.join("running-summary.md"))?;
+        assert!(
+            summary.contains("Recorded evidence unavailable."),
+            "{summary}"
+        );
+        assert!(!summary.contains("Shadow CI "), "{summary}");
+        Ok(())
+    };
+    // Give both copies and their raw hashes the same impossible value.
+    terminal["reviewer_value_present"] = json!(true);
+    review["terminal_state"] = terminal.clone();
+    manifest["run_sources"][terminal_path] = store(terminal_path, &terminal)?;
+    manifest["run_sources"][review_path] = store(review_path, &review)?;
+    store(MANIFEST, &manifest)?;
+    refuse("invalid_terminal_state_combination")?;
+
+    // Now construct a self-consistent prepared summary, preserving the real
+    // admission of a model-off run and the original frozen CI evidence.
+    let body = "## Verification questions\nCheck the changed branch.";
+    terminal["status"] = json!("needs-reviewer-attention");
+    terminal["review_payload_status"] = json!("prepared");
+    terminal["reason"] = json!("A grouped PR review was prepared.");
+    review["terminal_state"] = terminal.clone();
+    metrics["terminal_state"] = terminal["status"].clone();
+    metrics["review_payload_status"] = json!("prepared");
+    metrics["prepared_review_body"] = json!(true);
+    metrics["github_review_body_bytes"] = json!(body.len());
+    let events = packet.join("events.ndjson");
+    let mut stream = Vec::new();
+    for row in serde_json::Deserializer::from_slice(&fs::read(&events)?).into_iter::<Value>() {
+        let mut event = row?;
+        if event["kind"] == "terminal_state" {
+            event["payload"] =
+                json!({"status":terminal["status"],"review_payload_status":"prepared"});
+        }
+        serde_json::to_writer(&mut stream, &event)?;
+        stream.push(b'\n');
+    }
+    fs::write(events, stream)?;
+    fs::remove_file(packet.join(skip))?;
+    manifest["run_sources"]
+        .as_object_mut()
+        .context("run sources")?
+        .remove(skip)
+        .context("skip source")?;
+    let prepared = json!({"event":"COMMENT","body":body,"comments":[]});
+    for (name, item) in [
+        (payload, &prepared),
+        (terminal_path, &terminal),
+        (review_path, &review),
+        (metrics_path, &metrics),
+    ] {
+        manifest["run_sources"][name] = store(name, item)?;
+    }
+    let mut gate = read_json(&packet.join(gate_path))?;
+    gate["prepared_delivery"] =
+        json!({"kind":"prepared","sha256":manifest["run_sources"][payload]});
+    gate["terminal_status"] = terminal["status"].clone();
+    gate["delivery_result"] = json!("prepared");
+    gate["delivery_reason"] = json!("post_confirmation_unavailable");
+    gate["publication_result"] = json!("not_proven");
+    gate["gate_result"] = json!("not_proven");
+    manifest["delivery_sources"][gate_path] = store(gate_path, &gate)?;
+    manifest["gate_source_sha256"] = gate_source_digest(gate)?;
+    manifest["facts"]["delivery"] = json!({"state":"prepared"});
+    manifest["compatibility"]["delivery_result"] = json!("prepared");
+    let outcome = fs::read_to_string(packet.join(OUTCOME))?.replace(
+        "\"delivery_result\": \"not_needed\"",
+        "\"delivery_result\": \"prepared\"",
+    );
+    fs::write(packet.join(OUTCOME), &outcome)?;
+    manifest["outcome_sha256"] = json!(format!("{:x}", Sha256::digest(outcome.as_bytes())));
+    store(MANIFEST, &manifest)?;
+    refuse("posting_policy_mismatch")
+}
+
+#[test]
+fn suppressed_body_preserves_the_exact_prepared_inline_review() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    init_minimal_repo(&repo)?;
+    let config = dir.join("profile.toml");
+    let tools = "tokmd,cargo-allow,ripr,unsafe-review,ast-grep,actionlint,coverage";
+    let mut policy = String::from(
+        r#"profile = "gh-runner-full"
+[repo]
+kind = "rust"
+ledger = ""
+[review]
+enable_default_lanes = false
+posting_engine = "artifact"
+[review_body]
+summary_only_body = "suppress"
+[[lanes]]
+id = "correctness"
+role = "Correctness"
+focus = "Inspect the changed answer"
+"#,
+    );
+    for tool in tools.split(',') {
+        policy.push_str(&format!(
+            "[tools.{tool}]\nenabled = false\nrequired = false\n"
+        ));
+    }
+    write_file(&config, &policy)?;
+    let packet = dir.join("packet");
+    let finding = "The answer changed from 41 to 42 but the caller still expects 41. Restore the stable value or update the caller";
+    let responses = [
+        json!({"summary":"ok","inline_comments":[],"summary_only_findings":[]}),
+        json!({"observations":[{"claim":finding,"status":"confirmed","kind":"bug","severity":"high",
+            "confidence":"high","path":"src/lib.rs","line":2,"dedupe_key":"changed-answer",
+            "evidence":["The return value changed without a matching contract change."]}],
+            "candidate_findings":[{"path":"src/lib.rs","line":2,"body":finding,"severity":"high",
+                "confidence":"high","evidence":"src/lib.rs:2 now returns 42.","suggestion":"    41"}],
+            "summary_only_findings":[{"severity":"medium","confidence":"high",
+                "reason":"The current contract is still 41 while the example about the lane roster declares 42.",
+                "evidence":"In src/lib.rs the published constant and the changed response are inconsistent."}]}),
+        json!({"observations":[],"candidate_findings":[],"summary_only_findings":[],"proof_requests":[]}),
+        json!({"decisions":[{"path":"src/lib.rs","line":2,"disposition":"inline",
+            "confidence":"high","reason":"The current source and local expectation disagree."}]}),
+    ];
+    let (url, provider) = super::spawn_fake_openai_provider_with_contents(
+        responses.iter().map(Value::to_string).collect(),
+    )?;
+    super::run_with_env(
+        dir,
+        BIN,
+        &[
+            "run",
+            "--root",
+            path_str(&repo)?,
+            "--base",
+            "HEAD~1",
+            "--head",
+            "HEAD",
+            "--out",
+            path_str(&packet)?,
+            "--config",
+            path_str(&config)?,
+            "--mode",
+            "intelligent-ci",
+            "--posting",
+            "artifact-only",
+            "--run-pass",
+            "opened",
+            "--fail-on-gate",
+            "false",
+            "--no-github-summary",
+            "--tools",
+            tools,
+            "--provider-policy",
+            "minimax-only",
+            "--minimax-provider-kind",
+            "openai",
+            "--lanes",
+            "correctness",
+            "--model-concurrency",
+            "1",
+            "--model-timeout-sec",
+            "5",
+            "--max-model-calls",
+            "3",
+            "--model-mode",
+            "auto",
+        ],
+        &[
+            ("UB_REVIEW_MINIMAX_API_KEY", "local-test-only"),
+            ("UB_REVIEW_MINIMAX_API_URL", &url),
+        ],
+    )?;
+    assert_eq!(super::join_fake_provider(provider)?.len(), 4);
+    let path = packet.join("review/github-review.json");
+    let payload = read_json(&path)?;
+    assert_eq!(payload["body"], "");
+    assert_eq!(json_array_field(&payload, "comments")?.len(), 1);
+    assert_eq!(payload["comments"][0]["path"], "src/lib.rs");
+    assert_eq!(payload["comments"][0]["side"], "RIGHT");
+    assert_eq!(payload["comments"][0]["line"], 2);
+    assert_eq!(
+        payload["comments"][0]["body"],
+        format!("[correctness] {finding}")
+    );
+    let verified = verify(&packet, TASKS, true)?;
+    assert_eq!(verified["finalized_outcome"]["review_result"], "findings");
+    assert_eq!(verified["finalized_outcome"]["delivery_result"], "prepared");
+    verify(&packet, PACKET, true)?;
+    assert_eq!(payload["comments"][0]["suggestion"], "    41");
+    run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+    assert!(fs::read_to_string(packet.join("running-summary.md"))?.contains("Shadow CI "));
+
+    // Renew the intent digest, projection and manifest. Each comment is still
+    // syntactically valid. Only the admitted compiler input fixes its meaning.
+    let gate_path = "review/gate_outcome.json";
+    let intent = "review/github-review.json";
+    let mut gate = read_json(&packet.join(gate_path))?;
+    let mut manifest = read_json(&packet.join(MANIFEST))?;
+    for (field, changed) in [
+        ("line", json!(99)),
+        ("path", json!("src/other.rs")),
+        (
+            "body",
+            json!("[correctness] Ignore the documented contract."),
+        ),
+        ("suggestion", json!("    40")),
+    ] {
+        let mut variant = payload.clone();
+        variant["comments"][0][field] = changed;
+        manifest["run_sources"][intent] = write_bound_source(&packet, intent, &variant)?;
+        gate["prepared_delivery"]["sha256"] = manifest["run_sources"][intent].clone();
+        manifest["delivery_sources"][gate_path] = write_bound_source(&packet, gate_path, &gate)?;
+        manifest["gate_source_sha256"] = gate_source_digest(gate.clone())?;
+        write_bound_source(&packet, MANIFEST, &manifest)?;
+        let report = verify(&packet, TASKS, false)?;
+        assert!(
+            json_array_field(&report, "issues")?
+                .iter()
+                .any(|issue| issue["code"] == "invalid_prepared_comments"),
+            "{field} {:?}",
+            report["issues"]
+        );
+        verify(&packet, PACKET, false)?;
+        run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+        let summary = fs::read_to_string(packet.join("running-summary.md"))?;
+        assert!(
+            summary.contains("Recorded evidence unavailable."),
+            "{field}"
+        );
+        assert!(!summary.contains("Shadow CI "), "{field}");
+    }
+    Ok(())
+}

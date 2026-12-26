@@ -1504,7 +1504,7 @@ struct PostResultReceipt {
     response: serde_json::Value,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct GitHubReviewSkipReceipt {
     schema_version: u32,
     status: String,

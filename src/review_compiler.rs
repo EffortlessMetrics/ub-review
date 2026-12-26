@@ -142,12 +142,13 @@ pub(crate) fn pass_policy_permits_review_post(
     }
 }
 
-pub(crate) fn compile_review_surface(
-    input: ReviewCompilerInput<'_>,
-) -> Result<CompiledReviewSurface> {
-    let ranked_artifact_inline_comments = ranked_inline_comments(input.inline_comments);
-    let public_inline_comments = input
-        .inline_comments
+/// Reuse the compiler's actual filtering, ranking and truncation when
+/// verifying a saved review. Artifact-only rows are not public comments.
+pub(crate) fn public_inline_candidates(
+    inline_comments: &[ReviewInlineComment],
+    limit: usize,
+) -> (Vec<ReviewInlineComment>, Vec<ReviewInlineComment>) {
+    let public_inline_comments = inline_comments
         .iter()
         .filter(|comment| !is_internal_review_machinery_text(&comment.body))
         .filter_map(|comment| {
@@ -156,6 +157,32 @@ pub(crate) fn compile_review_surface(
             (!public.body.trim().is_empty()).then_some(public)
         })
         .collect::<Vec<_>>();
+    // Reporter deduplication needs the full set, even when comments are capped.
+    let mut selected = ranked_inline_comments(&public_inline_comments);
+    selected.truncate(limit);
+    (public_inline_comments, selected)
+}
+
+pub(crate) fn github_review_comments(
+    pr_inline_comments: &[ReviewInlineComment],
+    anchor_text: &BTreeMap<(String, u32), String>,
+) -> Vec<GitHubReviewComment> {
+    pr_inline_comments
+        .iter()
+        .map(|comment| GitHubReviewComment {
+            path: comment.path.clone(),
+            line: comment.line,
+            side: comment.side.clone(),
+            body: comment.body.clone(),
+            suggestion: applicable_suggestion(comment, anchor_text),
+        })
+        .collect()
+}
+
+pub(crate) fn compile_review_surface(
+    input: ReviewCompilerInput<'_>,
+) -> Result<CompiledReviewSurface> {
+    let ranked_artifact_inline_comments = ranked_inline_comments(input.inline_comments);
     let public_summary_only_findings = input
         .summary_only_findings
         .iter()
@@ -165,12 +192,8 @@ pub(crate) fn compile_review_surface(
             (!public.reason.trim().is_empty()).then_some(public)
         })
         .collect::<Vec<_>>();
-    let ranked_public_inline_comments = ranked_inline_comments(&public_inline_comments);
-    let pr_inline_candidates = ranked_public_inline_comments
-        .iter()
-        .take(input.args.max_inline_comments)
-        .cloned()
-        .collect::<Vec<_>>();
+    let (public_inline_comments, pr_inline_candidates) =
+        public_inline_candidates(input.inline_comments, input.args.max_inline_comments);
     let artifact_body = render_review_body(
         input.shared_context_id,
         input.plan,
@@ -315,16 +338,7 @@ pub(crate) fn compile_review_surface(
     let github_review = GitHubReview {
         event: "COMMENT".to_owned(),
         body: pr_body.clone(),
-        comments: pr_inline_comments
-            .iter()
-            .map(|comment| GitHubReviewComment {
-                path: comment.path.clone(),
-                line: comment.line,
-                side: comment.side.clone(),
-                body: comment.body.clone(),
-                suggestion: applicable_suggestion(comment, &anchor_text),
-            })
-            .collect(),
+        comments: github_review_comments(pr_inline_comments, &anchor_text),
     };
     let pass_policy_permits_post =
         pass_policy_permits_review_post(input.args.posting, input.run_pass, input.post_review_on);
@@ -1021,6 +1035,16 @@ diff --git a/src/buffer.rs b/src/buffer.rs
             suggestion: suggestion.map(str::to_owned),
         };
         let anchored_edit = "    let ptr = core::ptr::from_ref(&len);";
+
+        let pr_inline_comments = [
+            comment(2, Some(anchored_edit)),
+            comment(2, Some("dedented")),
+        ];
+        let emitted = github_review_comments(&pr_inline_comments, &anchors);
+        assert_eq!(emitted.len(), pr_inline_comments.len());
+        assert_eq!(emitted[0].suggestion.as_deref(), Some(anchored_edit));
+        assert_eq!(emitted[1].suggestion, None);
+        assert_eq!(emitted[1].body, pr_inline_comments[1].body);
 
         // Only trailing whitespace is trimmed: a dedented block would not
         // commit as the author previews it.

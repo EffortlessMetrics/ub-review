@@ -83,6 +83,18 @@ A different selector or metrics label produces `run_pass_mismatch`.
 Duplicate JSON names, including escaped aliases in nested objects, make
 the evidence ambiguous even when a manifest records the edited bytes.
 
+A private artifact can carry useful proof even when an investigation
+failed. A quiet artifact or a sufficient result cannot claim reviewer
+value. Model-off runs never prepare a public review. The compiler can
+withhold a noisy summary while retaining an actionable inline finding.
+In that case the body is the empty string and at least one validated
+comment remains. The readers check eligible findings in rank order up
+to the admitted limit, the right-side diff anchors, the exact comment
+text and applicable edits. They count body bytes in UTF-8. The raw
+finding count remains available for accounting before filtering.
+A local skip copies the skip receipt and leaves delivery unattempted.
+Neither a prepared payload nor an edited reason establishes a post.
+
 The shadow Action compares its own mode, preset, model, posting, pass and
 execution inputs. For `auto` the reader derives the pass from the GitHub
 event. It checks `objects_only` for trusted diff admission and `executed`

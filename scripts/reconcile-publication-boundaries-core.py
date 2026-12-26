@@ -382,7 +382,12 @@ def terminal_projection(packet: Packet, terminal: Any) -> dict[str, Any] | None:
         combination_valid = False
     elif status in {"sufficient", "artifact-only"} and reviewer_value:
         combination_valid = False
-    elif payload == "prepared" and (status != "needs-reviewer-attention" or not reviewer_value):
+    elif not reviewer_value and terminal.get("inline_comments", 0) != 0:
+        combination_valid = False
+    elif payload == "prepared" and (
+        status != "needs-reviewer-attention" or not reviewer_value
+        or terminal.get("model_mode", "auto") != "auto"
+    ):
         combination_valid = False
     if not combination_valid:
         packet.unavailable(
@@ -501,6 +506,8 @@ def prepared_review_facts(packet: Packet, review: Any) -> dict[str, Any] | None:
     path = "review/github-review.json"
     try:
         expected_payload = expected_post_payload(review)
+        if not review["comments"] and not review["body"].strip():
+            raise ValueError("empty prepared review")
     except (KeyError, TypeError, ValueError):
         packet.unavailable("invalid_github_review", path)
         return None
@@ -562,7 +569,7 @@ def validate_skip_receipt(packet: Packet, skip: Any) -> dict[str, Any] | None:
         and skip.get("schema_version") == 1
         and skip.get("status") == "skipped"
         and isinstance(skip.get("reason"), str)
-        and bool(skip.get("reason"))
+        and bool(skip["reason"].strip())
         and isinstance(skip.get("review_payload_status"), str)
         and skip["review_payload_status"] in SKIP_STATUSES
         and isinstance(skip.get("terminal_state"), str)
@@ -937,6 +944,7 @@ class CurrentDelivery:
                              GRAPH, "delivery_graph_revision_mismatch")
             facts = prepared_review_facts(self.packet, review)
             require_delivery(facts is not None and terminal["review_payload_status"] == "prepared"
+                             and terminal.get("model_mode") == "auto"
                              and exact(terminal["inline_comments"], facts["comment_count"]),
                              path, "terminal_payload_mismatch")
             initial = ("prepared", "not_attempted", "post_confirmation_unavailable")

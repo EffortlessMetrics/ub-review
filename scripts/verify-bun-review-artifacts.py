@@ -1858,6 +1858,27 @@ def require_gate_config(path: str, gate: object) -> None:
         fail(f"{path} gate.post_review_on is not a string array: {gate!r}")
 
 
+def require_prepared_review(
+    github_review: dict, path: pathlib.Path, max_inline_comments: int, waive_suppressible: bool
+) -> None:
+    if not isinstance(github_review, dict) or github_review.get("event") != "COMMENT":
+        fail("github-review.json event expected COMMENT")
+    comments = github_review.get("comments")
+    if not isinstance(comments, list):
+        fail("github-review.json comments is not an array")
+    if type(max_inline_comments) is not int or len(comments) > max_inline_comments:
+        fail(f"github-review.json has {len(comments)} comments, over max {max_inline_comments}")
+    for index, comment in enumerate(comments):
+        require_github_comment(comment, index)
+    # The compiler can withhold the entire body and keep validated inline
+    # findings. An empty review still has no public value.
+    body = github_review.get("body")
+    if not isinstance(body, str) or not (body == "" and comments or has_reviewer_value_heading(body)):
+        fail("github-review.json body is missing reviewer-value content")
+    no_standalone_approval_line(body, path)
+    require_pr_review_body_policy(body, path, waive_suppressible=waive_suppressible)
+
+
 def require_review(
     root: pathlib.Path,
     max_inline_comments: int | None,
@@ -1944,29 +1965,10 @@ def require_review(
     github_skip_path = root / "review/github-review-skip.json"
     if github_review_path.exists():
         github_review = load_json(github_review_path)
-        if github_review.get("event") != "COMMENT":
-            fail(f"github-review.json event expected COMMENT, got {github_review.get('event')!r}")
-        body = github_review.get("body")
-        if not isinstance(body, str) or not has_reviewer_value_heading(body):
-            fail("github-review.json body is missing reviewer-value content")
-        no_standalone_approval_line(body, github_review_path)
-        require_pr_review_body_policy(
-            body,
-            github_review_path,
-            waive_suppressible=effective_summary_only_body(root) != "suppress",
-        )
-        comments = github_review.get("comments")
-        if not isinstance(comments, list):
-            fail("github-review.json comments is not an array")
         if max_inline_comments is None:
             max_inline_comments = int(review.get("max_inline_comments", 8))
-        if len(comments) > max_inline_comments:
-            fail(
-                f"github-review.json has {len(comments)} comments, "
-                f"over max {max_inline_comments}"
-            )
-        for index, comment in enumerate(comments):
-            require_github_comment(comment, index)
+        require_prepared_review(github_review, github_review_path, max_inline_comments,
+                                effective_summary_only_body(root) != "suppress")
     else:
         skip = load_json(github_skip_path)
         if skip.get("status") != "skipped":
@@ -2942,13 +2944,15 @@ def require_skipped_payload_contract(receipt: dict, root: pathlib.Path, path: pa
 
 
 def require_github_comment(comment: dict, index: int) -> None:
+    if not isinstance(comment, dict):
+        fail(f"github review comment {index} is not an object")
     path = comment.get("path")
     if not isinstance(path, str) or not path or path.startswith(("/", "\\")) or ".." in pathlib.PurePosixPath(path).parts:
         fail(f"github review comment {index} path is not repo-relative: {path!r}")
     if comment.get("side") != "RIGHT":
         fail(f"github review comment {index} side expected RIGHT, got {comment.get('side')!r}")
     line = comment.get("line")
-    if not isinstance(line, int) or line <= 0:
+    if type(line) is not int or line <= 0:
         fail(f"github review comment {index} line is invalid: {line!r}")
     body = comment.get("body")
     if not isinstance(body, str) or not re.match(r"^\[[a-z0-9-]+\]", body):

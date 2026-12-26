@@ -7,15 +7,57 @@ use super::super::{Delivery, Review, ReviewGap, ReviewPolicy, ReviewResult};
 use super::{BTreeMap, Sources, checks::Run, digest, rows};
 use crate::{SummaryOnlyFinding, revision_identity::RevisionIdentity};
 
+mod surface;
+
+pub(super) struct ReviewSurface<'a> {
+    compiler: Value,
+    terminal: Value,
+    selected: Vec<crate::ReviewInlineComment>,
+    body_policy: crate::ReviewBodyPolicy,
+    patch: &'a str,
+}
+
+impl<'a> ReviewSurface<'a> {
+    pub(super) fn read(
+        sources: &mut Sources<'_>,
+        config: &Value,
+        resolved: &Value,
+        metrics: &Value,
+        patch: &'a str,
+    ) -> Result<Self> {
+        let compiler = sources.json("review/final_compiler_input.json")?;
+        let terminal = sources.json("review/terminal_state.json")?;
+        let limit: usize =
+            serde_json::from_value(resolved["selectors"]["max_inline_comments"].clone())?;
+        ensure!(
+            metrics["max_inline_comments"] == limit,
+            "inconsistent inline limit"
+        );
+        let comments: Vec<crate::ReviewInlineComment> =
+            serde_json::from_value(compiler["inline_comments"].clone())?;
+        let (_, selected) = crate::public_inline_candidates(&comments, limit);
+        let body_policy = serde_json::from_value(config["review_body"].clone())?;
+        let surface = ReviewSurface {
+            compiler,
+            terminal,
+            selected,
+            body_policy,
+            patch,
+        };
+        Ok(surface)
+    }
+}
+
 pub(super) fn review(
     sources: &mut Sources<'_>,
     gate: &Value,
     metrics: &Value,
+    surface: &ReviewSurface<'_>,
     run: &Run<'_>,
 ) -> Result<Review> {
+    let terminal = &surface.terminal;
     let review = super::invocation::read_projection(&sources.raw("review/review.json")?)?;
     let graph = sources.json("review/claim_graph.json")?;
-    let terminal = sources.json("review/terminal_state.json")?;
     let stages = sources.json("review/model_stages.json")?;
     let all = rows(&stages)?;
     let journal = sources.raw("model_stages.ndjson")?;
@@ -35,7 +77,7 @@ pub(super) fn review(
     let lanes = rows(&review["model_lanes"])?;
     // Metrics count the original review. The terminal decision instead sees
     // the post-reconciliation compiler input, which can add or remove rows.
-    let compiler = sources.json("review/final_compiler_input.json")?;
+    let compiler = &surface.compiler;
     let reconciliation = sources.json("review/compiler_reconciliation.json")?;
     let follow_up = sources.json("review/follow_up_evidence.json")?;
     for name in [
@@ -80,7 +122,7 @@ pub(super) fn review(
         .count();
     ensure!(
         terminal["schema"] == "ub-review.terminal_state.v1"
-            && terminal == review["terminal_state"]
+            && terminal == &review["terminal_state"]
             && terminal["status"] == gate["terminal_status"]
             && terminal["status"] == metrics["terminal_state"]
             && terminal["review_payload_status"] == metrics["review_payload_status"]
@@ -96,7 +138,8 @@ pub(super) fn review(
                 "mode",
                 "posting",
                 "run_pass",
-                "shared_context_id"
+                "shared_context_id",
+                "max_inline_comments"
             ]
             .iter()
             .all(|key| metrics[*key] == review[*key])
@@ -104,7 +147,7 @@ pub(super) fn review(
             && review["proof_receipts"] == run.proofs
             && terminal["proof_receipts"] == rows(&run.proofs)?.len()
             && metrics["inline_comments"] == rows(&review["inline_comments"])?.len()
-            && terminal["inline_comments"] == inline
+            && terminal["inline_comments"] == surface.selected.len()
             && metrics["summary_only_findings"] == rows(&review["summary_only_findings"])?.len()
             && terminal["summary_only_findings"] == summary.len()
             && terminal["substantive_summary_only_findings"] == material
@@ -295,7 +338,7 @@ impl DeliveryPolicy<'_> {
         let valid = if !permitted {
             !prepared && status == "skipped_pass_policy"
         } else if prepared {
-            status == "prepared"
+            status == "prepared" && self.metrics["model_mode"] == "auto"
         } else {
             let empty = if failed {
                 "skipped_gate_failure_artifact_only"
@@ -343,6 +386,7 @@ pub(super) fn delivery(
     sources: &mut Sources<'_>,
     identity: &RevisionIdentity,
     gate: &Value,
+    surface: &ReviewSurface<'_>,
     posted: bool,
     policy: DeliveryPolicy<'_>,
 ) -> Result<Delivery> {
@@ -357,20 +401,20 @@ pub(super) fn delivery(
     );
     let intent = sources.json(path)?;
     let posting = policy.verify_intent(gate, prepared, &intent)?;
+    let expected = surface::initial_kind(surface, policy.metrics, &intent, prepared)?;
     let snapshot = &gate["prepared_delivery"];
     ensure!(
-        snapshot["sha256"] == sources.run[path] && prepared == (snapshot["kind"] == "prepared"),
+        *snapshot == json!({"kind":expected.kind,"sha256":sources.run[path]}),
         "delivery intent mismatch"
     );
-    let initial = initial_delivery(snapshot["kind"].as_str(), posting)?;
     if !posted {
         ensure!(
             !sources.present(marker_path)?
-                && gate["delivery_result"] == snapshot["kind"]
+                && gate.get("delivery_review_sha256").is_none()
                 && gate.get("delivery_receipt_sha256").is_none(),
             "unexpected retained post"
         );
-        return Ok(initial);
+        return expected.unattempted_delivery(gate, posting);
     }
     let marker = sources.publication(marker_path)?;
     let name = &marker["receipt"]["file"];
@@ -408,11 +452,8 @@ pub(super) fn delivery(
         }
     }
     if !prepared && name == "post-result.json" {
-        ensure!(
-            receipt == intent && gate["delivery_result"] == snapshot["kind"],
-            "changed skip receipt"
-        );
-        return Ok(initial);
+        ensure!(receipt == intent, "changed skip receipt");
+        return expected.unattempted_delivery(gate, posting);
     }
     ensure!(
         receipt["repo"] == marker["repo"] && receipt["pull_number"] == marker["pull_number"],
@@ -544,6 +585,47 @@ mod tests {
     use crate::finalized_outcome::tests::identity;
 
     #[test]
+    fn review_surface_loads_real_policy_and_checks_limit_before_selection() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        std::fs::create_dir(root.join("review"))?;
+        let compiler = json!({"inline_comments":[]});
+        let terminal = json!({"status":"sufficient"});
+        for (file, value) in [
+            ("final_compiler_input", &compiler),
+            ("terminal_state", &terminal),
+        ] {
+            std::fs::write(
+                root.join(format!("review/{file}.json")),
+                serde_json::to_vec(value)?,
+            )?;
+        }
+        let body_policy = crate::ReviewBodyPolicy {
+            include_successful_lane_table: true,
+            ..Default::default()
+        };
+        let config = json!({"review_body":body_policy});
+        let plan = json!({"selectors":{"max_inline_comments":0}});
+        let metrics = json!({"max_inline_comments":0});
+        let mut sources = Sources::new(root);
+        let saved = ReviewSurface::read(&mut sources, &config, &plan, &metrics, "patch")?;
+        assert_eq!(saved.terminal, terminal);
+        assert_eq!(saved.compiler, compiler);
+        assert!(saved.selected.is_empty());
+        assert_eq!(json!(saved.body_policy), json!(body_policy));
+        assert_eq!(saved.patch, "patch");
+        for limit in [json!(1), json!(false), Value::Null] {
+            let forged = json!({"max_inline_comments":limit});
+            let result = ReviewSurface::read(&mut Sources::new(root), &config, &plan, &forged, "");
+            assert_eq!(
+                result.err().map(|error| error.to_string()).as_deref(),
+                Some("inconsistent inline limit")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn initial_delivery_distinguishes_missing_public_and_private_review() -> Result<()> {
         use crate::PostingMode;
         assert_eq!(
@@ -589,7 +671,7 @@ mod tests {
             (RunPass::Synchronize, false),
             (RunPass::PullRequestOther, false),
         ] {
-            let metrics = json!({"model_mode":"off","posting":"review","terminal_state":"artifact-only",
+            let metrics = json!({"model_mode":"auto","posting":"review","terminal_state":"needs-reviewer-attention",
                 "review_payload_status":"prepared"});
             let policy = DeliveryPolicy {
                 run_pass: pass,
@@ -615,6 +697,8 @@ mod tests {
                 ("unexpected", false, false),
             ] {
                 let mut skipped = metrics.clone();
+                skipped["model_mode"] = json!("off");
+                skipped["terminal_state"] = json!("artifact-only");
                 skipped["review_payload_status"] = json!(status);
                 let policy = DeliveryPolicy {
                     metrics: &skipped,
@@ -655,7 +739,7 @@ mod tests {
                 }
             }
         }
-        let metrics = json!({"posting":"artifact-only","review_payload_status":"prepared"});
+        let metrics = json!({"posting":"artifact-only","model_mode":"auto","review_payload_status":"prepared"});
         let artifact = DeliveryPolicy {
             run_pass: RunPass::Synchronize,
             metrics: &metrics,
@@ -673,7 +757,16 @@ mod tests {
                 .as_deref(),
             Some("posting policy mismatch")
         );
+        let mut disabled = metrics.clone();
+        disabled["model_mode"] = json!("off");
         for (policy, message) in [
+            (
+                DeliveryPolicy {
+                    metrics: &disabled,
+                    ..artifact
+                },
+                "posting policy mismatch",
+            ),
             (
                 DeliveryPolicy {
                     metrics: &Value::Null,
@@ -708,22 +801,36 @@ mod tests {
         std::fs::create_dir(root.join("review"))?;
         let id = identity(true)?;
         let path = "review/github-review-skip.json";
-        let mut gate =
-            json!({"prepared_delivery":{"kind":"not_needed"}, "delivery_result":"not_needed"});
+        let mut gate = json!({"prepared_delivery":{"kind":"not_needed"}, "delivery_result":"not_needed",
+            "code_gate_result":"pass","gate_result":"pass","delivery_attempt":"not_attempted",
+            "delivery_reason":"public_value_not_needed","publication_result":"not_needed"});
+        let terminal = json!({"status":"artifact-only","reviewer_value_present":false,"inline_comments":0,
+            "summary_only_findings":0,"substantive_summary_only_findings":0});
+        let mut surface = ReviewSurface {
+            compiler: Value::Null,
+            terminal,
+            selected: Vec::new(),
+            body_policy: Default::default(),
+            patch: "",
+        };
         let policy = DeliveryPolicy {
             run_pass: crate::RunPass::Opened,
             metrics: &json!({"model_mode":"off","posting":"artifact-only","terminal_state":"artifact-only",
+                "prepared_inline_comments":0,"github_review_comments":0,"prepared_review_body":false,
+                "github_review_body_bytes":0,"missing_or_failed_sensor_evidence":0,"missing_or_failed_model_evidence":0,
                 "review_payload_status":"skipped_empty_smoke"}),
             post_review_on: &[],
         };
         let intent = json!({"run_pass":"opened","model_mode":"off","terminal_state":"artifact-only",
+            "inline_comments":0,"summary_only_findings":0,"missing_or_failed_sensor_evidence":0,
+            "missing_or_failed_model_evidence":0,"reason":"No content.",
             "status":"skipped","schema_version":1,"github_review_json":null,"review_payload_status":"skipped_empty_smoke"});
         let raw = serde_json::to_vec(&intent)?;
         std::fs::write(root.join(path), &raw)?;
         gate["prepared_delivery"]["sha256"] = json!(crate::sha256_hex(&raw));
         let mut inputs = Sources::new(root);
         assert_eq!(
-            delivery(&mut inputs, &id, &gate, false, policy)?,
+            delivery(&mut inputs, &id, &gate, &surface, false, policy)?,
             Delivery::NotNeeded {}
         );
         assert_eq!(inputs.run[path], crate::sha256_hex(&raw));
@@ -733,6 +840,10 @@ mod tests {
         let mut unresolved = gate.clone();
         unresolved["prepared_delivery"]["kind"] = json!("unknown");
         unresolved["delivery_result"] = json!("unknown");
+        unresolved["gate_result"] = json!("not_proven");
+        unresolved["publication_result"] = json!("not_proven");
+        unresolved["delivery_reason"] = json!("post_confirmation_unavailable");
+        surface.terminal["status"] = json!("failed-to-review");
         let mut missing = intent.clone();
         missing["terminal_state"] = json!("failed-to-review");
         let raw = serde_json::to_vec(&missing)?;
@@ -746,7 +857,14 @@ mod tests {
             ..policy
         };
         assert_eq!(
-            delivery(&mut Sources::new(root), &id, &unresolved, false, private)?,
+            delivery(
+                &mut Sources::new(root),
+                &id,
+                &unresolved,
+                &surface,
+                false,
+                private
+            )?,
             Delivery::NotNeeded {}
         );
         metrics["posting"] = json!(crate::PostingMode::Review.key());
@@ -756,10 +874,18 @@ mod tests {
             ..policy
         };
         assert_eq!(
-            delivery(&mut Sources::new(root), &id, &unresolved, false, public)?,
+            delivery(
+                &mut Sources::new(root),
+                &id,
+                &unresolved,
+                &surface,
+                false,
+                public
+            )?,
             Delivery::Failed {}
         );
 
+        surface.terminal["status"] = json!("artifact-only");
         for changed in [
             json!({"run_pass":"synchronize","model_mode":"off"}),
             json!({"run_pass":"opened","model_mode":"auto"}),
@@ -771,7 +897,8 @@ mod tests {
             gate["prepared_delivery"]["sha256"] = json!(crate::sha256_hex(&bytes));
             let mut inputs = Sources::new(root);
             assert_eq!(
-                delivery(&mut inputs, &id, &gate, false, policy).map_err(|error| error.to_string()),
+                delivery(&mut inputs, &id, &gate, &surface, false, policy)
+                    .map_err(|error| error.to_string()),
                 Err(String::from(
                     "skip intent disagrees with run pass or model mode"
                 ))

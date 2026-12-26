@@ -141,7 +141,7 @@ impl<'a> Sources<'a> {
                     ))?,
             "changed diff stream or classification"
         );
-        planned.patch = String::new();
+        // Offline replay still needs these exact bytes for the selected inline anchors.
         Ok(())
     }
 

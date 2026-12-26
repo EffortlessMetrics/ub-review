@@ -1570,7 +1570,7 @@ def verify_posting_policy(config: dict, gate: dict, metrics: dict, prepared: boo
     if not permitted:
         valid = status == "skipped_pass_policy"
     elif prepared:
-        valid = status == "prepared"
+        valid = status == "prepared" and metrics.get("model_mode") == "auto"
     else:
         valid = status in ("skipped_artifact_only_body",
                            "skipped_gate_failure_artifact_only" if failed else "skipped_empty_smoke")
@@ -1581,6 +1581,145 @@ def verify_posting_policy(config: dict, gate: dict, metrics: dict, prepared: boo
                      and all(same(intent[k], metrics[k]) for k in
                              ("model_mode", "run_pass", "terminal_state", "review_payload_status")),
                      "skip_receipt_mismatch")
+
+
+def public_inline_body(text: str) -> str:
+    """Replay the compiler's filtering before ranking or charging the inline cap."""
+    if verifier_module().is_internal_review_machinery_text(text):
+        return ""
+    requests = ("please run", "you should run", "maintainer should run", "maintainer must run",
+                "run this locally", "run locally", "execute this", "execute the following",
+                "add a test by running", "confirm by running")
+    commands = ("cargo test", "cargo check", "cargo build", "cargo clippy", "npm test", "bun test", "pytest")
+    terminal = ("skipped", "declined", "deferred", "unsupported", "no proof receipt", "not executed", "unexecuted")
+
+    def contains(value, terms):
+        return any(term in value for term in terms)
+
+    lower = text.lower()
+    if not (contains(lower, commands) or (contains(lower, requests) and contains(lower, ("check", "proof")))):
+        return text.strip()
+    clauses = [part.strip() for part in re.split(r"(?<=[;\n])|(?<=[.!?])(?=\s|$)", text) if part.strip()]
+    kept = []
+    for clause in clauses:
+        lower = clause.lower()
+        if contains(lower, requests) or (contains(lower, terminal) and contains(lower, (*commands, "proof"))):
+            continue
+        kept.append(clause)
+    return text.strip() if len(clauses) == len(kept) else " ".join(kept)
+
+
+def selected_inline_comments(comments: list, limit: int) -> list:
+    require_fact(type(limit) is int and limit >= 0 and isinstance(comments, list), "invalid_inline_selection")
+
+    def order(row):
+        evidence = row["evidence"].lower()
+        rank = (5 if any(t in evidence for t in ("executed", "receipt", "focused test", "red/green", "sensor"))
+                else 3 if "source" in evidence or "diff" in evidence
+                else 2 if "thread" in evidence or "existing" in evidence else 1)
+        severity = {"blocker": 4, "high": 3, "medium": 2, "low": 1}.get(row["severity"], 0)
+        confidence = {"high": 3, "medium-high": 2, "medium": 1}.get(row["confidence"], 0)
+        return (-rank, -severity, -confidence, row["path"], row["line"], row["lane"], row["body"],
+                row["side"], row["evidence"], row.get("suggestion") is not None, row.get("suggestion"),
+                row["severity"], row["confidence"])
+
+    eligible = []
+    for row in comments:
+        require_fact(all(isinstance(row[key], str) for key in
+                         ("lane", "severity", "confidence", "evidence", "path", "side", "body"))
+                     and (row.get("suggestion") is None or isinstance(row["suggestion"], str))
+                     and type(row["line"]) is int and 0 <= row["line"] <= 0xffffffff,
+                     "invalid_inline_selection")
+        if body := public_inline_body(row["body"]):
+            eligible.append(dict(row, body=body))
+    return sorted(eligible, key=order)[:limit]
+
+
+def patch_new_path(header: str) -> str:
+    # Strip the Git transport prefix once. A real directory named b survives.
+    path = header.partition("\t")[0]
+    if path.startswith('"'):
+        if not re.fullmatch(r'"(?:[^"\\]|\\(?:[abtnvfr\\"]|[0-3][0-7]{2}))*"', path):
+            return ""
+        try:
+            path = codecs.escape_decode(path[1:-1].encode())[0].decode()
+        except UnicodeDecodeError:
+            return ""
+        if path.strip() != path or "\\" in path:
+            return ""
+    return path[2:].strip().replace("\\", "/") if path.startswith("b/") else ""
+
+
+class InlineAnchors:
+    """Keep only selected right-side anchors during the single admitted patch read."""
+
+    def __init__(self, selected: list):
+        self.wanted = {self.key(row) for row in selected}
+        self.found = {}
+        self.path, self.number = "", None
+        self.pending = []
+
+    @staticmethod
+    def key(row):
+        return row["path"].strip().replace("\\", "/"), row["line"]
+
+    def feed(self, text: str) -> None:
+        if not self.wanted:
+            return
+        parts = text.split("\n")
+        for part in parts[:-1]:
+            self.pending.append(part)
+            self.line("".join(self.pending).removesuffix("\r"))
+            self.pending.clear()
+        self.pending.append(parts[-1])
+
+    def line(self, line: str) -> None:
+        if line.startswith("diff --git "):
+            self.path, self.number = "", None
+        elif self.number is None and line.startswith("+++ "):
+            self.path = patch_new_path(line[4:])
+        elif line.startswith("@@"):
+            start = next((p.lstrip("+").split(",")[0] for p in line.split() if p.startswith("+")), "")
+            self.number = int(start) if start.isascii() and start.isdecimal() and len(start) <= 10 else None
+        elif self.path and self.number is not None:
+            key = self.path, self.number
+            if key in self.wanted and (line.startswith(" ") or line.startswith("+") and not line.startswith("+++")):
+                self.found[key] = line[1:]
+            if not (line.startswith("-") and not line.startswith("---") or line.startswith("\\")):
+                self.number = self.number + 1 if self.number < 0xffffffff else None
+
+    def projected(self, selected: list) -> list:
+        expected = []
+        for index, row in enumerate(selected):
+            anchor = self.found.get(self.key(row))
+            require_fact(anchor is not None, "unreviewed_inline_anchor")
+            comment = {k: row[k] for k in ("path", "line", "side", "body")}
+            # A rejected edit leaves its finding intact. Preserve indentation.
+            suggestion = (row.get("suggestion") or "").rstrip()
+            if suggestion and suggestion.strip() != anchor.strip() and (
+                    not anchor.strip() or suggestion[:len(suggestion) - len(suggestion.lstrip())] ==
+                    anchor[:len(anchor) - len(anchor.lstrip())]):
+                try:
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        verifier_module().require_github_suggestion(suggestion, index)
+                    comment["suggestion"] = suggestion
+                except SystemExit:
+                    pass
+            expected.append(comment)
+        return expected
+
+
+def verify_prepared_metrics(metrics: dict, prepared: bool, intent: dict) -> None:
+    # Use the postable surface, not the initial findings or artifact text.
+    # A private preparation has the same byte and comment accounting.
+    body = intent.get("body") if prepared else ""
+    comments = intent.get("comments") if prepared else []
+    require_fact(isinstance(body, str) and isinstance(comments, list)
+                 and (not prepared or bool(comments or body.strip())), "invalid_prepared_surface")
+    expected = {"prepared_inline_comments": len(comments), "github_review_comments": len(comments),
+                "prepared_review_body": bool(body.strip()), "github_review_body_bytes": len(body.encode("utf-8"))}
+    require_fact(all(same(value, metrics.get(key)) for key, value in expected.items()),
+                 "prepared_metrics_mismatch")
 
 
 def verify_completed_run(packet: Packet, resolved: dict) -> dict | None:
@@ -1640,6 +1779,10 @@ class Finalization:
             require_fact(same(terminal, {"status": self.metrics["terminal_state"],
                                          "review_payload_status": self.metrics["review_payload_status"]}),
                          "run_event_mismatch")
+        self.compiler = self.data("review/final_compiler_input.json")
+        self.limit = self.resolved["selectors"]["max_inline_comments"]
+        self.selected = selected_inline_comments(self.compiler["inline_comments"], self.limit)
+        self.anchors = InlineAnchors(self.selected if self.gate["prepared_delivery"]["kind"] == "prepared" else [])
         self.run_pass = verify_run_pass(self.resolved, self.metrics)
         self.run_policy = verify_run_policy(self.resolved, self.metrics, self.config)
         dry = self.resolved["dry_run"]
@@ -1736,7 +1879,7 @@ class Finalization:
         packet.sources[name] = {"path": name, "bytes": size, "sha256": sha.hexdigest()}
         packet.coverage[name] = "read"
 
-    def diff_identity(self, files: list[str], expected: str) -> tuple[dict, str, dict]:
+    def diff_identity(self, files: list[str], expected: str, anchors: InlineAnchors | None = None) -> tuple[dict, str, dict]:
         # Verify the actual patch and reproduce the exact pretty-printed
         # DiffContext stream, including multi-byte characters across chunks.
         prefix = {"base": self.plan["base"], "head": self.plan["head"], "changed_files": files, "patch": ""}
@@ -1747,12 +1890,17 @@ class Finalization:
         tail, native = b"", False
         for data in self.diff_chunks("input/diff.patch"):
             sha.update(data)
-            context.update(json.dumps(decoder.decode(data), ensure_ascii=False)[1:-1].encode())
+            decoded = decoder.decode(data)
+            if anchors is not None:
+                anchors.feed(decoded)
+            context.update(json.dumps(decoded, ensure_ascii=False)[1:-1].encode())
             if not native:
                 text = tail + data.lower()
                 native = any(token.encode() in text for token in RISK_TOKENS)
                 tail = text[-overlap:]
         decoder.decode(b"", final=True)
+        if anchors is not None:
+            anchors.feed("\n")
         require_fact(expected == sha.hexdigest(), "stale_diff_inputs")
         flags, category, mix = diff_scope(files, native)
         suffix = json.dumps({"flags": flags, "diff_class": category}, indent=2).encode()
@@ -1774,7 +1922,7 @@ class Finalization:
                          b"ub-review.revision-identity.changed-paths.v1\0" + changed).hexdigest(), "stale_diff_inputs")
         self.publication_head = fields["head"].split()[0]
         self.base = fields["base"].split()[0]
-        flags, category, mix = self.diff_identity(files, fields["diff"])
+        flags, category, mix = self.diff_identity(files, fields["diff"], self.anchors)
         require_fact(same(self.metrics["diff_flags"], flags) and self.plan["diff_class"] == category
                      and all(same(self.plan[key], self.resolved[key]) for key in
                              ("base", "head", "sensors", "lanes", "diff_class", "language_mix"))
@@ -2123,7 +2271,7 @@ class Finalization:
         # Metrics mirror the initial review. The terminal decision sees the
         # reconciled final compiler input, including any follow-up evidence.
         compiler_path = "review/final_compiler_input.json"
-        compiler = self.data(compiler_path)
+        compiler = self.compiler
         follow_up = self.data("review/follow_up_evidence.json")
         reconciliation = self.data("review/compiler_reconciliation.json")
         require_fact(follow_up["schema"] == "ub-review.follow_up_evidence.v1"
@@ -2147,7 +2295,9 @@ class Finalization:
                      and all(report[k] == metrics[k] for k in ("mode", "posting", "model_mode", "run_pass", "shared_context_id"))
                      and same(report["proof_requests"], self.requests) and same(report["proof_receipts"], self.proofs)
                      and same(state["proof_receipts"], len(self.proofs))
-                     and same(state["inline_comments"], inline) and same(metrics["inline_comments"], len(report["inline_comments"]))
+                     and same(state["inline_comments"], len(self.selected))
+                     and same(self.limit, metrics["max_inline_comments"]) and same(self.limit, report["max_inline_comments"])
+                     and same(metrics["inline_comments"], len(report["inline_comments"]))
                      and same(state["summary_only_findings"], len(summaries))
                      and same(metrics["summary_only_findings"], len(report["summary_only_findings"]))
                      and same(state["evidence_gaps"], len(issues) + len(sensors))
@@ -2184,6 +2334,14 @@ class Finalization:
         path = "review/github-review.json" if prepared else "review/github-review-skip.json"
         intent = self.data(path)
         verify_posting_policy(self.config, self.gate, self.metrics, prepared, intent)
+        verify_prepared_metrics(self.metrics, prepared, intent)
+        if prepared:
+            require_fact(set(intent) == {"event", "body", "comments"} and
+                         same(intent["comments"], self.anchors.projected(self.selected)), "invalid_prepared_comments")
+            capture_validation(self.packet, path, lambda: verifier_module().require_prepared_review(
+                intent, self.packet.root / path, self.limit,
+                self.config["review_body"]["summary_only_body"] != "suppress"),
+                "invalid_prepared_surface")
         require_fact(state in ("unknown", "failed", "confirmed", "not_needed", "prepared")
                      and self.gate["delivery_result"] == state, "unresolved_current_delivery")
         require_fact(self.run_sources[path] == self.gate["prepared_delivery"]["sha256"], "changed_intent")

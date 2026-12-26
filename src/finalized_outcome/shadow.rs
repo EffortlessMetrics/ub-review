@@ -397,13 +397,21 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
             "object-only run claimed CI execution"
         );
     }
-    let review = projections::review(&mut sources, &gate, &metrics, &run)?;
+    // The live run already holds the admitted patch. Offline replay loaded it
+    // while verifying diff_streams. Do not reopen an unbound path for delivery.
+    let patch = seal
+        .as_ref()
+        .map_or(&diff.patch, |current| &current.diff.patch);
+    let surface =
+        projections::ReviewSurface::read(&mut sources, &config, &resolved, &metrics, patch)?;
+    let review = projections::review(&mut sources, &gate, &metrics, &surface, &run)?;
     let post_review_on: Vec<String> =
         serde_json::from_value(config["gate"]["post_review_on"].clone())?;
     let delivery = projections::delivery(
         &mut sources,
         &identity,
         &gate,
+        &surface,
         posted,
         projections::DeliveryPolicy {
             run_pass,

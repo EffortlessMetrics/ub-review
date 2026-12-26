@@ -853,6 +853,15 @@ pub(crate) fn right_side_diff_lines(patch: &str) -> BTreeSet<(String, u32)> {
 /// anchor's own text is the only evidence available before posting that a
 /// proposed edit actually applies where it is anchored.
 pub(crate) fn right_side_diff_line_text(patch: &str) -> BTreeMap<(String, u32), String> {
+    right_side_diff_line_text_matching(patch, |_, _| true)
+}
+
+/// Use the same path and hunk semantics for targeted replay without retaining
+/// an index entry for every unrelated line of a large patch.
+pub(crate) fn right_side_diff_line_text_matching(
+    patch: &str,
+    keep: impl Fn(&str, u32) -> bool,
+) -> BTreeMap<(String, u32), String> {
     let mut lines = BTreeMap::new();
     let mut current_path = String::new();
     let mut new_line: Option<u32> = None;
@@ -881,10 +890,10 @@ pub(crate) fn right_side_diff_line_text(patch: &str) -> BTreeMap<(String, u32), 
         if is_right_line {
             // The leading marker is one ASCII byte, so byte index 1 is always
             // a char boundary; the rest is the file's own line text.
-            lines.insert(
-                (current_path.clone(), line_no),
-                line.get(1..).unwrap_or_default().to_owned(),
-            );
+            if keep(&current_path, line_no) {
+                let text = line.get(1..).unwrap_or_default();
+                lines.insert((current_path.clone(), line_no), text.to_owned());
+            }
             new_line = line_no.checked_add(1);
         } else if line.starts_with('-') && !line.starts_with("---") {
             new_line = Some(line_no);
