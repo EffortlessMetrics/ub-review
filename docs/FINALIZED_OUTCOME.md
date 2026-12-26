@@ -73,6 +73,12 @@ ordinary projection report can show `historical_replay_only` in
 
 The run resolves its pass once. The completed start event, plan, selectors,
 review, metrics and any skip receipt must agree on the canonical label.
+The terminal event in that same attempt records the payload decision. A
+review pass excluded by `gate.post_review_on` must record
+`skipped_pass_policy` even if the compatibility gate failed. Manual review
+is explicit, catch-all pull requests cannot post, and artifact-only runs
+may still prepare a private payload. A preparation mismatch produces
+`posting_policy_mismatch`.
 A different selector or metrics label produces `run_pass_mismatch`.
 Duplicate JSON names, including escaped aliases in nested objects, make
 the evidence ambiguous even when a manifest records the edited bytes.

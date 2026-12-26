@@ -1557,10 +1557,16 @@ class Projections(unittest.TestCase):
 
         def verify(rows):
             (self.root / "events.ndjson").write_bytes(b"".join(map(subject.canonical, rows)))
-            subject.verify_completed_run(subject.Packet(self.root), dict(payload, profile_name="gh-runner"))
+            return subject.verify_completed_run(subject.Packet(self.root), dict(payload, profile_name="gh-runner"))
 
-        verify([older, finish, start, {"kind": "task_recorded"}, finish])
-        verify([older, start, finish])
+        terminal = {"kind": "terminal_state", "payload": {"status": "artifact-only",
+                    "review_payload_status": "skipped_pass_policy"}}
+        self.assertEqual(verify([older, finish, start, terminal, {"kind": "task_recorded"}, finish]), terminal["payload"])
+        self.assertIsNone(verify([older, terminal, start, finish]))
+        for rows in [[terminal, start, finish], [start, terminal, terminal, finish],
+                     [start, finish, terminal], [start, dict(terminal, payload=[]), finish]]:
+            with self.subTest(rows=rows), self.assertRaisesRegex(subject.FinalizationError, "run_event_mismatch"):
+                verify(rows)
         for rows in [[], [finish], [start], [start, finish, start], [start, finish, finish],
                      [start, finish, older, finish], [start, finish, {"kind": "run_started"}, finish],
                      [dict(start, payload=dict(payload, dry_run=0)), finish],
@@ -1601,6 +1607,37 @@ class Projections(unittest.TestCase):
         for value in ["auto", "", "plan-default", "pull-request_other"]:
             with self.assertRaisesRegex(subject.FinalizationError, "wrong_action_pass"):
                 subject.expected_run_pass(value, "", "")
+
+    def test_posting_permission_checks_the_actual_payload_outcome(self):
+        config = {"gate": {"post_review_on": ["opened", "pull_request_other"]}}
+        for mode, label, allowed in [("review", "opened", True), ("review", "synchronize", False),
+                                     ("review", "pull_request_other", False), ("review", "manual", True),
+                                     ("artifact-only", "synchronize", True)]:
+            for conclusion in ("pass", "inconclusive", "fail"):
+                gate = dict(conclusion=conclusion)
+                for status in ["prepared", "skipped_pass_policy", "skipped_empty_smoke", "skipped_artifact_only_body",
+                               "skipped_gate_failure_artifact_only", "future"]:
+                    metrics = dict(posting=mode, run_pass=label, terminal_state="artifact-only", model_mode="off",
+                                   review_payload_status=status)
+                    skip = dict(metrics, status="skipped", schema_version=1, github_review_json=None)
+                    valid = ({"prepared", "skipped_artifact_only_body", "skipped_empty_smoke" if conclusion == "pass"
+                              else "skipped_gate_failure_artifact_only"} if allowed else {"skipped_pass_policy"})
+                    prepared = status == "prepared"
+                    args = (config, gate, metrics, prepared)
+                    with self.subTest(label=label, mode=mode, status=status, conclusion=conclusion):
+                        if status in valid:
+                            subject.verify_posting_policy(*args, {} if prepared else skip)
+                            if not prepared:
+                                for key, value in [("model_mode", "auto"), ("terminal_state", "published"),
+                                                   ("status", "posted"), ("review_payload_status", "prepared"),
+                                                   ("schema_version", True), ("github_review_json", "stale")]:
+                                    with self.assertRaisesRegex(subject.FinalizationError, "skip_receipt_mismatch"):
+                                        subject.verify_posting_policy(*args, dict(skip, **{key: value}))
+                        else:
+                            with self.assertRaisesRegex(subject.FinalizationError, "posting_policy_mismatch"):
+                                subject.verify_posting_policy(*args, skip)
+                        with self.assertRaisesRegex(subject.FinalizationError, "posting_policy_mismatch"):
+                            subject.verify_posting_policy(config, gate, metrics, not prepared, skip)
 
     def test_run_policy_requires_exact_tokens_and_effective_preset(self):
         for preset, mode, forward in [(None, "intelligent-ci", True), ("gate", "intelligent-ci", False),
@@ -1772,6 +1809,12 @@ def negative_proofs(root: Path, report: dict, foreign: dict) -> list[dict]:
         version = dict(subject.strict_json(originals[manifest]), outcome_sha256=sha(data))
         reject(key, token, {outcome: data, manifest: subject.canonical(version)})
     stream = list(map(subject.strict_json, originals["events.ndjson"].splitlines()))
+    decision = next(i for i in reversed(range(len(stream))) if stream[i]["kind"] == "terminal_state")
+    for label, replacement in [("missing_terminal_event", []), ("wrong_terminal_event",
+                                [dict(stream[decision], payload=dict(stream[decision]["payload"],
+                                 review_payload_status="prepared"))])]:
+        rows = stream[:decision] + replacement + stream[decision + 1:]
+        reject(label, "run_event_mismatch", {"events.ndjson": b"".join(map(subject.canonical, rows))})
     latest = next(row["payload"] for row in reversed(stream) if row["kind"] == "run_started")
     latest["dry_run"] = not latest["dry_run"]
     reject("wrong_execution_mode", "run_event_mismatch",

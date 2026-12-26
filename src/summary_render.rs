@@ -93,6 +93,9 @@ pub(crate) struct SummaryRun {
     // Older event records can still delimit a legacy summary.
     #[serde(default, deserialize_with = "present_policy_digest")]
     pub(crate) run_policy_sha256: Option<String>,
+    // Only an actual event between start and finish can supply this.
+    #[serde(skip)]
+    terminal: Option<serde_json::Value>,
     base: Option<String>,
     head: Option<String>,
     profile: Option<String>,
@@ -107,8 +110,19 @@ where
 }
 
 impl SummaryRun {
-    pub(crate) fn describes(&self, resolved: &serde_json::Value, policy: Option<&str>) -> bool {
+    pub(crate) fn describes(
+        &self,
+        resolved: &serde_json::Value,
+        policy: Option<&str>,
+        metrics: &serde_json::Value,
+    ) -> bool {
         self.run_policy_sha256.as_deref() == policy
+            && (policy.is_none()
+                || self.terminal
+                    == Some(serde_json::json!({
+                        "status": metrics["terminal_state"],
+                        "review_payload_status": metrics["review_payload_status"],
+                    })))
             && resolved["dry_run"] == self.dry_run
             && resolved["run_pass"] == self.run_pass
             && self
@@ -132,6 +146,9 @@ enum Boundary {
     RunStarted {
         payload: SummaryRun,
     },
+    TerminalState {
+        payload: serde_json::Value,
+    },
     RunFinished,
     #[serde(other)]
     Other,
@@ -144,8 +161,8 @@ fn run_event(index: usize, line: &[u8]) -> Result<Boundary> {
     let event = receipt_json::decode(line)?;
     let kind = event["kind"].as_str().context("missing event kind")?;
     // Derived struct visitors also accept arrays of positional fields.
-    if matches!(kind, "run_started") {
-        anyhow::ensure!(event["payload"].is_object(), "expected run_started object");
+    if matches!(kind, "run_started" | "terminal_state") {
+        anyhow::ensure!(event["payload"].is_object(), "expected {kind} object");
     }
     Ok(serde_json::from_value(event)?)
 }
@@ -167,6 +184,15 @@ pub(crate) fn latest_completed_summary_run(out: &Path) -> Result<SummaryRun> {
             Boundary::RunStarted { payload } => {
                 active = Some(payload);
                 finished = None;
+            }
+            Boundary::TerminalState { payload } => {
+                let run = active
+                    .as_mut()
+                    .context("terminal_state without run_started")?;
+                anyhow::ensure!(
+                    run.terminal.replace(payload).is_none(),
+                    "duplicate terminal_state"
+                );
             }
             Boundary::RunFinished => {
                 finished = Some(active.take().context("run_finished without run_started")?);
@@ -1578,6 +1604,79 @@ mod tests {
                     .map(|e| e.to_string())
                     .as_deref(),
                 Some(expected)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_state_is_single_and_bound_to_the_chosen_attempt() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let out = temp.path();
+        let stream = out.join("events.ndjson");
+        let start = r#"{"kind":"run_started","payload":{"run_pass":"opened","dry_run":false,"run_policy_sha256":"pin","base":"B","head":"H","profile":"dev"}}"#;
+        let terminal = r#"{"kind":"terminal_state","payload":{"status":"artifact-only","review_payload_status":"skipped_empty_smoke"}}"#;
+        let end = r#"{"kind":"run_finished"}"#;
+        let resolved = serde_json::json!({"run_pass":"opened","dry_run":false,"base":"B","head":"H","profile_name":"dev"});
+        let metrics = serde_json::json!({"terminal_state":"artifact-only","review_payload_status":"skipped_empty_smoke"});
+        let payload = serde_json::json!({"status":"artifact-only","review_payload_status":"skipped_empty_smoke"});
+        assert_eq!(
+            run_event(1, terminal.as_bytes())?,
+            Boundary::TerminalState {
+                payload: payload.clone()
+            }
+        );
+        fs::write(
+            &stream,
+            format!("{start}\n{terminal}\n{start}\n{terminal}\n{end}"),
+        )?;
+        let latest = latest_completed_summary_run(out)?;
+        assert_eq!(latest.terminal, Some(payload));
+        assert!(latest.describes(&resolved, Some("pin"), &metrics));
+        for (key, replacement) in [
+            ("terminal_state", "sufficient"),
+            ("review_payload_status", "skipped_pass_policy"),
+        ] {
+            let mut changed = metrics.clone();
+            changed[key] = serde_json::json!(replacement);
+            assert!(!latest.describes(&resolved, Some("pin"), &changed));
+        }
+        for stream_data in [
+            format!("{start}\n{terminal}\n{end}\n{start}\n{end}"),
+            format!("{start}\n{terminal}\n{start}\n{end}"),
+        ] {
+            fs::write(&stream, stream_data)?;
+            let last = latest_completed_summary_run(out)?;
+            assert_eq!(last.terminal, None);
+            assert!(!last.describes(&resolved, Some("pin"), &metrics));
+        }
+        let malformed =
+            r#"{"kind":"terminal_state","payload":["artifact-only","skipped_empty_smoke"]}"#;
+        for (stream_data, reason) in [
+            (
+                format!("{start}\n{terminal}\n{terminal}\n{end}"),
+                "duplicate terminal_state",
+            ),
+            (
+                format!("{terminal}\n{start}\n{end}"),
+                "terminal_state without run_started",
+            ),
+            (
+                format!("{start}\n{end}\n{terminal}"),
+                "terminal_state without run_started",
+            ),
+            (
+                format!("{start}\n{malformed}\n{start}\n{terminal}\n{end}"),
+                "expected terminal_state object",
+            ),
+        ] {
+            fs::write(&stream, stream_data)?;
+            assert_eq!(
+                latest_completed_summary_run(out)
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some(reason)
             );
         }
         Ok(())

@@ -23,6 +23,7 @@ pub(crate) fn build_github_review_skip_receipt(
     args: &RunArgs,
     review: &ReviewArtifacts,
     summary_only_body: SummaryOnlyBodyPolicy,
+    gate_conclusion: &str,
 ) -> GitHubReviewSkipReceipt {
     // The receipt reason must name the skip cause, not restate the terminal
     // state: a pass excluded by the profile's posting policy says so directly
@@ -31,10 +32,14 @@ pub(crate) fn build_github_review_skip_receipt(
     // [review_body].summary_only_body value and the finding counts it ruled
     // on.
     let reason = if review.terminal_state.review_payload_status == "skipped_pass_policy" {
-        format!(
-            "pass `{}` is not in [gate].post_review_on; the profile keeps this pass artifact-only.",
-            review.run_pass
-        )
+        if matches!(args.run_pass, RunPass::PullRequestOther) {
+            "This pull request event has no eligible posting action. Its review remains in the artifacts.".to_owned()
+        } else {
+            format!(
+                "pass `{}` is not in [gate].post_review_on. The profile keeps this pass artifact-only.",
+                review.run_pass
+            )
+        }
     } else if review.terminal_state.review_payload_status == "skipped_artifact_only_body" {
         format!(
             "summary_only_body = `{}` withheld the PR-facing body as no-value boilerplate: {} summary-only findings, {} substantive; diagnostics remain in artifacts.",
@@ -43,8 +48,9 @@ pub(crate) fn build_github_review_skip_receipt(
             review.terminal_state.substantive_summary_only_findings
         )
     } else if review.terminal_state.review_payload_status == "skipped_gate_failure_artifact_only" {
-        "the gate concluded `fail` and no reviewer-postable content was prepared; blocking reasons are receipted in review/gate_outcome.json."
-            .to_owned()
+        format!(
+            "The compatibility gate concluded `{gate_conclusion}` without a reviewer-facing payload. See review/gate_outcome.json for the reasons."
+        )
     } else {
         review.terminal_state.reason.clone()
     };

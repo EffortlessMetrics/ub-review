@@ -83,6 +83,7 @@ pub(super) fn review(
             && terminal == review["terminal_state"]
             && terminal["status"] == gate["terminal_status"]
             && terminal["status"] == metrics["terminal_state"]
+            && terminal["review_payload_status"] == metrics["review_payload_status"]
             && terminal["model_mode"] == review["model_mode"]
             && terminal["diff_class"] == run.plan["diff_class"]
             && graph["schema"] == "ub-review.claim_graph.v1"
@@ -266,8 +267,76 @@ const TRANSPORT: &[&str] = &[
 #[derive(Clone, Copy)]
 pub(super) struct DeliveryPolicy<'a> {
     pub(super) run_pass: crate::RunPass,
-    pub(super) model_mode: &'a Value,
-    pub(super) artifact_only: bool,
+    pub(super) metrics: &'a Value,
+    pub(super) post_review_on: &'a [String],
+}
+
+impl DeliveryPolicy<'_> {
+    fn verify_intent(
+        &self,
+        gate: &Value,
+        prepared: bool,
+        intent: &Value,
+    ) -> Result<crate::PostingMode> {
+        use clap::ValueEnum;
+        let mode = self.metrics["posting"].as_str().unwrap_or_default();
+        let posting = crate::PostingMode::from_str(mode, false)
+            .map_err(|_| anyhow::anyhow!("unknown posting mode"))?;
+        ensure!(
+            self.post_review_on.iter().all(|action| !action.is_empty()),
+            "empty posting action"
+        );
+        let permitted =
+            crate::pass_policy_permits_review_post(posting, self.run_pass, self.post_review_on);
+        let status = &self.metrics["review_payload_status"];
+        let failed = matches!(gate["conclusion"].as_str(), Some("fail" | "inconclusive"));
+        // The compiler applies the pass filter first. A quiet, excluded
+        // run never reaches the empty-body or compatibility-gate checks.
+        let valid = if !permitted {
+            !prepared && status == "skipped_pass_policy"
+        } else if prepared {
+            status == "prepared"
+        } else {
+            let empty = if failed {
+                "skipped_gate_failure_artifact_only"
+            } else {
+                "skipped_empty_smoke"
+            };
+            status == "skipped_artifact_only_body" || status == empty
+        };
+        ensure!(valid, "posting policy mismatch");
+        if !prepared {
+            ensure!(
+                intent["run_pass"] == self.run_pass.key()
+                    && intent["model_mode"] == self.metrics["model_mode"],
+                "skip intent disagrees with run pass or model mode"
+            );
+            ensure!(
+                intent["review_payload_status"] == *status
+                    && intent["terminal_state"] == self.metrics["terminal_state"]
+                    && intent["status"] == "skipped"
+                    && intent["schema_version"] == 1
+                    && intent.get("github_review_json") == Some(&Value::Null),
+                "skip intent disagrees with terminal state"
+            );
+        }
+        Ok(posting)
+    }
+}
+
+fn initial_delivery(kind: Option<&str>, posting: crate::PostingMode) -> Result<Delivery> {
+    use crate::PostingMode;
+    // Keep a failed artifact-only investigation on its own plane.
+    let private = matches!(posting, PostingMode::ArtifactOnly);
+    if matches!(kind, Some("not_needed")) || (matches!(kind, Some("unknown")) && private) {
+        Ok(Delivery::NotNeeded {})
+    } else if matches!(kind, Some("prepared")) {
+        Ok(Delivery::Prepared {})
+    } else if matches!(kind, Some("failed" | "unknown")) {
+        Ok(Delivery::Failed {})
+    } else {
+        Err(anyhow::anyhow!("invalid initial delivery"))
+    }
 }
 
 pub(super) fn delivery(
@@ -287,27 +356,13 @@ pub(super) fn delivery(
         "ambiguous delivery intent"
     );
     let intent = sources.json(path)?;
-    if !prepared {
-        ensure!(
-            intent["run_pass"] == policy.run_pass.key()
-                && &intent["model_mode"] == policy.model_mode,
-            "skip intent disagrees with run pass or model mode"
-        );
-    }
+    let posting = policy.verify_intent(gate, prepared, &intent)?;
     let snapshot = &gate["prepared_delivery"];
     ensure!(
         snapshot["sha256"] == sources.run[path] && prepared == (snapshot["kind"] == "prepared"),
         "delivery intent mismatch"
     );
-    let initial = match snapshot["kind"].as_str() {
-        Some("not_needed") => Delivery::NotNeeded {},
-        Some("prepared") => Delivery::Prepared {},
-        // A failed investigator with no artifact-only payload never attempted
-        // publication. Keep the investigation failure on its own plane.
-        Some("unknown") if policy.artifact_only => Delivery::NotNeeded {},
-        Some("failed" | "unknown") => Delivery::Failed {},
-        _ => anyhow::bail!("invalid initial delivery"),
-    };
+    let initial = initial_delivery(snapshot["kind"].as_str(), posting)?;
     if !posted {
         ensure!(
             !sources.present(marker_path)?
@@ -489,6 +544,164 @@ mod tests {
     use crate::finalized_outcome::tests::identity;
 
     #[test]
+    fn initial_delivery_distinguishes_missing_public_and_private_review() -> Result<()> {
+        use crate::PostingMode;
+        assert_eq!(
+            initial_delivery(Some("unknown"), PostingMode::ArtifactOnly)?,
+            Delivery::NotNeeded {}
+        );
+        assert_eq!(
+            initial_delivery(Some("unknown"), PostingMode::Review)?,
+            Delivery::Failed {}
+        );
+        for posting in [PostingMode::ArtifactOnly, PostingMode::Review] {
+            for (kind, expected) in [
+                (Some("not_needed"), Delivery::NotNeeded {}),
+                (Some("prepared"), Delivery::Prepared {}),
+                (Some("failed"), Delivery::Failed {}),
+            ] {
+                assert_eq!(
+                    initial_delivery(kind, posting)?,
+                    expected,
+                    "{kind:?} {posting:?}"
+                );
+            }
+            for kind in [None, Some("confirmed"), Some("posted")] {
+                assert_eq!(
+                    initial_delivery(kind, posting).map_err(|e| e.to_string()),
+                    Err(String::from("invalid initial delivery"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn posting_permission_and_gate_status_constrain_both_intent_kinds() -> Result<()> {
+        use crate::RunPass;
+        let actions = ["opened".to_owned(), "pull_request_other".to_owned()];
+        let passing = json!({"conclusion":"pass"});
+        let failing = json!({"conclusion":"fail"});
+        let unknown = json!({"conclusion":"inconclusive"});
+        for (pass, allowed) in [
+            (RunPass::Opened, true),
+            (RunPass::Manual, true),
+            (RunPass::Synchronize, false),
+            (RunPass::PullRequestOther, false),
+        ] {
+            let metrics = json!({"model_mode":"off","posting":"review","terminal_state":"artifact-only",
+                "review_payload_status":"prepared"});
+            let policy = DeliveryPolicy {
+                run_pass: pass,
+                metrics: &metrics,
+                post_review_on: &actions,
+            };
+            assert_eq!(
+                policy.verify_intent(&passing, true, &Value::Null).is_ok(),
+                allowed
+            );
+            if allowed {
+                assert_eq!(
+                    policy.verify_intent(&passing, true, &Value::Null)?.key(),
+                    "review"
+                );
+            }
+            assert!(policy.verify_intent(&passing, false, &Value::Null).is_err());
+            for (status, normal, failed) in [
+                ("skipped_pass_policy", !allowed, !allowed),
+                ("skipped_empty_smoke", allowed, false),
+                ("skipped_gate_failure_artifact_only", false, allowed),
+                ("skipped_artifact_only_body", allowed, allowed),
+                ("unexpected", false, false),
+            ] {
+                let mut skipped = metrics.clone();
+                skipped["review_payload_status"] = json!(status);
+                let policy = DeliveryPolicy {
+                    metrics: &skipped,
+                    ..policy
+                };
+                let intent = json!({"run_pass":pass.key(),"model_mode":"off","terminal_state":"artifact-only",
+                    "status":"skipped","schema_version":1,"github_review_json":null,"review_payload_status":status});
+                assert_eq!(
+                    policy.verify_intent(&passing, false, &intent).is_ok(),
+                    normal,
+                    "{pass:?} {status}"
+                );
+                for gate in [&failing, &unknown] {
+                    assert_eq!(
+                        policy.verify_intent(gate, false, &intent).is_ok(),
+                        failed,
+                        "{pass:?} {status}"
+                    );
+                }
+                assert!(policy.verify_intent(&passing, true, &intent).is_err());
+                if normal {
+                    for (key, value) in [
+                        ("status", json!("posted")),
+                        ("github_review_json", json!("payload")),
+                        ("schema_version", json!(true)),
+                        ("review_payload_status", json!("prepared")),
+                        ("terminal_state", json!("sufficient")),
+                        ("model_mode", json!("auto")),
+                        ("run_pass", json!("other")),
+                    ] {
+                        let mut changed = intent.clone();
+                        changed[key] = value;
+                        assert!(
+                            policy.verify_intent(&passing, false, &changed).is_err(),
+                            "{key}"
+                        );
+                    }
+                }
+            }
+        }
+        let metrics = json!({"posting":"artifact-only","review_payload_status":"prepared"});
+        let artifact = DeliveryPolicy {
+            run_pass: RunPass::Synchronize,
+            metrics: &metrics,
+            post_review_on: &[],
+        };
+        assert_eq!(
+            artifact.verify_intent(&passing, true, &Value::Null)?.key(),
+            "artifact-only"
+        );
+        assert_eq!(
+            artifact
+                .verify_intent(&passing, false, &Value::Null)
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("posting policy mismatch")
+        );
+        for (policy, message) in [
+            (
+                DeliveryPolicy {
+                    metrics: &Value::Null,
+                    ..artifact
+                },
+                "unknown posting mode",
+            ),
+            (
+                DeliveryPolicy {
+                    post_review_on: &[String::new()],
+                    ..artifact
+                },
+                "empty posting action",
+            ),
+        ] {
+            assert_eq!(
+                policy
+                    .verify_intent(&passing, true, &Value::Null)
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some(message)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn delivery_joins_the_actual_skip_pass_and_model_mode_even_after_rehashing() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
@@ -499,10 +712,13 @@ mod tests {
             json!({"prepared_delivery":{"kind":"not_needed"}, "delivery_result":"not_needed"});
         let policy = DeliveryPolicy {
             run_pass: crate::RunPass::Opened,
-            model_mode: &json!("off"),
-            artifact_only: true,
+            metrics: &json!({"model_mode":"off","posting":"artifact-only","terminal_state":"artifact-only",
+                "review_payload_status":"skipped_empty_smoke"}),
+            post_review_on: &[],
         };
-        let raw = serde_json::to_vec(&json!({"run_pass":"opened","model_mode":"off"}))?;
+        let intent = json!({"run_pass":"opened","model_mode":"off","terminal_state":"artifact-only",
+            "status":"skipped","schema_version":1,"github_review_json":null,"review_payload_status":"skipped_empty_smoke"});
+        let raw = serde_json::to_vec(&intent)?;
         std::fs::write(root.join(path), &raw)?;
         gate["prepared_delivery"]["sha256"] = json!(crate::sha256_hex(&raw));
         let mut inputs = Sources::new(root);
@@ -511,6 +727,38 @@ mod tests {
             Delivery::NotNeeded {}
         );
         assert_eq!(inputs.run[path], crate::sha256_hex(&raw));
+
+        // An unavailable investigator has no public delivery obligation
+        // in artifact-only mode. The same missing public review stays failed.
+        let mut unresolved = gate.clone();
+        unresolved["prepared_delivery"]["kind"] = json!("unknown");
+        unresolved["delivery_result"] = json!("unknown");
+        let mut missing = intent.clone();
+        missing["terminal_state"] = json!("failed-to-review");
+        let raw = serde_json::to_vec(&missing)?;
+        std::fs::write(root.join(path), &raw)?;
+        unresolved["prepared_delivery"]["sha256"] = json!(crate::sha256_hex(&raw));
+        let mut metrics = policy.metrics.clone();
+        metrics["terminal_state"] = json!("failed-to-review");
+        metrics["posting"] = json!(crate::PostingMode::ArtifactOnly.key());
+        let private = DeliveryPolicy {
+            metrics: &metrics,
+            ..policy
+        };
+        assert_eq!(
+            delivery(&mut Sources::new(root), &id, &unresolved, false, private)?,
+            Delivery::NotNeeded {}
+        );
+        metrics["posting"] = json!(crate::PostingMode::Review.key());
+        let public = DeliveryPolicy {
+            metrics: &metrics,
+            post_review_on: &["opened".to_owned()],
+            ..policy
+        };
+        assert_eq!(
+            delivery(&mut Sources::new(root), &id, &unresolved, false, public)?,
+            Delivery::Failed {}
+        );
 
         for changed in [
             json!({"run_pass":"synchronize","model_mode":"off"}),

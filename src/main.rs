@@ -6415,7 +6415,12 @@ fn write_review_artifacts(
         serde_json::to_vec_pretty(&review.terminal_state)?,
     )?;
     let skip = (!should_prepare_github_review).then(|| {
-        build_github_review_skip_receipt(args, &review, config.review_body.summary_only_body)
+        build_github_review_skip_receipt(
+            args,
+            &review,
+            config.review_body.summary_only_body,
+            &gate_outcome.conclusion,
+        )
     });
     gate_outcome.prepared_delivery = Some(gate::PreparedDelivery {
         kind: gate_outcome.delivery_result,
@@ -19754,9 +19759,9 @@ index 1111111..2222222 100644
             );
         }
         let reason = skip["reason"].as_str().unwrap_or_default();
-        assert!(
-            reason.contains("gate") && reason.contains("review/gate_outcome.json"),
-            "skip reason must name the gate and receipt: {reason}"
+        assert_eq!(
+            reason,
+            "The compatibility gate concluded `inconclusive` without a reviewer-facing payload. See review/gate_outcome.json for the reasons."
         );
         let summary = render_summary(&out, &plan, &diff)?;
         assert!(
@@ -19883,6 +19888,7 @@ index 1111111..2222222 100644
             &args,
             &review,
             SummaryOnlyBodyPolicy::PostSubstantive,
+            "pass",
         );
         assert_eq!(receipt.review_payload_status, "skipped_artifact_only_body");
         assert_eq!(receipt.summary_only_findings, 10);
@@ -19892,6 +19898,24 @@ index 1111111..2222222 100644
         );
 
         let mut suppress_review = review;
+        suppress_review.terminal_state.review_payload_status =
+            "skipped_gate_failure_artifact_only".to_owned();
+        for gate_conclusion in ["fail", "inconclusive"] {
+            let failed = super::build_github_review_skip_receipt(
+                &args,
+                &suppress_review,
+                SummaryOnlyBodyPolicy::PostSubstantive,
+                gate_conclusion,
+            );
+            assert_eq!(
+                failed.reason,
+                format!(
+                    "The compatibility gate concluded `{gate_conclusion}` without a reviewer-facing payload. See review/gate_outcome.json for the reasons."
+                )
+            );
+        }
+        suppress_review.terminal_state.review_payload_status =
+            "skipped_artifact_only_body".to_owned();
         suppress_review.terminal_state.summary_only_findings = 3;
         suppress_review
             .terminal_state
@@ -19900,6 +19924,7 @@ index 1111111..2222222 100644
             &args,
             &suppress_review,
             SummaryOnlyBodyPolicy::Suppress,
+            "pass",
         );
         assert_eq!(suppress_receipt.summary_only_findings, 3);
         assert_eq!(

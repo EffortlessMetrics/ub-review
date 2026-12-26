@@ -811,6 +811,70 @@ class PublicationBoundaries(unittest.TestCase):
         self.assertEqual(report["delivery_state"], "not_needed")
         self.assertNotIn("invalid_terminal_state_combination", self.codes(report))
 
+    def test_pass_policy_skip_can_precede_reviewer_value_but_requires_an_excluded_pass(self) -> None:
+        base_packet(self.root)
+        status = "skipped_pass_policy"
+        terminal = read_json(self.root, "review/terminal_state.json")
+        terminal.update(status="artifact-only", review_payload_status=status)
+        write_json(self.root, "review/terminal_state.json", terminal)
+        for action, allowed, excluded in [
+            ("opened", [], True), ("synchronize", ["opened"], True),
+            ("ready_for_review", ["reopened"], True), ("reopened", [], True),
+            ("pull_request_other", ["pull_request_other"], True),
+            ("opened", ["opened"], False), ("manual", [], False),
+            ("other", [], False), ("opened", "synchronize", False),
+            ("opened", [False], False), ("opened", [""], False),
+        ]:
+            with self.subTest(action=action, allowed=allowed):
+                skip = dict(skip_receipt(status), terminal_state="artifact-only", run_pass=action)
+                plan = {"run_pass": action, "selectors": {"run_pass": action},
+                        "run_policy": {"posting": "review"}, "gate": {"post_review_on": allowed}}
+                write_json(self.root, "resolved-plan.json", plan)
+                write_json(self.root, "review/metrics.json", dict(skip, posting="review"))
+                write_json(self.root, "review/github-review-skip.json", skip)
+                report = self.report()
+                self.assertEqual(report["status"] == "coherent", excluded, report["issues"])
+                self.assertEqual("invalid_pass_policy_skip" in self.codes(report), not excluded)
+
+    def test_skip_cannot_invent_or_change_the_pass_receipts(self) -> None:
+        base_packet(self.root)
+        status = "skipped_pass_policy"
+        skip = skip_receipt(status)
+        terminal = read_json(self.root, "review/terminal_state.json")
+        terminal["review_payload_status"] = status
+        write_json(self.root, "review/terminal_state.json", terminal)
+        write_json(self.root, "review/github-review-skip.json", skip)
+        self.assertIn("invalid_pass_policy_skip", self.codes(self.report()))
+        plan = {"run_pass": "opened", "selectors": {"run_pass": "opened"},
+                "run_policy": {"posting": "review"}, "gate": {"post_review_on": []}}
+        metrics = dict(skip, posting="review")
+        for plan_change, metrics_change in [
+            ({"run_pass": "reopened"}, {}), ({"selectors": None}, {}),
+            ({"selectors": {"run_pass": "reopened"}}, {}), ({"gate": None}, {}),
+            ({"run_policy": None}, {}), ({"run_policy": {"posting": "artifact-only"}}, {}),
+            ({}, {"posting": "artifact-only"}), ({}, {"run_pass": "reopened"}),
+            ({}, {"model_mode": "auto"}), ({}, {"review_payload_status": "prepared"}),
+            ({}, {"terminal_state": "needs-reviewer-attention"}),
+        ]:
+            with self.subTest(plan=plan_change, metrics=metrics_change):
+                write_json(self.root, "resolved-plan.json", plan | plan_change)
+                write_json(self.root, "review/metrics.json", metrics | metrics_change)
+                self.assertIn("invalid_pass_policy_skip", self.codes(self.report()))
+        write_json(self.root, "resolved-plan.json", plan)
+        write_json(self.root, "review/metrics.json", metrics)
+        self.assertEqual(self.report()["status"], "coherent")
+        for change in [{"schema_version": True}, {"terminal_state": []}, {"review_payload_status": {}}]:
+            write_json(self.root, "review/github-review-skip.json", skip | change)
+            self.assertIn("invalid_github_review_skip", self.codes(self.report()))
+
+    def test_prepared_payload_needs_actual_reviewer_value(self) -> None:
+        base_packet(self.root, prepared=True)
+        terminal = read_json(self.root, "review/terminal_state.json")
+        for state in ("needs-reviewer-attention", "artifact-only", "sufficient", "failed-to-review"):
+            terminal.update(status=state, reviewer_value_present=False)
+            write_json(self.root, "review/terminal_state.json", terminal)
+            self.assertIn("invalid_terminal_state_combination", self.codes(self.report()))
+
     def test_terminal_payload_must_match_prepared_surface(self) -> None:
         base_packet(self.root, prepared=True)
         terminal = read_json(self.root, "review/terminal_state.json")

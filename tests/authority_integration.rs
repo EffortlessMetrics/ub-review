@@ -517,7 +517,7 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
                 .as_array()
                 .context("controls")?
                 .len(),
-            13
+            15
         );
         assert_eq!(
             row["action_projection"]["wrong_run_pass"],

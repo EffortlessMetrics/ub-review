@@ -1556,17 +1556,48 @@ def verify_run_policy(resolved: dict, metrics: dict, config: dict) -> dict | Non
     return policy
 
 
-def verify_completed_run(packet: Packet, resolved: dict) -> None:
+def verify_posting_policy(config: dict, gate: dict, metrics: dict, prepared: bool, intent: dict) -> None:
+    allowed = config["gate"]["post_review_on"]
+    require_fact(isinstance(allowed, list) and all(isinstance(action, str) and action for action in allowed),
+                 "posting_policy_mismatch")
+    label = metrics["run_pass"]
+    # A manual invocation is explicit. A catch-all pull request has no
+    # eligible action, even if the spelling appears in the configuration.
+    permitted = (metrics["posting"] == "artifact-only" or label == "manual"
+                 or label in ("opened", "reopened", "ready_for_review", "synchronize") and label in allowed)
+    status = metrics["review_payload_status"]
+    failed = gate["conclusion"] in ("fail", "inconclusive")
+    if not permitted:
+        valid = status == "skipped_pass_policy"
+    elif prepared:
+        valid = status == "prepared"
+    else:
+        valid = status in ("skipped_artifact_only_body",
+                           "skipped_gate_failure_artifact_only" if failed else "skipped_empty_smoke")
+    require_fact(valid and prepared == (status == "prepared"), "posting_policy_mismatch")
+    if not prepared:
+        require_fact(intent["status"] == "skipped" and same(intent["schema_version"], 1)
+                     and intent["github_review_json"] is None
+                     and all(same(intent[k], metrics[k]) for k in
+                             ("model_mode", "run_pass", "terminal_state", "review_payload_status")),
+                     "skip_receipt_mismatch")
+
+
+def verify_completed_run(packet: Packet, resolved: dict) -> dict | None:
     # The stream appends across retries. A newer start invalidates an older
     # completion. Only the last completed generation can support this plan.
-    current = completed = None
+    current = completed = terminal = None
     for row in lines(packet, "events.ndjson"):
         kind = row.get("kind")
         require_fact(isinstance(kind, str), "run_event_mismatch")
         if kind == "run_started":
-            current, completed = row.get("payload"), None
+            current, completed, terminal = row.get("payload"), None, None
             require_fact(isinstance(current, dict) and type(current.get("dry_run")) is bool
                          and isinstance(current.get("run_pass"), str), "run_event_mismatch")
+        elif kind == "terminal_state":
+            require_fact(current is not None and terminal is None and isinstance(row.get("payload"), dict),
+                         "run_event_mismatch")
+            terminal = row["payload"]
         elif kind == "run_finished":
             require_fact(current is not None, "run_event_mismatch")
             current, completed = None, current
@@ -1579,6 +1610,7 @@ def verify_completed_run(packet: Packet, resolved: dict) -> None:
         require_fact(completed.get("run_policy_sha256") == json_digest(resolved["run_policy"]), "run_policy_mismatch")
     else:
         require_fact("run_policy_sha256" not in completed, "run_policy_mismatch")
+    return terminal
 
 
 class Finalization:
@@ -1603,7 +1635,11 @@ class Finalization:
         self.resolved = self.data("resolved-plan.json")
         self.config = self.data("effective-config.json")
         self.metrics = self.data("review/metrics.json")
-        verify_completed_run(packet, self.resolved)
+        terminal = verify_completed_run(packet, self.resolved)
+        if "run_policy" in self.resolved:
+            require_fact(same(terminal, {"status": self.metrics["terminal_state"],
+                                         "review_payload_status": self.metrics["review_payload_status"]}),
+                         "run_event_mismatch")
         self.run_pass = verify_run_pass(self.resolved, self.metrics)
         self.run_policy = verify_run_policy(self.resolved, self.metrics, self.config)
         dry = self.resolved["dry_run"]
@@ -2144,11 +2180,12 @@ class Finalization:
         # CurrentDelivery has independently replayed physical comment IDs,
         # replies, attempt reservations, prepared bytes and response semantics.
         state = self.packet.coverage["publication_boundary"]
-        require_fact(state in ("unknown", "failed", "confirmed", "not_needed", "prepared")
-                     and self.gate["delivery_result"] == state, "unresolved_current_delivery")
         prepared = self.gate["prepared_delivery"]["kind"] == "prepared"
         path = "review/github-review.json" if prepared else "review/github-review-skip.json"
-        self.data(path)
+        intent = self.data(path)
+        verify_posting_policy(self.config, self.gate, self.metrics, prepared, intent)
+        require_fact(state in ("unknown", "failed", "confirmed", "not_needed", "prepared")
+                     and self.gate["delivery_result"] == state, "unresolved_current_delivery")
         require_fact(self.run_sources[path] == self.gate["prepared_delivery"]["sha256"], "changed_intent")
         current = "review/post-current.json"
         if self.packet.read(current) is not None:

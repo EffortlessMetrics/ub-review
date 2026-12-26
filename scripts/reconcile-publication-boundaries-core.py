@@ -382,9 +382,7 @@ def terminal_projection(packet: Packet, terminal: Any) -> dict[str, Any] | None:
         combination_valid = False
     elif status in {"sufficient", "artifact-only"} and reviewer_value:
         combination_valid = False
-    elif payload in {"prepared", "skipped_pass_policy"} and (
-        status != "needs-reviewer-attention" or not reviewer_value
-    ):
+    elif payload == "prepared" and (status != "needs-reviewer-attention" or not reviewer_value):
         combination_valid = False
     if not combination_valid:
         packet.unavailable(
@@ -522,18 +520,53 @@ def prepared_review_facts(packet: Packet, review: Any) -> dict[str, Any] | None:
     }
 
 
+def pass_was_excluded(packet: Packet, skip: dict[str, Any]) -> bool:
+    # The compiler applies the action filter before testing reviewer value.
+    # A quiet run can be excluded, but an arbitrary "skipped" label cannot
+    # establish that the admitted action was ineligible.
+    plan = packet.load("resolved-plan.json", required=True)
+    metrics = packet.load("review/metrics.json", required=True)
+    if not isinstance(plan, dict) or not isinstance(metrics, dict):
+        return False
+    gate = plan.get("gate")
+    selectors = plan.get("selectors")
+    if not isinstance(gate, dict) or not isinstance(selectors, dict):
+        return False
+    allowed = gate.get("post_review_on")
+    if not isinstance(allowed, list) or not all(isinstance(v, str) and v for v in allowed):
+        return False
+    action = skip["run_pass"]
+    if action != plan.get("run_pass") or action != selectors.get("run_pass"):
+        return False
+    if "run_policy" in plan:
+        policy = plan["run_policy"]
+        if not isinstance(policy, dict) or policy.get("posting") != "review":
+            return False
+    if metrics.get("posting") != "review" or any(
+        metrics.get(key) != skip[key]
+        for key in ("run_pass", "model_mode", "review_payload_status", "terminal_state")
+    ):
+        return False
+    return action == "pull_request_other" or (
+        action in ("opened", "reopened", "synchronize", "ready_for_review") and action not in allowed
+    )
+
+
 def validate_skip_receipt(packet: Packet, skip: Any) -> dict[str, Any] | None:
     path = "review/github-review-skip.json"
     if not isinstance(skip, dict) or set(skip) != SKIP_FIELDS:
         packet.unavailable("invalid_github_review_skip", path)
         return None
     valid = (
-        skip.get("schema_version") == 1
+        type(skip.get("schema_version")) is int
+        and skip.get("schema_version") == 1
         and skip.get("status") == "skipped"
         and isinstance(skip.get("reason"), str)
         and bool(skip.get("reason"))
-        and skip.get("review_payload_status") in SKIP_STATUSES
-        and skip.get("terminal_state") in TERMINAL_STATUSES
+        and isinstance(skip.get("review_payload_status"), str)
+        and skip["review_payload_status"] in SKIP_STATUSES
+        and isinstance(skip.get("terminal_state"), str)
+        and skip["terminal_state"] in TERMINAL_STATUSES
         and skip.get("github_review_json") is None
         and isinstance(skip.get("run_pass"), str)
         and bool(skip.get("run_pass"))
@@ -551,6 +584,9 @@ def validate_skip_receipt(packet: Packet, skip: Any) -> dict[str, Any] | None:
     )
     if not valid:
         packet.unavailable("invalid_github_review_skip", path)
+        return None
+    if skip["review_payload_status"] == "skipped_pass_policy" and not pass_was_excluded(packet, skip):
+        packet.unavailable("invalid_pass_policy_skip", path)
         return None
     return skip
 

@@ -398,6 +398,8 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         );
     }
     let review = projections::review(&mut sources, &gate, &metrics, &run)?;
+    let post_review_on: Vec<String> =
+        serde_json::from_value(config["gate"]["post_review_on"].clone())?;
     let delivery = projections::delivery(
         &mut sources,
         &identity,
@@ -405,8 +407,8 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         posted,
         projections::DeliveryPolicy {
             run_pass,
-            model_mode: &metrics["model_mode"],
-            artifact_only: metrics["posting"] == "artifact-only",
+            metrics: &metrics,
+            post_review_on: &post_review_on,
         },
     )?;
     let source_hash = digest(&publication_source(gate.clone())?)?;
@@ -452,7 +454,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
     if seal.is_none() {
         let event = crate::summary_render::latest_completed_summary_run(root)?;
         ensure!(
-            event.describes(&resolved, policy_digest.as_deref()),
+            event.describes(&resolved, policy_digest.as_deref(), &metrics),
             "run event mismatch"
         );
         let previous: Value = crate::receipt_json::decode(&sources::read(root, MANIFEST)?)?;

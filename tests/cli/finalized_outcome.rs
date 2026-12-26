@@ -1637,3 +1637,113 @@ max_new_unsuppressed = 0
     }
     Ok(())
 }
+
+#[test]
+fn posting_permission_follows_the_admitted_pass_even_after_policy_rehash() -> Result<()> {
+    let _guard = cli_subprocess_test_lock()?;
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let repo = dir.join("repo");
+    init_minimal_repo(&repo)?;
+    let config = dir.join("policy.toml");
+    write_file(
+        &config,
+        "profile = \"gh-runner-full\"\n[repo]\nkind = \"rust\"\nledger = \"\"\n[gate]\npost_review_on = [\"opened\"]\n",
+    )?;
+    for (pass, posting, denied) in [
+        ("opened", "review", false),
+        ("synchronize", "review", true),
+        ("pull_request_other", "review", true),
+        ("manual", "review", false),
+        ("synchronize", "artifact-only", false),
+    ] {
+        let packet = dir.join(format!("{pass}-{posting}"));
+        run(
+            dir,
+            BIN,
+            &[
+                "run",
+                "--root",
+                path_str(&repo)?,
+                "--config",
+                path_str(&config)?,
+                "--base",
+                "HEAD~1",
+                "--head",
+                "HEAD",
+                "--out",
+                path_str(&packet)?,
+                "--mode",
+                "intelligent-ci",
+                "--model-mode",
+                "off",
+                "--posting",
+                posting,
+                "--fail-on-gate",
+                "false",
+                "--run-pass",
+                pass,
+                "--dry-run",
+                "--no-github-summary",
+            ],
+        )?;
+        let skip = read_json(&packet.join("review/github-review-skip.json"))?;
+        let metrics = read_json(&packet.join("review/metrics.json"))?;
+        let terminal = read_json(&packet.join("review/terminal_state.json"))?;
+        assert_eq!(metrics["run_pass"], pass);
+        if pass == "pull_request_other" {
+            assert_eq!(
+                skip["reason"],
+                "This pull request event has no eligible posting action. Its review remains in the artifacts."
+            );
+        }
+        assert_eq!(
+            metrics["review_payload_status"],
+            terminal["review_payload_status"]
+        );
+        assert_eq!(
+            skip["review_payload_status"],
+            metrics["review_payload_status"]
+        );
+        assert_eq!(
+            skip["review_payload_status"] == "skipped_pass_policy",
+            denied
+        );
+        for script in [TASKS, PACKET] {
+            verify(&packet, script, true)?;
+        }
+
+        // Reverse pass membership without changing the start or the recorded
+        // payload decision. Manual, catch-all and artifact-only retain their
+        // normal bypass or unconditional refusal.
+        let mut manifest = read_json(&packet.join(MANIFEST))?;
+        for name in [
+            "effective-config.json",
+            "resolved-plan.json",
+            "resolved-profile.json",
+        ] {
+            let mut value = read_json(&packet.join(name))?;
+            assert_eq!(value["gate"]["post_review_on"], json!(["opened"]));
+            value["gate"]["post_review_on"] = json!(["synchronize", "pull_request_other"]);
+            let raw = serde_json::to_vec_pretty(&value)?;
+            fs::write(packet.join(name), &raw)?;
+            manifest["run_sources"][name] = json!(format!("{:x}", Sha256::digest(&raw)));
+        }
+        fs::write(packet.join(MANIFEST), serde_json::to_vec_pretty(&manifest)?)?;
+        let same = posting == "artifact-only" || matches!(pass, "manual" | "pull_request_other");
+        let report = verify(&packet, TASKS, same)?;
+        if !same {
+            assert!(
+                json_array_field(&report, "issues")?
+                    .iter()
+                    .any(|item| item["code"] == "posting_policy_mismatch")
+            );
+        }
+        verify(&packet, PACKET, same)?;
+        run(dir, BIN, &["summary", "--run-dir", path_str(&packet)?])?;
+        let markdown = fs::read_to_string(packet.join("running-summary.md"))?;
+        assert_eq!(markdown.contains("Shadow CI "), same, "{pass} {posting}");
+        assert_eq!(markdown.contains("Recorded evidence unavailable"), !same);
+    }
+    Ok(())
+}
