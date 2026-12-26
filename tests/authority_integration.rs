@@ -442,7 +442,7 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
         // Invoke the same offline output command used in action.yml, using
         // the Git pins above, independently of the packet's own claims.
         let packet = out.join(name);
-        let outputs = |head: &str| -> Result<std::process::Output> {
+        let outputs = |head: &str, pass: &str, execution: &str| -> Result<std::process::Output> {
             Ok(local(workspace, "python3")?
                 .args([
                     "-I",
@@ -464,12 +464,16 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
                     "off",
                     "--expected-mode",
                     "intelligent-ci",
+                    "--expected-run-pass",
+                    pass,
+                    "--expected-execution",
+                    execution,
                     "--",
                     path(&packet)?,
                 ])
                 .output()?)
         };
-        let action = outputs(&pins.head)?;
+        let action = outputs(&pins.head, "opened", "executed")?;
         assert!(action.status.success());
         assert_eq!(
             row["action_projection"]["sha256"],
@@ -480,9 +484,20 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
                 .lines()
                 .any(|line| line == "shadow-ci-evidence-result=not_proven")
         );
-        let wrong = outputs(if name == "merge" { reviewed } else { base })?;
-        assert_eq!(wrong.status.code(), Some(2));
-        assert!(wrong.stdout.is_empty());
+        for wrong in [
+            outputs(
+                if name == "merge" { reviewed } else { base },
+                "opened",
+                "executed",
+            )?,
+            outputs(&pins.head, "opened", "objects_only")?,
+            outputs(&pins.head, "synchronize", "executed")?,
+            outputs(&pins.head, "", "executed")?,
+            outputs(&pins.head, "opened", "")?,
+        ] {
+            assert_eq!(wrong.status.code(), Some(2));
+            assert!(wrong.stdout.is_empty());
+        }
         let counts = &row["counts"];
         assert_eq!(counts["worker_tasks"], 0);
         assert_eq!(counts["proof_leases"], 4);
@@ -502,7 +517,15 @@ fn verify_candidate_and_merge_authority_offline() -> Result<()> {
                 .as_array()
                 .context("controls")?
                 .len(),
-            11
+            13
+        );
+        assert_eq!(
+            row["action_projection"]["wrong_run_pass"],
+            "wrong_action_pass"
+        );
+        assert_eq!(
+            row["action_projection"]["wrong_execution"],
+            "wrong_action_execution"
         );
         for key in ["wrong_mode", "wrong_review_mode"] {
             assert_eq!(row["action_projection"][key], "wrong_action_mode");

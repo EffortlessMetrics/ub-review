@@ -150,11 +150,12 @@ impl<'a> Sources<'a> {
     }
 
     pub(super) fn json(&mut self, name: &str) -> Result<Value> {
-        serde_json::from_slice(&self.raw(name)?).with_context(|| format!("decode {name}"))
+        crate::receipt_json::decode(&self.raw(name)?).with_context(|| format!("decode {name}"))
     }
 
     pub(super) fn publication(&mut self, name: &str) -> Result<Value> {
-        serde_json::from_slice(&self.load(name, true)?).with_context(|| format!("decode {name}"))
+        crate::receipt_json::decode(&self.load(name, true)?)
+            .with_context(|| format!("decode {name}"))
     }
 }
 

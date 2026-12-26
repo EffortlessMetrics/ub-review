@@ -112,6 +112,7 @@ mod cross_lane_messages;
 mod utc_timestamp;
 pub(crate) use cross_lane_messages::*;
 mod ndjson;
+mod receipt_json;
 mod reporter;
 pub(crate) use reporter::*;
 mod cache_doctor;
@@ -4581,7 +4582,10 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         // objects. Ignore even an explicitly supplied path in this mode.
         args.prior_resolved_candidates.clear();
     }
+    // Resolve auto once. The event, selectors, report and seal describe
+    // one invocation even if the event file changes while sensors run.
     let run_pass = resolved_run_pass(args.run_pass);
+    args.run_pass = run_pass;
     let (mut config, diff, box_state, plan, revision) =
         prepare_plan(&args.review, args.allow_heavy, &args.selectors)?;
     if !args.dry_run {
@@ -4782,6 +4786,7 @@ fn cmd_run(args: RunArgs) -> Result<RunCompletion> {
         &args.review.out,
         finalized_outcome::shadow::Seal {
             run_policy: &run_policy,
+            run_pass,
             executed_checkout: (!args.dry_run).then_some(args.review.root.as_path()),
             admission: &revision,
             plan: &plan,

@@ -91,11 +91,11 @@ pub(crate) fn check_summary_proofs(
     root: &Path,
     gate: &Value,
 ) -> Result<PlannerRequiredProofAccounting> {
-    let manifest: Value = serde_json::from_slice(&sources::read(root, MANIFEST)?)?;
+    let manifest: Value = crate::receipt_json::decode(&sources::read(root, MANIFEST)?)?;
     let mut inputs = Sources::new(root);
     let requests: Vec<ProofRequest> =
-        serde_json::from_slice(&inputs.raw("review/proof_requests.json")?)?;
-    let receipts: Vec<ProofReceipt> = serde_json::from_slice(&inputs.raw(RECEIPTS)?)?;
+        serde_json::from_value(inputs.json("review/proof_requests.json")?)?;
+    let receipts: Vec<ProofReceipt> = serde_json::from_value(inputs.json(RECEIPTS)?)?;
     let history = inputs.json(PLAN)?;
     let revision: RevisionRef = serde_json::from_value(gate["revision"].clone())?;
     ensure!(

@@ -65,40 +65,46 @@ impl RunPolicy {
 }
 
 pub(super) fn read_plan(raw: &[u8]) -> Result<(Value, Option<RunPolicy>)> {
-    #[derive(Deserialize)]
-    struct Declared {
-        run_policy: Option<RunPolicy>,
-    }
-    // Decode from original bytes to reject duplicate fields, then require
-    // exactly the serialized object, including the nullable preset field.
-    let Declared { run_policy } = serde_json::from_slice(raw)?;
-    let plan: Value = serde_json::from_slice(raw)?;
+    let plan = crate::receipt_json::decode(raw)?;
+    ensure!(plan.is_object(), "invalid plan");
+    let Some(value) = plan.get("run_policy") else {
+        return Ok((plan, None));
+    };
+    // Require the named object, including the nullable preset field.
+    let run_policy: RunPolicy = serde_json::from_value(value.clone())?;
     ensure!(
-        plan.get("run_policy") == run_policy.as_ref().map(|value| json!(value)).as_ref(),
+        *value == json!(run_policy),
         "invalid run policy declaration"
     );
-    Ok((plan, run_policy))
+    Ok((plan, Some(run_policy)))
 }
 
 pub(super) fn read_projection(raw: &[u8]) -> Result<Value> {
-    #[derive(Deserialize)]
-    struct Selection {
-        mode: String,
-        model_mode: String,
-        posting: String,
-    }
-    let selected: Selection = serde_json::from_slice(raw)?;
-    let copy: Value = serde_json::from_slice(raw)?;
-    // Only objects bind named choices. Reading from the same bytes above
-    // rejects repeated fields even when their final values agree.
+    let copy = crate::receipt_json::decode(raw)?;
     ensure!(
-        copy.is_object()
-            && matches!(selected.mode.as_str(), "intelligent-ci" | "review-byok")
-            && matches!(selected.model_mode.as_str(), "auto" | "off")
-            && matches!(selected.posting.as_str(), "artifact-only" | "review"),
+        matches!(
+            copy["mode"].as_str(),
+            Some("intelligent-ci" | "review-byok")
+        ) && matches!(copy["model_mode"].as_str(), Some("auto" | "off"))
+            && matches!(copy["posting"].as_str(), Some("artifact-only" | "review")),
         "invalid run policy projection"
     );
     Ok(copy)
+}
+
+pub(super) fn verify_run_pass(
+    label: &str,
+    selector: &str,
+    reported: &str,
+) -> Result<crate::RunPass> {
+    let pass = crate::parse_run_pass(label).map_err(|_| anyhow::anyhow!("unknown run pass"))?;
+    ensure!(
+        !matches!(pass, crate::RunPass::Auto) && label.eq(pass.key()),
+        "unresolved run pass"
+    );
+    ensure!(selector == label, "inconsistent selector pass");
+    ensure!(reported == label, "inconsistent review pass");
+    Ok(pass)
 }
 
 #[cfg(test)]
@@ -188,6 +194,62 @@ mod tests {
     }
 
     #[test]
+    fn verify_run_pass_joins_only_canonical_resolved_labels() -> Result<()> {
+        use crate::RunPass;
+        for (reported, expected) in [
+            ("opened", RunPass::Opened),
+            ("reopened", RunPass::Reopened),
+            ("ready_for_review", RunPass::ReadyForReview),
+            ("synchronize", RunPass::Synchronize),
+            ("pull_request_other", RunPass::PullRequestOther),
+            ("manual", RunPass::Manual),
+        ] {
+            assert_eq!(verify_run_pass(reported, reported, reported)?, expected);
+        }
+        assert_eq!(
+            verify_run_pass("opened", "opened", "opened")?,
+            RunPass::Opened
+        );
+        assert_eq!(
+            verify_run_pass("manual", "manual", "manual")?,
+            RunPass::Manual
+        );
+        for (pass, reason) in [
+            ("auto", "unresolved run pass"),
+            ("ready-for-review", "unresolved run pass"),
+            ("pull-request-other", "unresolved run pass"),
+            (" manual", "unresolved run pass"),
+            ("plan-default", "unknown run pass"),
+            ("", "unknown run pass"),
+            ("future", "unknown run pass"),
+        ] {
+            assert_eq!(
+                verify_run_pass(pass, pass, pass)
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some(reason),
+                "{pass}"
+            );
+        }
+        assert_eq!(
+            verify_run_pass("opened", "manual", "opened")
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("inconsistent selector pass")
+        );
+        assert_eq!(
+            verify_run_pass("manual", "manual", "opened")
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("inconsistent review pass")
+        );
+        Ok(())
+    }
+
+    #[test]
     fn read_plan_and_read_projection_require_unambiguous_object_fields() -> Result<()> {
         let legacy = br#"{"base":"HEAD~1"}"#;
         assert_eq!(read_plan(legacy)?, (json!({"base":"HEAD~1"}), None));
@@ -225,13 +287,28 @@ mod tests {
             );
         }
         assert!(read_projection(br#"["review-byok","off","review"]"#).is_err());
-        for bytes in [
+        let cases = [
             r#"{"run_policy":null}"#,
             r#"{"run_policy":{"schema":"ub-review.run_policy.v1","mode":"review-byok","posting":"review","model_mode":"off","review_forward":false}}"#,
             r#"{"run_policy":["review-byok","off","review",false,null,"ub-review.run_policy.v1"]}"#,
             r#"{"run_policy":{"mode":"review-byok","mode":"intelligent-ci","posting":"review","model_mode":"off","review_forward":false,"review_mode":null,"schema":"ub-review.run_policy.v1"}}"#,
-        ] {
-            assert!(read_plan(bytes.as_bytes()).is_err(), "{bytes}");
+        ];
+        for (record, expected) in cases.into_iter().zip([
+            "invalid type: null, expected struct RunPolicy",
+            "invalid run policy declaration",
+            "invalid run policy declaration",
+            "duplicate JSON key",
+        ]) {
+            let reason = read_plan(record.as_bytes())
+                .err()
+                .map(|error| error.to_string());
+            assert_eq!(
+                reason
+                    .as_deref()
+                    .and_then(|text| text.split(" at line").next()),
+                Some(expected),
+                "{record}"
+            );
         }
         Ok(())
     }

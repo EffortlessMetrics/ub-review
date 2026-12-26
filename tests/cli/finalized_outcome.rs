@@ -671,14 +671,89 @@ fn action_only_projects_verified_current_revision_and_legacy_gate_stays_separate
     let (_, script) = rest.split_once("      run: |\n").context("shell")?;
     let (script, _) = script.split_once("    # ").context("next step")?;
     let out = temp.path().join("shadow-output");
-    for (build, head, mode, preset, positive) in [
-        ("success", "HEAD", "intelligent-ci", "", true),
-        ("failure", "HEAD", "intelligent-ci", "", false),
-        ("success", "HEAD~1", "intelligent-ci", "", false),
-        ("success", "HEAD", "review-byok", "", false),
-        ("success", "HEAD", "intelligent-ci", "gate", false),
-        ("success", "HEAD", "intelligent-ci", "strict", false),
-        ("success", "HEAD", "", "", false),
+    for (build, head, mode, preset, pass, event, positive) in [
+        (
+            "success",
+            "HEAD",
+            "intelligent-ci",
+            "",
+            "manual",
+            "pull_request",
+            true,
+        ),
+        (
+            "success",
+            "HEAD",
+            "intelligent-ci",
+            "",
+            "auto",
+            "merge_group",
+            true,
+        ),
+        (
+            "success",
+            "HEAD",
+            "intelligent-ci",
+            "",
+            "auto",
+            "pull_request",
+            false,
+        ),
+        (
+            "success",
+            "HEAD",
+            "intelligent-ci",
+            "",
+            "opened",
+            "merge_group",
+            false,
+        ),
+        (
+            "failure",
+            "HEAD",
+            "intelligent-ci",
+            "",
+            "manual",
+            "push",
+            false,
+        ),
+        (
+            "success",
+            "HEAD~1",
+            "intelligent-ci",
+            "",
+            "manual",
+            "push",
+            false,
+        ),
+        (
+            "success",
+            "HEAD",
+            "review-byok",
+            "",
+            "manual",
+            "push",
+            false,
+        ),
+        (
+            "success",
+            "HEAD",
+            "intelligent-ci",
+            "gate",
+            "manual",
+            "push",
+            false,
+        ),
+        (
+            "success",
+            "HEAD",
+            "intelligent-ci",
+            "strict",
+            "manual",
+            "push",
+            false,
+        ),
+        ("success", "HEAD", "", "", "manual", "push", false),
     ] {
         let result = isolated_command("bash", temp.path())
             .args(["-c", script])
@@ -695,6 +770,9 @@ fn action_only_projects_verified_current_revision_and_legacy_gate_stays_separate
             .env("MODEL_MODE", "off")
             .env("RUN_MODE", mode)
             .env("REVIEW_MODE", preset)
+            .env("RUN_PASS", pass)
+            .env("GITHUB_EVENT_NAME", event)
+            .env("EVENT_ACTION", "opened")
             .env("GITHUB_ACTION_PATH", env!("CARGO_MANIFEST_DIR"))
             .env("GITHUB_OUTPUT", &out)
             .output()?;

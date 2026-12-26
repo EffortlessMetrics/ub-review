@@ -930,12 +930,15 @@ runs:
         MODEL_MODE: ${{ inputs['model-mode'] }}
         RUN_MODE: ${{ inputs.mode }}
         REVIEW_MODE: ${{ inputs['review-mode'] }}
+        RUN_PASS: ${{ inputs['run-pass'] }}
+        EVENT_ACTION: ${{ github.event.action }}
       run: |
         set -euo pipefail
         shadow_results() {
           [[ "$PACKET_OUTCOME" == success ]] || return 1
-          local base reviewed tree
+          local base reviewed tree execution=executed
           if [[ -n "$TRUSTED_HEAD" ]]; then
+            execution=objects_only
             base="$(git -C "$REPO_ROOT" rev-parse --verify 'HEAD^{commit}')" || return 1
             tree="$(git -C "$REPO_ROOT" rev-parse --verify 'HEAD^{tree}')" || return 1
             [[ "$tree" == "$TRUSTED_TREE" ]] || return 1
@@ -949,6 +952,8 @@ runs:
             --expected-reviewed "$reviewed" --expected-pr-head "$PR_HEAD" \
             --expected-posting "$POSTING" --post-outcome "$POST_OUTCOME" \
             --expected-model-mode "$MODEL_MODE" --expected-mode "$RUN_MODE" \
+            --expected-run-pass "$RUN_PASS" --expected-execution "$execution" \
+            --event-name="$GITHUB_EVENT_NAME" --event-action="$EVENT_ACTION" \
             --expected-review-mode "$REVIEW_MODE" -- "$PACKET_PATH"
         }
         if records="$(shadow_results)"; then

@@ -71,7 +71,16 @@ An inconsistent start digest, selection or preset produces
 ordinary projection report can show `historical_replay_only` in
 `coverage.finalized_outcome`. That diagnostic cannot produce Action tokens.
 
-The shadow Action compares its own mode, preset, model and posting inputs.
+The run resolves its pass once. The completed start event, plan, selectors,
+review, metrics and any skip receipt must agree on the canonical label.
+A different selector or metrics label produces `run_pass_mismatch`.
+Duplicate JSON names, including escaped aliases in nested objects, make
+the evidence ambiguous even when a manifest records the edited bytes.
+
+The shadow Action compares its own mode, preset, model, posting, pass and
+execution inputs. For `auto` the reader derives the pass from the GitHub
+event. It checks `objects_only` for trusted diff admission and `executed`
+for a checkout run. Missing or mismatched pins withhold verified outputs.
 The legacy `review-direct` alias selects `review-byok`. With a preset, the
 effective selection must match the documented advisory, gate or strict
 mapping. An explicit model-off run can complete with review disabled.

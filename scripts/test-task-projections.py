@@ -1572,6 +1572,36 @@ class Projections(unittest.TestCase):
             with self.subTest(rows=rows), self.assertRaisesRegex(subject.FinalizationError, "run_event_mismatch"):
                 verify(rows)
 
+    def test_run_pass_agrees_across_plan_selectors_and_review(self):
+        for expected in ["opened", "reopened", "ready_for_review", "synchronize", "pull_request_other", "manual"]:
+            plan = {"run_pass": expected, "selectors": {"run_pass": expected}}
+            metrics = {"run_pass": expected}
+            self.assertEqual(subject.verify_run_pass(plan, metrics), expected)
+            self.assertEqual(subject.expected_run_pass(expected, "push", "ignored"), expected)
+            changed = "opened" if expected != "opened" else "manual"
+            for selection in [None, [], {}, {"run_pass": changed}]:
+                with self.assertRaisesRegex(subject.FinalizationError, "run_pass_mismatch"):
+                    subject.verify_run_pass(dict(plan, selectors=selection), metrics)
+            with self.assertRaisesRegex(subject.FinalizationError, "run_pass_mismatch"):
+                subject.verify_run_pass(plan, {"run_pass": changed})
+        for value in ["", "auto", None, "ready-for-review", "pull-request-other", " manual ", "plan-default", []]:
+            with self.assertRaisesRegex(subject.FinalizationError, "run_pass_mismatch"):
+                subject.verify_run_pass(dict(run_pass=value, selectors=dict(run_pass=value)), dict(run_pass=value))
+
+    def test_only_caller_accepts_automatic_pass_or_input_alias(self):
+        for event in ["pull_request", "pull_request_target"]:
+            for action in ["opened", "reopened", "ready_for_review", "synchronize"]:
+                self.assertEqual(subject.expected_run_pass("auto", event, action), action)
+            for other in ["edited", "labeled", "ready-for-review", ""]:
+                self.assertEqual(subject.expected_run_pass("auto", event, other), "pull_request_other")
+        for event in ["merge_group", "workflow_dispatch", "push"]:
+            self.assertEqual(subject.expected_run_pass("auto", event, "opened"), "manual")
+        for name in ["ready-for-review", "pull-request-other"]:
+            self.assertEqual(subject.expected_run_pass(name, "", ""), name.replace("-", "_"))
+        for value in ["auto", "", "plan-default", "pull-request_other"]:
+            with self.assertRaisesRegex(subject.FinalizationError, "wrong_action_pass"):
+                subject.expected_run_pass(value, "", "")
+
     def test_run_policy_requires_exact_tokens_and_effective_preset(self):
         for preset, mode, forward in [(None, "intelligent-ci", True), ("gate", "intelligent-ci", False),
                                       ("strict", "intelligent-ci", True), ("advisory", "review-byok", False)]:
@@ -1693,7 +1723,7 @@ def negative_proofs(root: Path, report: dict, foreign: dict) -> list[dict]:
     outcome = "review/finalized_outcome.json"
     manifest = "review/finalization_sources.json"
     originals = {name: (root / name).read_bytes() for name in
-                 (ledger, snapshot, proofs, gate, outcome, manifest, "events.ndjson",
+                 (ledger, snapshot, proofs, gate, outcome, manifest, "events.ndjson", "resolved-plan.json",
                   "review/review.json", "review/metrics.json")}
     binding = report["revision"]
     events = [(row["task_id"], row["event"]) for row in map(subject.strict_json, originals[ledger].splitlines())]
@@ -1747,6 +1777,21 @@ def negative_proofs(root: Path, report: dict, foreign: dict) -> list[dict]:
     reject("wrong_execution_mode", "run_event_mismatch",
            {"events.ndjson": b"".join(map(subject.canonical, stream))})
     latest["dry_run"] = not latest["dry_run"]
+    for target in ("selector", "plan_and_event"):
+        name = "resolved-plan.json"
+        plan = subject.strict_json(originals[name])
+        changed = {}
+        if target == "selector":
+            plan["selectors"]["run_pass"] = "synchronize"
+        else:
+            plan["run_pass"] = latest["run_pass"] = "synchronize"
+            changed["events.ndjson"] = b"".join(map(subject.canonical, stream))
+            latest["run_pass"] = "opened"
+        changed[name] = subject.canonical(plan)
+        updated = subject.strict_json(originals[manifest])
+        updated["run_sources"][name] = sha(changed[name])
+        changed[manifest] = subject.canonical(updated)
+        reject("wrong_pass_" + target, "run_pass_mismatch", changed)
     latest["run_policy_sha256"] = "f" * 64
     reject("wrong_admission_digest", "run_policy_mismatch",
            {"events.ndjson": b"".join(map(subject.canonical, stream))})
@@ -1838,12 +1883,15 @@ def current_run(root: Path, expected: tuple, inventory: dict) -> tuple[dict, dic
                       and outcome["revision"] == report["revision"] and outcome["current_post"] is False,
                       "packet does not match declared revision")
     action = dict(base=base, reviewed=reviewed, pr_head=head, posting="artifact-only",
-                  post_outcome="skipped", model_mode="off", mode="intelligent-ci", review_mode="")
+                  post_outcome="skipped", model_mode="off", mode="intelligent-ci", review_mode="",
+                  run_pass="opened", execution="executed")
     tokens = subject.action_outputs(report, **action)
     # Preserve the two commit roles even when candidate_head aliases both.
     errors = {}
     for key, wrong, token in (("pr_head", reviewed if head != reviewed else base, "stale_action_revision"),
                               ("reviewed", head if head != reviewed else base, "stale_action_revision"),
+                              ("run_pass", "synchronize", "wrong_action_pass"),
+                              ("execution", "objects_only", "wrong_action_execution"),
                               ("mode", "review-byok", "wrong_action_mode"),
                               ("review_mode", "strict", "wrong_action_mode")):
         try:

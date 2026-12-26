@@ -27,7 +27,7 @@ pub(super) fn review(
             .next()
             .ok_or_else(|| anyhow::anyhow!("missing model stage"))?;
         ensure!(
-            serde_json::from_slice::<Value>(line)? == *stage,
+            crate::receipt_json::decode(line)? == *stage,
             "changed model stage"
         );
     }
@@ -263,12 +263,19 @@ const TRANSPORT: &[&str] = &[
     "delivery-submit-review-payload.json",
 ];
 
+#[derive(Clone, Copy)]
+pub(super) struct DeliveryPolicy<'a> {
+    pub(super) run_pass: crate::RunPass,
+    pub(super) model_mode: &'a Value,
+    pub(super) artifact_only: bool,
+}
+
 pub(super) fn delivery(
     sources: &mut Sources<'_>,
     identity: &RevisionIdentity,
     gate: &Value,
     posted: bool,
-    artifact_only: bool,
+    policy: DeliveryPolicy<'_>,
 ) -> Result<Delivery> {
     let marker_path = "review/post-current.json";
     let payload = "review/github-review.json";
@@ -280,6 +287,13 @@ pub(super) fn delivery(
         "ambiguous delivery intent"
     );
     let intent = sources.json(path)?;
+    if !prepared {
+        ensure!(
+            intent["run_pass"] == policy.run_pass.key()
+                && &intent["model_mode"] == policy.model_mode,
+            "skip intent disagrees with run pass or model mode"
+        );
+    }
     let snapshot = &gate["prepared_delivery"];
     ensure!(
         snapshot["sha256"] == sources.run[path] && prepared == (snapshot["kind"] == "prepared"),
@@ -290,7 +304,7 @@ pub(super) fn delivery(
         Some("prepared") => Delivery::Prepared {},
         // A failed investigator with no artifact-only payload never attempted
         // publication. Keep the investigation failure on its own plane.
-        Some("unknown") if artifact_only => Delivery::NotNeeded {},
+        Some("unknown") if policy.artifact_only => Delivery::NotNeeded {},
         Some("failed" | "unknown") => Delivery::Failed {},
         _ => anyhow::bail!("invalid initial delivery"),
     };
@@ -467,4 +481,55 @@ pub(super) fn check_retained_delivery(
         files,
     }
     .check(gate, &receipt, intent, graph, digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::finalized_outcome::tests::identity;
+
+    #[test]
+    fn delivery_joins_the_actual_skip_pass_and_model_mode_even_after_rehashing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        std::fs::create_dir(root.join("review"))?;
+        let id = identity(true)?;
+        let path = "review/github-review-skip.json";
+        let mut gate =
+            json!({"prepared_delivery":{"kind":"not_needed"}, "delivery_result":"not_needed"});
+        let policy = DeliveryPolicy {
+            run_pass: crate::RunPass::Opened,
+            model_mode: &json!("off"),
+            artifact_only: true,
+        };
+        let raw = serde_json::to_vec(&json!({"run_pass":"opened","model_mode":"off"}))?;
+        std::fs::write(root.join(path), &raw)?;
+        gate["prepared_delivery"]["sha256"] = json!(crate::sha256_hex(&raw));
+        let mut inputs = Sources::new(root);
+        assert_eq!(
+            delivery(&mut inputs, &id, &gate, false, policy)?,
+            Delivery::NotNeeded {}
+        );
+        assert_eq!(inputs.run[path], crate::sha256_hex(&raw));
+
+        for changed in [
+            json!({"run_pass":"synchronize","model_mode":"off"}),
+            json!({"run_pass":"opened","model_mode":"auto"}),
+            json!({"run_pass":"opened"}),
+            json!({"model_mode":"off"}),
+        ] {
+            let bytes = serde_json::to_vec(&changed)?;
+            std::fs::write(root.join(path), &bytes)?;
+            gate["prepared_delivery"]["sha256"] = json!(crate::sha256_hex(&bytes));
+            let mut inputs = Sources::new(root);
+            assert_eq!(
+                delivery(&mut inputs, &id, &gate, false, policy).map_err(|error| error.to_string()),
+                Err(String::from(
+                    "skip intent disagrees with run pass or model mode"
+                ))
+            );
+            assert_eq!(inputs.run[path], crate::sha256_hex(&bytes));
+        }
+        Ok(())
+    }
 }

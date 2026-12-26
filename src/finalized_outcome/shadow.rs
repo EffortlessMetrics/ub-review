@@ -104,8 +104,14 @@ pub(crate) fn after_post(args: &PostArgs) {
     }
 }
 
+// Apply the same file and size checks as other saved shadow sources.
+pub(crate) fn read_run_events(root: &Path) -> Result<Vec<u8>> {
+    sources::read(root, "events.ndjson")
+}
+
 pub(crate) struct Seal<'a> {
     pub(crate) run_policy: &'a RunPolicy,
+    pub(crate) run_pass: crate::RunPass,
     pub(crate) executed_checkout: Option<&'a Path>,
     pub(crate) admission: &'a RevisionAdmission,
     pub(crate) plan: &'a Plan,
@@ -171,7 +177,7 @@ pub(crate) fn recorded(root: &Path, gate: &Value) -> Result<Option<RecordedOutco
         .iter()
         .any(|key| gate.get(*key).is_some())
         && (!sources::present(root, RESOLVED)? || {
-            let plan: Value = serde_json::from_slice(&sources::read(root, RESOLVED)?)?;
+            let plan: Value = crate::receipt_json::decode(&sources::read(root, RESOLVED)?)?;
             plan.get("shadow_outcome").is_none() && plan.get("run_policy").is_none()
         })
         && (!sources::present(root, "events.ndjson")?
@@ -243,7 +249,9 @@ fn preview_from_badge(bytes: &[u8]) -> Option<(u64, &'static str)> {
 
 fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<PacketOutcome> {
     let mut sources = Sources::new(root);
-    let admission: RevisionAdmission = serde_json::from_slice(&sources.raw(ADMISSION)?)?;
+    let admitted = sources.json(ADMISSION)?;
+    ensure!(admitted.is_object(), "expected revision admission object");
+    let admission: RevisionAdmission = serde_json::from_value(admitted)?;
     let identity = admission.validate()?;
     let revision = identity.revision_ref();
     let gate = sources.publication(GATE)?;
@@ -310,6 +318,20 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         "unverified execution checkout"
     );
     let metrics = invocation::read_projection(&sources.raw("review/metrics.json")?)?;
+    let run_pass = invocation::verify_run_pass(
+        resolved["run_pass"].as_str().context("missing plan pass")?,
+        resolved["selectors"]["run_pass"]
+            .as_str()
+            .context("missing selector pass")?,
+        metrics["run_pass"]
+            .as_str()
+            .context("missing review pass")?,
+    )?;
+    ensure!(
+        seal.as_ref()
+            .is_none_or(|current| current.run_pass == run_pass),
+        "changed invocation pass"
+    );
     let policy_digest = run_policy
         .as_ref()
         .map(|policy| policy.verified_digest(&metrics, &config))
@@ -381,7 +403,11 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
         &identity,
         &gate,
         posted,
-        metrics["posting"] == "artifact-only",
+        projections::DeliveryPolicy {
+            run_pass,
+            model_mode: &metrics["model_mode"],
+            artifact_only: metrics["posting"] == "artifact-only",
+        },
     )?;
     let source_hash = digest(&publication_source(gate.clone())?)?;
     let facts = TerminalFacts(Facts {
@@ -429,7 +455,7 @@ fn reduce_packet(root: &Path, seal: Option<Seal<'_>>, posted: bool) -> Result<Pa
             event.describes(&resolved, policy_digest.as_deref()),
             "run event mismatch"
         );
-        let previous: Value = serde_json::from_slice(&sources::read(root, MANIFEST)?)?;
+        let previous: Value = crate::receipt_json::decode(&sources::read(root, MANIFEST)?)?;
         for key in [
             "schema",
             "authority",

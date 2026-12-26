@@ -86,7 +86,7 @@ pub(crate) fn plan_lane_model_display(plan: &Plan, lane_id: &str) -> Option<Stri
         .map(|lane| lane.model_display.clone())
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 pub(crate) struct SummaryRun {
     pub(crate) run_pass: String,
     pub(crate) dry_run: bool,
@@ -126,25 +126,43 @@ impl SummaryRun {
     }
 }
 
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Boundary {
+    RunStarted {
+        payload: SummaryRun,
+    },
+    RunFinished,
+    #[serde(other)]
+    Other,
+}
+
+fn run_event(index: usize, line: &[u8]) -> Result<Boundary> {
+    if index >= 16_384 {
+        bail!("too many run events");
+    }
+    let event = receipt_json::decode(line)?;
+    let kind = event["kind"].as_str().context("missing event kind")?;
+    // Derived struct visitors also accept arrays of positional fields.
+    if matches!(kind, "run_started") {
+        anyhow::ensure!(event["payload"].is_object(), "expected run_started object");
+    }
+    Ok(serde_json::from_value(event)?)
+}
+
 /// Events append across retries. Only a finish after the latest start can
 /// make its terminal files eligible for reconstruction. A later successful
 /// retry supersedes an interrupted one, even on an unchanged revision.
 pub(crate) fn latest_completed_summary_run(out: &Path) -> Result<SummaryRun> {
-    #[derive(Deserialize)]
-    #[serde(tag = "kind", rename_all = "snake_case")]
-    enum Boundary {
-        RunStarted {
-            payload: SummaryRun,
-        },
-        RunFinished,
-        #[serde(other)]
-        Other,
-    }
-
-    let events = std::io::BufReader::new(File::open(out.join("events.ndjson"))?);
+    let bytes = finalized_outcome::shadow::read_run_events(out)?;
+    let events = bytes
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.iter().all(u8::is_ascii_whitespace))
+        .enumerate()
+        .map(|(index, line)| run_event(index, line));
     let mut active = None;
     let mut finished = None;
-    for event in serde_json::Deserializer::from_reader(events).into_iter::<Boundary>() {
+    for event in events {
         match event? {
             Boundary::RunStarted { payload } => {
                 active = Some(payload);
@@ -1492,6 +1510,78 @@ pub(crate) use tests::{bind_gate_fixture, write_pre_transaction_gate_fixture};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_completed_summary_run_selects_named_fields_from_the_last_closed_attempt() -> Result<()>
+    {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let stream = root.join("events.ndjson");
+        let old = r#"{"kind":"run_started","payload":{"run_pass":"manual","dry_run":true}}"#;
+        let current = r#"{"kind":"run_started","payload":{"run_pass":"opened","dry_run":false,"run_policy_sha256":"pin","base":"B","head":"H","profile":"dev"}}"#;
+        let other = r#"{"kind":"sensor_finished","payload":[1,2]}"#;
+        let end = r#"{"kind":"run_finished"}"#;
+        fs::write(
+            &stream,
+            format!("{old}\n{end}\n{old}\n \t\n{current}\n{other}\n{end}\n"),
+        )?;
+        let last = latest_completed_summary_run(root)?;
+        assert_eq!(run_event(0, end.as_bytes())?, Boundary::RunFinished);
+        assert_eq!(run_event(16_383, other.as_bytes())?, Boundary::Other);
+        assert_eq!(
+            run_event(16_384, end.as_bytes())
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("too many run events")
+        );
+        assert_eq!(
+            run_event(16_385, end.as_bytes())
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("too many run events")
+        );
+        assert_eq!(last.run_pass, "opened");
+        assert!(!last.dry_run);
+        assert_eq!(last.run_policy_sha256.as_deref(), Some("pin"));
+        assert_eq!(last.base.as_deref(), Some("B"));
+        assert_eq!(last.head.as_deref(), Some("H"));
+        assert_eq!(last.profile.as_deref(), Some("dev"));
+        assert_eq!(
+            run_event(1, current.as_bytes())?,
+            Boundary::RunStarted { payload: last }
+        );
+        let prefix = format!("{other}\n").repeat(16_383);
+        for (data, expected) in [
+            (
+                format!("{current}\n{end}\n{old}\n"),
+                "no run_finished for the latest run_started",
+            ),
+            (
+                format!("{old}\n{end}\n{end}"),
+                "run_finished without run_started",
+            ),
+            (format!("{old}\n{{}}\n{end}"), "missing event kind"),
+            (
+                format!(
+                    "{old}\n{end}\n{{\"kind\":\"run_started\",\"payload\":[\"opened\",false,\"pin\",\"B\",\"H\",\"dev\"]}}\n{end}"
+                ),
+                "expected run_started object",
+            ),
+            (format!("{prefix}{current}\n{end}\n"), "too many run events"),
+        ] {
+            fs::write(&stream, data)?;
+            assert_eq!(
+                latest_completed_summary_run(root)
+                    .err()
+                    .map(|e| e.to_string())
+                    .as_deref(),
+                Some(expected)
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn present_policy_digest_cannot_be_deleted_by_a_null_or_duplicate_start_field() -> Result<()> {

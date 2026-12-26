@@ -1236,11 +1236,69 @@ fn saved_summary_checks_policy_and_admitted_diff_after_rehashing_sources() -> Re
     reject("context alone", &[(context, new_context.as_bytes())])?;
     reject("patch alone", &[(patch, new_patch.as_bytes())])?;
     reject("runtime profile", &[("resolved-profile.json", b"{}")])?;
+    // Exercise the delivery check in reduce_packet with the recorded
+    // model and pass even when the skip source has a fresh manifest hash.
+    let skip_path = "review/github-review-skip.json";
+    let skip = read_json(&out.join(skip_path))?;
+    let metrics = read_json(&out.join("review/metrics.json"))?;
+    let gate = read_json(&out.join("review/gate_outcome.json"))?;
+    assert_eq!(skip["run_pass"], metrics["run_pass"]);
+    assert_eq!(skip["model_mode"], metrics["model_mode"]);
+    assert_eq!(
+        gate["prepared_delivery"]["sha256"],
+        digest(&fs::read(out.join(skip_path))?)
+    );
+    let mut changed = skip.clone();
+    changed["model_mode"] = "auto".into();
+    reject("skip model", &[(skip_path, &serde_json::to_vec(&changed)?)])?;
+    let mut changed = skip;
+    changed["run_pass"] = "unresolved".into();
+    reject("skip pass", &[(skip_path, &serde_json::to_vec(&changed)?)])?;
     let mut plan = read_json(&out.join("plan.json"))?;
     plan["profile_name"] = "changed-runtime".into();
     reject(
         "plan profile",
         &[("plan.json", &serde_json::to_vec(&plan)?)],
+    )?;
+    let resolved = "resolved-plan.json";
+    let mut selected = read_json(&out.join(resolved))?;
+    let other = if selected["run_pass"] == "synchronize" {
+        "opened"
+    } else {
+        "synchronize"
+    };
+    selected["selectors"]["run_pass"] = other.into();
+    reject(
+        "selector pass",
+        &[(resolved, &serde_json::to_vec(&selected)?)],
+    )?;
+    selected["selectors"]["run_pass"] = selected["run_pass"].clone();
+    selected["run_pass"] = other.into();
+    let mut stream = Vec::new();
+    for row in fs::read_to_string(out.join("events.ndjson"))?.lines() {
+        let mut event: serde_json::Value = serde_json::from_str(row)?;
+        if event["kind"] == "run_started" {
+            event["payload"]["run_pass"] = other.into();
+        }
+        serde_json::to_writer(&mut stream, &event)?;
+        stream.push(b'\n');
+    }
+    reject(
+        "pass and event",
+        &[
+            (resolved, &serde_json::to_vec(&selected)?),
+            ("events.ndjson", &stream),
+        ],
+    )?;
+    let raw = fs::read_to_string(out.join("effective-config.json"))?;
+    let ambiguous = raw.replacen(
+        r#""review_forward":"#,
+        r#""\u0072eview_forward":false,"review_forward":"#,
+        1,
+    );
+    reject(
+        "duplicate gate setting",
+        &[("effective-config.json", ambiguous.as_bytes())],
     )?;
     let mut config = read_json(&out.join("effective-config.json"))?;
     config["profile"] = "gh-runner-full".into();
@@ -1361,6 +1419,13 @@ fn unresolved_latest_run_cannot_overwrite_the_retained_summary() -> Result<()> {
         String::new(),
         format!("{finish}\n"),
         format!("{original}{start}\n"),
+        format!(
+            "{original}{{\"kind\":\"run_started\",\"payload\":[{original_pass},true,\"hash\",\"B\",\"H\",\"profile\"]}}\n{finish}\n"
+        ),
+        format!(
+            "{original}{{\"kind\":\"run_started\",\"payload\":{{\"dry_run\":true,\"run_pass\":{original_pass},\"run_\\u0070ass\":{original_pass}}}}}\n{finish}\n"
+        ),
+        format!("{original}{start} {finish}\n"),
         format!("{original}{finish}\n"),
         format!("{original}{{\"kind\":"),
         format!(

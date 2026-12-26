@@ -1510,6 +1510,31 @@ REVIEW_PRESETS = {"advisory": ("review-byok", False), "gate": ("intelligent-ci",
                   "strict": ("intelligent-ci", True)}
 
 
+RESOLVED_PASSES = ("opened", "reopened", "ready_for_review", "synchronize", "pull_request_other", "manual")
+
+
+def expected_run_pass(value: str, event_name: str, event_action: str) -> str:
+    # Mirror CLI input aliases only at the caller boundary. Receipts always
+    # carry the canonical resolved label, never an alias or the word auto.
+    value = value.strip()
+    if value == "auto":
+        require_fact(bool(event_name), "wrong_action_pass")
+        if event_name in ("pull_request", "pull_request_target"):
+            return event_action if event_action in ("opened", "reopened", "ready_for_review", "synchronize") else "pull_request_other"
+        return "manual"
+    value = {"ready-for-review": "ready_for_review", "pull-request-other": "pull_request_other"}.get(value, value)
+    require_fact(value in RESOLVED_PASSES, "wrong_action_pass")
+    return value
+
+
+def verify_run_pass(resolved: dict, metrics: dict) -> str:
+    label = resolved.get("run_pass")
+    selectors = resolved.get("selectors")
+    require_fact(label in RESOLVED_PASSES and isinstance(selectors, dict) and selectors.get("run_pass") == label
+                 and metrics.get("run_pass") == label, "run_pass_mismatch")
+    return label
+
+
 def verify_run_policy(resolved: dict, metrics: dict, config: dict) -> dict | None:
     # Only a historical, diagnostic read may lack both the plan declaration
     # and the corresponding start event digest. Never infer admission from
@@ -1579,6 +1604,7 @@ class Finalization:
         self.config = self.data("effective-config.json")
         self.metrics = self.data("review/metrics.json")
         verify_completed_run(packet, self.resolved)
+        self.run_pass = verify_run_pass(self.resolved, self.metrics)
         self.run_policy = verify_run_policy(self.resolved, self.metrics, self.config)
         dry = self.resolved["dry_run"]
         dirty = self.admission["worktree_dirty"]
@@ -2191,7 +2217,8 @@ class Finalization:
         require_fact(all(same(actual.get(k), v) for k, v in deterministic.items()), "post_join_ci_mismatch")
         require_fact(same(actual, expected), "finalized_outcome_mismatch")
         return {**expected, "compatibility": compatibility, "base_commit": self.base,
-                "run_policy": self.run_policy,
+                "run_policy": self.run_policy, "run_pass": self.run_pass,
+                "execution_scope": "objects_only" if self.resolved["dry_run"] else "executed",
                 "pr_head_commit": self.publication_head, "posting": self.metrics["posting"],
                 "current_post": "review/post-current.json" in self.delivery_sources, "model_mode": self.metrics["model_mode"]}
 
@@ -2932,7 +2959,8 @@ def publish_report(root: Path, report: dict) -> None:
 
 
 def action_outputs(report: dict, *, base: str, reviewed: str, pr_head: str, posting: str,
-                   post_outcome: str, model_mode: str, mode: str, review_mode: str) -> bytes:
+                   post_outcome: str, model_mode: str, mode: str, review_mode: str,
+                   run_pass: str, execution: str, event_name: str = "", event_action: str = "") -> bytes:
     """Only return bounded, independently derived tokens for this invocation."""
     if report["input_unavailable"] or report["status"] != "coherent":
         raise PacketError("unverified report")
@@ -2940,6 +2968,8 @@ def action_outputs(report: dict, *, base: str, reviewed: str, pr_head: str, post
     expected_head = pr_head or reviewed
     require_fact(result["base_commit"] == base and result["revision"]["reviewed_commit"] == reviewed
                  and result["pr_head_commit"] == expected_head, "stale_action_revision")
+    require_fact(result["run_pass"] == expected_run_pass(run_pass, event_name, event_action), "wrong_action_pass")
+    require_fact(result["execution_scope"] == execution, "wrong_action_execution")
     policy = result["run_policy"]
     mode = "review-byok" if mode == "review-direct" else mode
     require_fact(isinstance(policy, dict) and mode in ("review-byok", "intelligent-ci")
@@ -2975,7 +3005,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--legacy", action="store_true", help="inspect retained legacy contradictions; never grants current authority")
     parser.add_argument("--action-outputs", action="store_true", help="emit verified shadow tokens for the composite Action")
     for option in ("expected-base", "expected-reviewed", "expected-pr-head", "expected-posting",
-                   "post-outcome", "expected-model-mode", "expected-mode", "expected-review-mode"):
+                   "post-outcome", "expected-model-mode", "expected-mode", "expected-review-mode",
+                   "expected-run-pass", "expected-execution", "event-name", "event-action"):
         parser.add_argument("--" + option, default="")
     parser.add_argument("--require-finalized-outcome", action="store_true",
                         help="require admitted run policy, current declaration and recomputed shadow output")
@@ -2994,7 +3025,9 @@ def main(argv: list[str]) -> int:
             sys.stdout.buffer.write(action_outputs(
                 report, base=args.expected_base, reviewed=args.expected_reviewed, pr_head=args.expected_pr_head,
                 posting=args.expected_posting, post_outcome=args.post_outcome, model_mode=args.expected_model_mode,
-                mode=args.expected_mode, review_mode=args.expected_review_mode))
+                mode=args.expected_mode, review_mode=args.expected_review_mode,
+                run_pass=args.expected_run_pass, execution=args.expected_execution, event_name=args.event_name,
+                event_action=args.event_action))
             return 0
         if args.write_report:
             publish_report(args.packet, report)

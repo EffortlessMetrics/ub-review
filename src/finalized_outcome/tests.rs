@@ -3,7 +3,7 @@ use crate::revision_identity::{CommitTree, ReviewSemantics};
 use anyhow::Context;
 use serde_json::{Value, json};
 
-fn identity(merge: bool) -> Result<RevisionIdentity> {
+pub(super) fn identity(merge: bool) -> Result<RevisionIdentity> {
     let base = CommitTree::new("base", &"1".repeat(40), &"2".repeat(40))?;
     let head = CommitTree::new("head", &"3".repeat(40), &"4".repeat(40))?;
     let group = CommitTree::new("merge", &"5".repeat(40), &"6".repeat(40))?;
