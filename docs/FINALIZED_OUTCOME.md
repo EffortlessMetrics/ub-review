@@ -98,7 +98,12 @@ Neither a prepared payload nor an edited reason establishes a post.
 Each new prepared payload has a UTF-8 body digest in the metrics and a
 pinned `review/output_degradation.json` in the run sources. Readers check
 the planned head, byte budget, output mode, topic counts and final size.
-For full bodies they reproduce the retained topic IDs in order. Older v1
+For full bodies they reproduce the retained topic IDs in order. For shortened
+bodies they check that the original crossed a limit, replay the dropped
+topic counts and match each retained line to its original occurrence ID.
+Policy suppression can leave only inline comments even below both limits.
+Both readers count bare blank context inside a Git hunk and ignore the
+terminal newline when locating those comments. Older v1
 prepared packets still require the compiler receipt and consume the same
 read budget. Their original manifests lack that file's hash and their
 metrics lack the body digest. Replaying one cannot certify its provenance

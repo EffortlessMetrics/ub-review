@@ -540,6 +540,45 @@ fn output_degradation_receipt(
     }
 }
 
+fn output_topic_id(text: &str, occurrence: usize) -> String {
+    let digest = sha256_hex(format!("{text}:{occurrence}").as_bytes());
+    format!("topic-{}-{occurrence}", &digest[..16])
+}
+
+/// Reduction can retain a later, stronger copy. Its occurrence number is
+/// from the original input, so re-numbering the retained lines is unsound.
+pub(crate) fn topic_ordinal(id: &str, total: usize) -> Option<usize> {
+    let (hash, raw) = id.strip_prefix("topic-")?.split_once('-')?;
+    let ordinal = raw.parse::<usize>().ok()?;
+    let hex = hash
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    (hash.len() == 16 && hex && ordinal < total && raw == ordinal.to_string()).then_some(ordinal)
+}
+
+pub(crate) fn verify_reduced_topics(
+    body: &str,
+    ids: &[String],
+    original: usize,
+) -> Result<std::collections::BTreeSet<String>> {
+    let mut topics = output_topics(body);
+    let mut distinct = std::collections::BTreeSet::new();
+    anyhow::ensure!(
+        !topics.is_empty() && topics.len() == ids.len(),
+        "incorrect number of retained topics"
+    );
+    // Both lists are already capped by the compiler's twelve-bullet limit.
+    for id in ids {
+        let ordinal = topic_ordinal(id, original).context("invalid retained topic ID")?;
+        let index = topics
+            .iter()
+            .position(|topic| output_topic_id(&topic.text, ordinal).eq(id))
+            .context("retained topic differs from compiler output")?;
+        distinct.insert(topics.swap_remove(index).text);
+    }
+    Ok(distinct)
+}
+
 fn output_topics(text: &str) -> Vec<OutputTopic> {
     let mut section = String::new();
     let mut in_fenced_block = false;
@@ -581,11 +620,7 @@ fn output_topics(text: &str) -> Vec<OutputTopic> {
     let mut occurrences = BTreeMap::<String, usize>::new();
     for topic in &mut topics {
         let occurrence = occurrences.entry(topic.content_key.clone()).or_default();
-        let identity_input = format!("{}:{occurrence}", topic.content_key);
-        topic.id = format!(
-            "topic-{}-{occurrence}",
-            &sha256_hex(identity_input.as_bytes())[..16]
-        );
+        topic.id = output_topic_id(&topic.content_key, *occurrence);
         *occurrence += 1;
     }
     topics
@@ -889,7 +924,9 @@ pub(crate) fn right_side_diff_line_text_matching(
         }
         // Once a hunk has started, only the first byte is a diff marker.
         // Deleting "--flag" or adding "++value" is ordinary patch data.
-        let is_right_line = line.starts_with(['+', ' ']);
+        // diff.suppressBlankEmpty omits the space on an empty context row.
+        // str::lines already excludes the synthetic row after the last LF.
+        let is_right_line = line.is_empty() || line.starts_with(['+', ' ']);
         if is_right_line {
             // The leading marker is one ASCII byte, so byte index 1 is always
             // a char boundary; the rest is the file's own line text.
@@ -1315,7 +1352,7 @@ mod output_degradation_tests {
     }
 
     #[test]
-    fn degradation_folds_duplicates_and_keeps_stronger_evidence() {
+    fn degradation_folds_duplicates_and_keeps_stronger_evidence() -> Result<()> {
         let input = concat!(
             "## Summary-only findings\n\n",
             "- Parser concern remains.\n",
@@ -1335,6 +1372,46 @@ mod output_degradation_tests {
         assert_eq!(receipt.max_bytes, 500);
         assert_eq!(receipt.max_bullets, 2);
         assert_eq!(receipt.dropped_topics.len(), 3);
+        let topics = output_topics(&body);
+        let ids = &receipt.retained_topic_ids;
+        let original = receipt.original_item_count;
+        assert_eq!(topics.len(), ids.len());
+        assert_eq!(topics.len(), 2);
+        let distinct = verify_reduced_topics(&body, ids, original)?;
+        assert_eq!(distinct.len(), ids.len());
+        assert_eq!(
+            distinct,
+            std::collections::BTreeSet::from([
+                "Parser concern remains.".to_owned(),
+                "Separate concern remains.".to_owned()
+            ])
+        );
+        for (topic, ordinal) in topics.iter().zip([1, 0]) {
+            let id = ids
+                .iter()
+                .find(|s| topic_ordinal(s, original) == Some(ordinal))
+                .context("expected both the stronger duplicate and the separate concern")?;
+            assert_eq!(output_topic_id(&topic.text, ordinal), *id);
+        }
+        let altered = body.replace("Parser", "Reader");
+        for (text, kept, why) in [
+            (
+                body.as_str(),
+                &ids[..1],
+                "incorrect number of retained topics",
+            ),
+            ("", ids, "incorrect number of retained topics"),
+            (
+                altered.as_str(),
+                ids,
+                "retained topic differs from compiler output",
+            ),
+        ] {
+            assert_eq!(
+                verify_reduced_topics(text, kept, original).map_err(|e| e.to_string()),
+                Err(why.to_owned())
+            );
+        }
         assert!(
             receipt
                 .dropped_topics
@@ -1358,6 +1435,7 @@ mod output_degradation_tests {
         assert_eq!(all_ids.len(), receipt.original_item_count);
         all_ids.dedup();
         assert_eq!(all_ids.len(), receipt.original_item_count);
+        Ok(())
     }
 
     #[test]

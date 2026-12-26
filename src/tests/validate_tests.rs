@@ -570,6 +570,25 @@ fn right_side_diff_keeps_marker_text_inside_a_hunk() {
 }
 
 #[test]
+fn right_side_diff_counts_bare_blank_context_without_inventing_a_final_line() {
+    for blank in [" ", ""] {
+        for end in ["", "\n", "\r\n"] {
+            let patch = format!(
+                "+++ b/x.rs\n@@ -1,4 +1,4 @@\n context\n{blank}\n---legacy\n+--mode=fast\n --verbose{end}"
+            );
+            let lines = right_side_diff_line_text(&patch);
+            let text = |n| lines.get(&("x.rs".to_owned(), n)).map(String::as_str);
+            assert_eq!(text(1), Some("context"));
+            assert_eq!(text(2), Some(""));
+            assert_eq!(text(3), Some("--mode=fast"));
+            assert_eq!(text(4), Some("--verbose"));
+            assert_eq!(text(5), None);
+            assert_eq!(lines.len(), 4);
+        }
+    }
+}
+
+#[test]
 fn review_patch_unusable_file_headers_do_not_inherit_prior_file() {
     for header in [
         "",

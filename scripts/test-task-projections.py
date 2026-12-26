@@ -1736,6 +1736,58 @@ class Projections(unittest.TestCase):
             with self.assertRaises(subject.FinalizationError):
                 subject.verify_compiled_body(invalid, old, text)
 
+    def test_reduced_topic_ids_require_budget_and_original_occurrence(self):
+        body = "## Confirmed findings\n\n- Fix X.\n"
+        key = subject.topic_id("Fix X.", 1)
+        other = subject.topic_id("Fix X.", 0)
+        output = {"schema": "ub-review.output_degradation.v1", "exact_head_sha": "h",
+                  "original_bytes": 6001, "final_bytes": len(body), "selected_mode": "concise_summary",
+                  "original_item_count": 2, "final_item_count": 1, "retained_topic_ids": [key],
+                  "dropped_topics": [{"topic_id": other, "reason": "duplicate_evidence_folded_into_stronger_topic"}],
+                  "max_bytes": 6000, "max_bullets": 12}
+        metrics = {"head": "h"}
+        subject.verify_compiled_body(output, metrics, body)
+        with self.assertRaises(subject.FinalizationError):
+            subject.verify_compiled_body(output, metrics, body.replace("X", "Y"))
+        for bad in ("", " ", "topic-0000000000000000-1", "topic-0123456789abcdef-01",
+                    "topic-0123456789abcdef-2", "topic-0123456789abcdef-+1"):
+            with self.assertRaises(subject.FinalizationError):
+                subject.verify_compiled_body(dict(output, retained_topic_ids=[bad]), metrics, body)
+        small = dict(output, original_bytes=6000, selected_mode="recompressed", dropped_topics=[],
+                     retained_topic_ids=[other], original_item_count=1)
+        self.assertFalse(subject.reduced_body_matches(small, body))
+        small["original_bytes"] += 1
+        subject.verify_compiled_body(small, metrics, body)
+        duplicate = body + "- Fix X.\n"
+        repeated = dict(small, original_item_count=2, retained_topic_ids=sorted([key, other]),
+                        final_bytes=len(duplicate), final_item_count=2)
+        with self.assertRaises(subject.FinalizationError):
+            subject.verify_compiled_body(repeated, metrics, duplicate)
+        drops = [{"topic_id": name, "reason": "public_body_policy_suppressed"} for name in sorted([key, other])]
+        suppressed = dict(output, original_bytes=301, final_bytes=0, final_item_count=0,
+                          retained_topic_ids=[], dropped_topics=drops, selected_mode="artifact_only")
+        subject.verify_compiled_body(suppressed, metrics, "")
+        for change in ({"selected_mode": "inline_only"}, {"original_bytes": 0}, {"dropped_topics": drops[::-1]},
+                       {"dropped_topics": [dict(drops[0], reason="lower_evidence_value_or_body_budget"), drops[1]]}):
+            with self.assertRaises(subject.FinalizationError):
+                subject.verify_compiled_body(dict(suppressed, **change), metrics, "")
+        expensive = dict(suppressed, original_bytes=6001, selected_mode="inline_only",
+                         dropped_topics=[dict(x, reason="lower_evidence_value_or_body_budget") for x in drops])
+        subject.verify_compiled_body(expensive, metrics, "")
+
+    def test_suppressed_blank_context_without_a_phantom_anchor_at_eof(self):
+        rows = [{"path": "x.rs", "line": i} for i in range(1, 6)]
+        for blank in (" ", ""):
+            for end in ("", "\n", "\r\n"):
+                patch = f"+++ b/x.rs\n@@ -1,4 +1,4 @@\n context\n{blank}\n---legacy\n+--mode=fast\n --verbose{end}"
+                for size in (1, 3, len(patch)):
+                    anchors = subject.InlineAnchors(rows)
+                    for pos in range(0, len(patch), size):
+                        anchors.feed(patch[pos:pos + size])
+                    anchors.finish()
+                    self.assertEqual(anchors.found, {("x.rs", i): text for i, text in
+                                     enumerate(("context", "", "--mode=fast", "--verbose"), 1)})
+
     def test_hunk_signs_are_patch_data_and_edits_use_only_first_line_indent(self):
         item = {"path": "src/lib.rs", "side": "RIGHT", "body": "[correctness] Restore the option."}
         patch = ("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -2,4 +2,4 @@\n"

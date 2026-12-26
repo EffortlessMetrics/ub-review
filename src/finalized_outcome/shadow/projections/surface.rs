@@ -71,27 +71,79 @@ fn verify_body(
             head,
         );
         ensure!(receipt == expected, "invalid compiler output mode");
-    } else if body.is_empty() {
-        ensure!(
-            retained.is_empty()
-                && matches!(
-                    receipt.selected_mode.as_str(),
-                    "inline_only" | "artifact_only"
-                ),
-            "invalid compiler output mode"
-        );
     } else {
-        let mode = if dropped.is_empty() {
-            "recompressed"
-        } else {
-            "concise_summary"
-        };
+        let expected = reduced_mode(&receipt, body).context("invalid compiler output mode")?;
         ensure!(
-            !retained.is_empty() && receipt.selected_mode == mode,
+            receipt.selected_mode == expected,
             "invalid compiler output mode"
         );
     }
     Ok(receipt)
+}
+
+/// Replay just the visible reduction contract. Omitted text stays private.
+/// A small original can be withheld by policy, but cannot be recompressed
+/// or lose individual topics to the byte or bullet budgets.
+fn reduced_mode(
+    receipt: &crate::ReviewOutputDegradationReceipt,
+    body: &str,
+) -> Result<&'static str> {
+    let dropped = &receipt.dropped_topics;
+    let retained = &receipt.retained_topic_ids;
+    let original = receipt.original_item_count;
+    ensure!(
+        original <= receipt.original_bytes
+            && dropped.iter().map(|row| &row.topic_id).is_sorted()
+            && retained.is_sorted(),
+        "invalid topic count or order"
+    );
+    let mut reasons = std::collections::BTreeMap::new();
+    for row in dropped {
+        crate::topic_ordinal(&row.topic_id, original).context("invalid dropped topic ID")?;
+        *reasons.entry(row.reason.as_str()).or_insert(0usize) += 1;
+    }
+    let mut count = |why: &str| reasons.remove(why).unwrap_or_default();
+    let suppressed = count("public_body_policy_suppressed");
+    let folded = count("duplicate_evidence_folded_into_stronger_topic")
+        + count("duplicate_evidence_folded_into_existing_topic");
+    let bullets = count("lower_evidence_value_or_bullet_budget");
+    let bytes = count("lower_evidence_value_or_body_budget");
+    ensure!(
+        reasons.is_empty() && dropped.len() == suppressed + folded + bullets + bytes,
+        "unknown topic omission"
+    );
+    let empty = body.is_empty() && retained.is_empty();
+    let expected = if receipt.original_bytes <= receipt.max_bytes && original <= receipt.max_bullets
+    {
+        ensure!(
+            empty && receipt.original_bytes > 0 && suppressed == original,
+            "reduction without a budget or policy decision"
+        );
+        "artifact_only"
+    } else {
+        let unique = original
+            .checked_sub(folded)
+            .context("too many folded topics")?;
+        ensure!(
+            (original == 0 || unique > 0) && bullets == unique.saturating_sub(receipt.max_bullets),
+            "inconsistent folded or over-budget topics"
+        );
+        if suppressed > 0 || original == 0 {
+            ensure!(empty, "nonempty suppressed body");
+            "artifact_only"
+        } else if empty {
+            "inline_only"
+        } else {
+            let topics = crate::verify_reduced_topics(body, retained, original)?;
+            ensure!(topics.len() == retained.len(), "unfolded duplicate topic");
+            if dropped.is_empty() {
+                "recompressed"
+            } else {
+                "concise_summary"
+            }
+        }
+    };
+    Ok(expected)
 }
 
 fn prepared(surface: &ReviewSurface<'_>, intent: &Value) -> Result<(String, usize)> {
@@ -465,11 +517,15 @@ mod tests {
         receipt
             .dropped_topics
             .push(crate::ReviewOutputDroppedTopic {
-                topic_id: "topic-dropped".into(),
+                topic_id: "topic-0123456789abcdef-0".into(),
                 reason: "public_body_policy_suppressed".into(),
             });
         for mode in ["artifact_only", "inline_only"] {
             receipt.selected_mode = mode.to_owned();
+            if mode == "inline_only" {
+                receipt.original_bytes = 6200;
+                receipt.dropped_topics[0].reason = "lower_evidence_value_or_body_budget".into();
+            }
             let raw = serde_json::to_vec(&receipt)?;
             std::fs::write(root.join(OUTPUT), &raw)?;
             let mut sources = super::super::Sources::new(root);
@@ -543,6 +599,270 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reduced_topics_keep_the_original_occurrence_and_reject_changed_content() -> Result<()> {
+        let original = format!(
+            "## Summary-only findings\n- X.\n## Confirmed findings\n- X.\n{}\n",
+            " ".repeat(6100)
+        );
+        let (body, receipt) = crate::degrade_review_body(original, 6000, 12, "head");
+        let metrics = json!({"head":"head"});
+        let keep = &receipt.retained_topic_ids;
+        assert_eq!(receipt.selected_mode, "concise_summary");
+        assert_eq!(receipt.original_item_count, 2);
+        assert_eq!(receipt.final_item_count, 1);
+        assert_eq!(
+            receipt.dropped_topics[0].reason,
+            "duplicate_evidence_folded_into_stronger_topic"
+        );
+        assert_eq!(crate::topic_ordinal(&keep[0], 2), Some(1));
+        assert_eq!(reduced_mode(&receipt, &body)?, "concise_summary");
+        assert_eq!(verify_body(&json!(receipt), &metrics, &body)?, receipt);
+        let total = receipt.original_item_count;
+        assert_eq!(
+            crate::verify_reduced_topics(&body, keep, total)?,
+            std::collections::BTreeSet::from(["X.".to_owned()])
+        );
+        for (text, ids, n, message) in [
+            (
+                "",
+                keep.as_slice(),
+                total,
+                "incorrect number of retained topics",
+            ),
+            (
+                body.as_str(),
+                &[][..],
+                total,
+                "incorrect number of retained topics",
+            ),
+            (body.as_str(), keep, total - 1, "invalid retained topic ID"),
+        ] {
+            assert_eq!(
+                crate::verify_reduced_topics(text, ids, n).map_err(|e| e.to_string()),
+                Err(message.to_owned())
+            );
+        }
+        let altered = body.replace("X.", "Y.");
+        assert_eq!(body.len(), altered.len());
+        assert_eq!(
+            crate::verify_reduced_topics(&altered, keep, total).map_err(|e| e.to_string()),
+            Err("retained topic differs from compiler output".to_owned())
+        );
+        assert_eq!(
+            verify_body(&json!(receipt), &metrics, &altered).map_err(|e| e.to_string()),
+            Err(String::from("invalid compiler output mode"))
+        );
+        for id in [
+            "",
+            " ",
+            "topic-0123456789abcdef-01",
+            "topic-0123456789abcdef-2",
+            "topic-0123456789abcde-0",
+            "topic-0123456789ABCDEF-0",
+            "topic-g123456789abcdef-0",
+            "topic-0123456789abcdef-+1",
+            "topic-0123456789aaaaaa-x",
+        ] {
+            assert_eq!(crate::topic_ordinal(id, 2), None, "{id}");
+        }
+        assert_eq!(crate::topic_ordinal("topic-0123456789abcdef-0", 1), Some(0));
+        assert_eq!(crate::topic_ordinal("topic-0123456789abcdef-1", 2), Some(1));
+        assert_eq!(crate::topic_ordinal("topic-0123456789abcdef-0", 0), None);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_content_is_legal_only_before_reduction() -> Result<()> {
+        let (body, mut receipt) = crate::degrade_review_body(
+            "## Confirmed findings\n\n- Fix X.\n- Fix X.\n".to_owned(),
+            6000,
+            12,
+            "h",
+        );
+        let metrics = json!({"head":"h"});
+        assert_eq!(verify_body(&json!(receipt), &metrics, &body)?, receipt);
+        assert_eq!(receipt.selected_mode, "full");
+        receipt.original_bytes = 6001;
+        receipt.selected_mode = "recompressed".to_owned();
+        receipt.retained_topic_ids.sort();
+        let ids = &receipt.retained_topic_ids;
+        let distinct = crate::verify_reduced_topics(&body, ids, receipt.original_item_count)?;
+        assert_eq!(ids.len(), 2);
+        assert_eq!(distinct.len(), 1);
+        assert_eq!(
+            distinct,
+            std::collections::BTreeSet::from(["Fix X.".to_owned()])
+        );
+        assert_eq!(
+            reduced_mode(&receipt, &body).map_err(|e| e.to_string()),
+            Err("unfolded duplicate topic".to_owned())
+        );
+        assert_eq!(
+            verify_body(&json!(receipt), &metrics, &body).map_err(|e| e.to_string()),
+            Err("invalid compiler output mode".to_owned())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reduction_requires_an_actual_limit_or_policy_decision() -> Result<()> {
+        let head = "h";
+        let metrics = json!({"head":head});
+        let (body, mut receipt) =
+            crate::degrade_review_body("## Findings\n- One\n- Two\n".to_owned(), 6000, 12, head);
+        receipt.selected_mode = "recompressed".to_owned();
+        receipt.retained_topic_ids.sort();
+        assert_eq!(
+            reduced_mode(&receipt, &body).map_err(|e| e.to_string()),
+            Err("reduction without a budget or policy decision".into())
+        );
+        assert_eq!(
+            verify_body(&json!(receipt), &metrics, &body).map_err(|e| e.to_string()),
+            Err(String::from("invalid compiler output mode"))
+        );
+        let retained = std::mem::take(&mut receipt.retained_topic_ids);
+        receipt.dropped_topics = retained
+            .into_iter()
+            .map(|topic_id| crate::ReviewOutputDroppedTopic {
+                topic_id,
+                reason: "public_body_policy_suppressed".into(),
+            })
+            .collect();
+        receipt
+            .dropped_topics
+            .sort_by(|a, b| a.topic_id.cmp(&b.topic_id));
+        receipt.selected_mode = "artifact_only".into();
+        receipt.final_bytes = 0;
+        receipt.final_item_count = 0;
+        assert_eq!(verify_body(&json!(receipt), &metrics, "")?, receipt);
+        let mut changed = receipt.clone();
+        changed.selected_mode = "inline_only".into();
+        assert_eq!(
+            verify_body(&json!(changed), &metrics, "").map_err(|e| e.to_string()),
+            Err("invalid compiler output mode".into())
+        );
+        changed = receipt.clone();
+        changed.dropped_topics.reverse();
+        assert_eq!(
+            verify_body(&json!(changed), &metrics, "").map_err(|e| e.to_string()),
+            Err("invalid compiler output mode".into())
+        );
+        changed = receipt.clone();
+        changed.original_bytes = 0;
+        assert_eq!(
+            verify_body(&json!(changed), &metrics, "").map_err(|e| e.to_string()),
+            Err("invalid compiler output mode".into())
+        );
+        for reason in [
+            "unknown",
+            "lower_evidence_value_or_bullet_budget",
+            "lower_evidence_value_or_body_budget",
+            "duplicate_evidence_folded_into_existing_topic",
+        ] {
+            let mut forged = receipt.clone();
+            forged.dropped_topics[0].reason = reason.to_owned();
+            assert_eq!(
+                verify_body(&json!(forged), &metrics, "").map_err(|e| e.to_string()),
+                Err(String::from("invalid compiler output mode"))
+            );
+        }
+        receipt.original_bytes = 6000;
+        let original = receipt.original_item_count;
+        let why = "public_body_policy_suppressed";
+        let suppressed = receipt
+            .dropped_topics
+            .iter()
+            .filter(|row| row.reason == why)
+            .count();
+        assert_eq!(receipt.original_bytes, receipt.max_bytes);
+        assert_eq!(receipt.selected_mode, "artifact_only");
+        assert_eq!(suppressed, original);
+        assert_eq!(original, 2);
+        assert_eq!(verify_body(&json!(receipt), &metrics, "")?, receipt);
+        receipt.original_bytes = 6001;
+        assert_eq!(verify_body(&json!(receipt), &metrics, "")?, receipt);
+        for row in &mut receipt.dropped_topics {
+            row.reason = "lower_evidence_value_or_body_budget".into();
+        }
+        assert_eq!(
+            verify_body(&json!(receipt), &metrics, "").map_err(|e| e.to_string()),
+            Err("invalid compiler output mode".into())
+        );
+        receipt.selected_mode = "inline_only".into();
+        assert_eq!(verify_body(&json!(receipt), &metrics, "")?, receipt);
+        Ok(())
+    }
+
+    #[test]
+    fn reduction_matches_both_limits_independently() -> Result<()> {
+        let head = "h";
+        let metrics = json!({"head":head});
+        for n in [11, 12, 13] {
+            let topics = (0..n).map(|i| format!("- Item {i}\n")).collect::<String>();
+            for size in [5999, 6000, 6001] {
+                let input = format!("{topics:<size$}");
+                let (body, receipt) = crate::degrade_review_body(input, 6000, 12, head);
+                let original = receipt.original_item_count;
+                let dropped = &receipt.dropped_topics;
+                assert_eq!(receipt.original_bytes, size);
+                assert_eq!(original, n);
+                assert_eq!(verify_body(&json!(receipt), &metrics, &body)?, receipt);
+                if n == 13 {
+                    assert_eq!(receipt.selected_mode, "concise_summary");
+                    assert_eq!(dropped.len(), 1);
+                    let row = &dropped[0];
+                    let why = "lower_evidence_value_or_bullet_budget";
+                    assert_eq!(row.reason, why);
+                    assert_eq!(reduced_mode(&receipt, &body)?, receipt.selected_mode);
+                } else if size == 6001 {
+                    assert_eq!(receipt.selected_mode, "recompressed");
+                    assert_eq!(reduced_mode(&receipt, &body)?, receipt.selected_mode);
+                } else {
+                    assert_eq!(receipt.selected_mode, "full");
+                    // Keep shortened-output ID ordering valid to isolate the budget.
+                    let mut claimed = receipt;
+                    claimed.retained_topic_ids.sort();
+                    assert_eq!(
+                        reduced_mode(&claimed, &body).map_err(|e| e.to_string()),
+                        Err("reduction without a budget or policy decision".into())
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reductions_distinguish_no_topics_from_oversize_topic() -> Result<()> {
+        let text = "x".repeat(6001);
+        let metrics = json!({"head":"h"});
+        let (body, receipt) = crate::degrade_review_body(text.clone(), 6000, 12, "h");
+        let original = receipt.original_item_count;
+        assert_eq!(original, 0);
+        assert_eq!(receipt.selected_mode, "artifact_only");
+        assert_eq!(reduced_mode(&receipt, &body)?, receipt.selected_mode);
+        assert_eq!(verify_body(&json!(receipt), &metrics, "")?, receipt);
+
+        let (body, receipt) = crate::degrade_review_body(format!("- {text}"), 6000, 12, "h");
+        assert_eq!(receipt.original_item_count, 1);
+        assert_eq!(receipt.selected_mode, "inline_only");
+        assert_eq!(receipt.dropped_topics.len(), 1);
+        assert_eq!(
+            receipt.dropped_topics[0].reason,
+            "lower_evidence_value_or_body_budget"
+        );
+        assert_eq!(reduced_mode(&receipt, &body)?, receipt.selected_mode);
+        assert_eq!(verify_body(&json!(receipt), &metrics, "")?, receipt);
+        let mut forged = receipt;
+        forged.dropped_topics[0].reason = "duplicate_evidence_folded_into_existing_topic".into();
+        assert_eq!(
+            reduced_mode(&forged, &body).map_err(|e| e.to_string()),
+            Err("inconsistent folded or over-budget topics".into())
+        );
         Ok(())
     }
 

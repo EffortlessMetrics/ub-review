@@ -1673,6 +1673,12 @@ class InlineAnchors:
             self.pending.clear()
         self.pending.append(parts[-1])
 
+    def finish(self) -> None:
+        # Empty lines inside a hunk count. A trailing LF adds no extra line.
+        if remaining := "".join(self.pending):
+            self.line(remaining)
+        self.pending.clear()
+
     def line(self, line: str) -> None:
         if line.startswith("diff --git "):
             self.path, self.number = "", None
@@ -1684,7 +1690,7 @@ class InlineAnchors:
         elif self.path and self.number is not None:
             key = self.path, self.number
             # Inside a hunk, the first sign alone determines the side.
-            if line.startswith((" ", "+")):
+            if not line or line.startswith((" ", "+")):
                 if key in self.wanted:
                     self.found[key] = line[1:]
                 self.number = self.number + 1 if self.number < 0xffffffff else None
@@ -1711,9 +1717,8 @@ class InlineAnchors:
         return expected
 
 
-def full_body_topics(body: str) -> list[str]:
-    """Verify the compiler's content and occurrence IDs in an unreduced review."""
-    topics, seen, section, fenced = [], {}, "", False
+def body_topic_texts(body: str) -> list[str]:
+    topics, section, fenced = [], "", False
     for line in body.split("\n"):
         text = line.strip()
         if text.startswith("```"):
@@ -1723,11 +1728,68 @@ def full_body_topics(body: str) -> list[str]:
         elif not fenced and (line.lstrip().startswith("- ") or section == "## Reporter summary"):
             topic = line.lstrip().removeprefix("- ").strip()
             if topic:
-                index = seen.get(topic, 0)
-                value = hashlib.sha256(f"{topic}:{index}".encode()).hexdigest()
-                topics.append(f"topic-{value[:16]}-{index}")
-                seen[topic] = index + 1
+                topics.append(topic)
     return topics
+
+
+def topic_id(text: str, index: int) -> str:
+    digest = hashlib.sha256(f"{text}:{index}".encode()).hexdigest()
+    return f"topic-{digest[:16]}-{index}"
+
+
+def full_body_topics(body: str) -> list[str]:
+    topics, seen = [], {}
+    for text in body_topic_texts(body):
+        index = seen.get(text, 0)
+        topics.append(topic_id(text, index))
+        seen[text] = index + 1
+    return topics
+
+
+def reduced_body_matches(output: dict, body: str) -> bool:
+    retained, dropped = output["retained_topic_ids"], output["dropped_topics"]
+    dropped_ids = [row["topic_id"] for row in dropped]
+    total, limit = output["original_item_count"], output["max_bullets"]
+    reasons = [row["reason"] for row in dropped]
+    suppressed = reasons.count("public_body_policy_suppressed")
+    folded = (reasons.count("duplicate_evidence_folded_into_stronger_topic")
+              + reasons.count("duplicate_evidence_folded_into_existing_topic"))
+    bullets = reasons.count("lower_evidence_value_or_bullet_budget")
+    byte_limit = reasons.count("lower_evidence_value_or_body_budget")
+    if (len(dropped) != suppressed + folded + bullets + byte_limit or total > output["original_bytes"]
+            or retained != sorted(retained) or dropped_ids != sorted(dropped_ids)):
+        return False
+    for key in retained + dropped_ids:
+        match = re.fullmatch(r"topic-[0-9a-f]{16}-(0|[1-9][0-9]*)", key)
+        if not match or int(match[1]) >= total:
+            return False
+    mode = output["selected_mode"]
+    empty = not body and not retained
+    if output["original_bytes"] <= output["max_bytes"] and total <= limit:
+        return empty and output["original_bytes"] > 0 and suppressed == total and mode == "artifact_only"
+    distinct = total - folded
+    if (total and not distinct) or bullets != max(0, distinct - limit):
+        return False
+    if suppressed or not total:
+        return empty and mode == "artifact_only"
+    if empty:
+        return mode == "inline_only"
+    if mode != ("concise_summary" if dropped else "recompressed"):
+        return False
+    # The retained set is sorted by ID. A stronger copy of a duplicated
+    # topic can keep its original (nonzero) occurrence after compression.
+    texts = body_topic_texts(body)
+    if not texts or len(texts) != len(retained) or len(set(texts)) != len(texts):
+        return False
+    for key in retained:
+        ordinal = int(key.rsplit("-", 1)[1])
+        for index, text in enumerate(texts):
+            if topic_id(text, ordinal) == key:
+                texts.pop(index)
+                break
+        else:
+            return False
+    return True
 
 
 def verify_compiled_body(output: dict, metrics: dict, body: str) -> None:
@@ -1748,10 +1810,8 @@ def verify_compiled_body(output: dict, metrics: dict, body: str) -> None:
     mode, retained, dropped = output["selected_mode"], output["retained_topic_ids"], output["dropped_topics"]
     if mode == "full":
         valid = not dropped and output["original_bytes"] == len(raw) and retained == full_body_topics(body)
-    elif mode in ("artifact_only", "inline_only"):
-        valid = not body and not retained
     else:
-        valid = bool(body and retained) and bool(dropped) == (mode == "concise_summary")
+        valid = reduced_body_matches(output, body)
     require_fact(valid, "invalid_compiler_output_mode")
 
 
@@ -1946,7 +2006,7 @@ class Finalization:
                 tail = text[-overlap:]
         decoder.decode(b"", final=True)
         if anchors is not None:
-            anchors.feed("\n")
+            anchors.finish()
         require_fact(expected == sha.hexdigest(), "stale_diff_inputs")
         flags, category, mix = diff_scope(files, native)
         suffix = json.dumps({"flags": flags, "diff_class": category}, indent=2).encode()
