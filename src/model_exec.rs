@@ -167,13 +167,13 @@ pub(crate) fn run_refuter_pass(
         Err(err) => {
             // JSON diagnostics can include a path or column containing 401/429.
             // Preserve the parser failure before considering transport heuristics.
-            receipt.status = if err.is::<serde_json::Error>() {
-                "invalid_json".to_owned()
+            if err.is::<serde_json::Error>() {
+                receipt.status = "invalid_json".to_owned();
             } else {
-                classify_model_error(&err)
-            };
+                receipt.status = classify_model_error(&err);
+                receipt.http_status = http_status_from_error(&err);
+            }
             receipt.reason = format!("{err:#}");
-            receipt.http_status = http_status_from_error(&err);
             missing_or_failed_model_evidence.push(model_issue_from_receipt(&receipt));
             demote_inline_candidates_for_refuter_unavailable(
                 &receipt.reason,
@@ -1226,12 +1226,21 @@ pub(crate) fn call_model_refuter(
     if content.multiple_text_blocks {
         bail!("refuter assistant content has multiple text blocks; expected one JSON object");
     }
-    let output: RefuterOutput = serde_json::from_str(&content.json_payload)
+    // Decode the original text first to preserve duplicate-field errors and
+    // exact parser locations. Derived struct decoding also accepts positional
+    // arrays, so verify both object boundaries before applying any decision.
+    let payload = &content.json_payload;
+    let output: RefuterOutput = serde_json::from_str(payload)
         .with_context(|| format!("parse {}", content.parse_path.display()))?;
-    // Serde also accepts positional arrays for structs. A refuter is called
-    // only for pending candidates and must return a decision object.
-    if !content.json_payload.trim_start().starts_with('{') || output.decisions.is_empty() {
-        bail!("refuter assistant content must be an object with nonempty decisions");
+    let shape: serde_json::Value = serde_json::from_str(payload)
+        .with_context(|| format!("parse {}", content.parse_path.display()))?;
+    if !shape["decisions"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(serde_json::Value::is_object))
+    {
+        bail!(
+            "refuter assistant content must be an object with nonempty decisions containing only objects"
+        );
     }
     Ok(ModelCallOutcome {
         output,

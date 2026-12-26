@@ -165,12 +165,26 @@ fn refuter_does_not_treat_parse_locations_as_transport_failures() -> Result<()> 
 #[test]
 fn refuter_requires_an_object_with_decisions() -> Result<()> {
     let array = json!([[{"path":"src/lib.rs","line":2,"disposition":"drop","confidence":"high","reason":"duplicate"}]]);
-    for text in [array.to_string(), r#"{"decisions":[]}"#.to_owned()] {
+    let positional = json!({"decisions":[["src/lib.rs",2,"drop","high","duplicate"]]});
+    for text in [
+        array.to_string(),
+        positional.to_string(),
+        r#"{"decisions":[]}"#.to_owned(),
+    ] {
         check_refuter(
             message(&text),
             "bad_envelope",
             "object with nonempty decisions",
         )?;
     }
+    let repeated = DROP.replace(
+        r#""disposition":"drop""#,
+        r#""disposition":"inline","disposition":"drop""#,
+    );
+    check_refuter(
+        message(&repeated),
+        "invalid_json",
+        "duplicate field `disposition`",
+    )?;
     check_refuter(message("{}"), "invalid_json", "missing field `decisions`")
 }
