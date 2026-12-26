@@ -330,9 +330,9 @@ unevaluated-gate alarm in the running summary. Remaining honesty notes:
 bounded raw/pre-policy per-finding detail ships in
 sensors/ripr/exposure-gaps.json while the badge alone owns the policy
 partition (#347, #873), and
-ripr's matcher/reach false-negatives plus line-keyed
-suppression ids (ripr-swarm#1052/#1053/#1054) make the suppression ledger
-require active stewardship.
+RIPR's matcher and reach false negatives still require active review.
+The [retirement receipt](../development/RIPR_LINE_KEY_AUDIT.md) covers
+the old line-keyed IDs. Recheck content fingerprints after semantic edits.
 
 PR-visible: nothing, by default. Sensor tables post only `on_failure` under
 this repository's `[review_body]` policy and lane rosters never post
