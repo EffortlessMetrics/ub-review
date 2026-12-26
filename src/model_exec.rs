@@ -165,9 +165,15 @@ pub(crate) fn run_refuter_pass(
             apply_refuter_output(outcome.output, inline_comments, summary_only_findings);
         }
         Err(err) => {
-            receipt.status = classify_model_error(&err);
+            // JSON diagnostics can include a path or column containing 401/429.
+            // Preserve the parser failure before considering transport heuristics.
+            if err.is::<serde_json::Error>() {
+                receipt.status = "invalid_json".to_owned();
+            } else {
+                receipt.status = classify_model_error(&err);
+                receipt.http_status = http_status_from_error(&err);
+            }
             receipt.reason = format!("{err:#}");
-            receipt.http_status = http_status_from_error(&err);
             missing_or_failed_model_evidence.push(model_issue_from_receipt(&receipt));
             demote_inline_candidates_for_refuter_unavailable(
                 &receipt.reason,
@@ -824,6 +830,7 @@ mod reporter_authority_tests {
             },
             || {
                 Ok(ModelPromptContent {
+                    multiple_text_blocks: false,
                     json_payload: "{ malformed".to_owned(),
                     parse_path: PathBuf::from("forced-response.json"),
                     duration_ms: 1,
@@ -1205,7 +1212,44 @@ pub(crate) fn call_model_refuter(
     args: &RunArgs,
 ) -> Result<ModelCallOutcome<RefuterOutput>> {
     let prompt = render_refuter_prompt(inline_comments)?;
-    call_model_prompt_typed_cached(root, lane_dir, spec, shared_context, &prompt, args)
+    let content = call_model_prompt_content(
+        root,
+        lane_dir,
+        spec,
+        Some(shared_context),
+        model_cacheable_prefix(spec, shared_context, args).is_some(),
+        &prompt,
+        args,
+    )?;
+    // Applying a high-confidence drop from the first block alone can hide a
+    // finding. Never join fragments or discard a trailing block to get JSON.
+    if content.multiple_text_blocks {
+        bail!("refuter assistant content has multiple text blocks; expected one JSON object");
+    }
+    // Decode the original text first to preserve duplicate-field errors and
+    // exact parser locations. Derived struct decoding also accepts positional
+    // arrays, so verify both object boundaries before applying any decision.
+    let payload = &content.json_payload;
+    let output: RefuterOutput = serde_json::from_str(payload)
+        .with_context(|| format!("parse {}", content.parse_path.display()))?;
+    let shape: serde_json::Value = serde_json::from_str(payload)
+        .with_context(|| format!("parse {}", content.parse_path.display()))?;
+    if !shape["decisions"]
+        .as_array()
+        .is_some_and(|rows| !rows.is_empty() && rows.iter().all(serde_json::Value::is_object))
+    {
+        bail!(
+            "refuter assistant content must be an object with nonempty decisions containing only objects"
+        );
+    }
+    Ok(ModelCallOutcome {
+        output,
+        duration_ms: content.duration_ms,
+        http_status: content.http_status,
+        response_shape: content.response_shape,
+        cache_usage: content.cache_usage,
+        degraded: false,
+    })
 }
 
 pub(crate) fn render_refuter_prompt(inline_comments: &[ReviewInlineComment]) -> Result<String> {
@@ -1859,39 +1903,6 @@ pub(crate) fn call_model_prompt_cached(
     })
 }
 
-pub(crate) fn call_model_prompt_typed_cached<T>(
-    root: &Path,
-    lane_dir: &Path,
-    spec: &ProviderSpec,
-    cacheable_prefix: &str,
-    prompt: &str,
-    args: &RunArgs,
-) -> Result<ModelCallOutcome<T>>
-where
-    T: DeserializeOwned,
-{
-    let use_cache_control = model_cacheable_prefix(spec, cacheable_prefix, args).is_some();
-    let content = call_model_prompt_content(
-        root,
-        lane_dir,
-        spec,
-        Some(cacheable_prefix),
-        use_cache_control,
-        prompt,
-        args,
-    )?;
-    let parsed_output = serde_json::from_str(&content.json_payload)
-        .with_context(|| format!("parse {}", content.parse_path.display()))?;
-    Ok(ModelCallOutcome {
-        output: parsed_output,
-        duration_ms: content.duration_ms,
-        http_status: content.http_status,
-        response_shape: content.response_shape,
-        cache_usage: content.cache_usage,
-        degraded: false,
-    })
-}
-
 pub(crate) fn model_cacheable_prefix<'a>(
     spec: &ProviderSpec,
     cacheable_prefix: &'a str,
@@ -1903,6 +1914,7 @@ pub(crate) fn model_cacheable_prefix<'a>(
 }
 
 pub(crate) struct ModelPromptContent {
+    pub(crate) multiple_text_blocks: bool,
     pub(crate) json_payload: String,
     pub(crate) parse_path: PathBuf,
     pub(crate) duration_ms: u128,
@@ -1974,7 +1986,15 @@ pub(crate) fn call_model_prompt_content(
         fs::write(&normalized_path, json_payload.as_bytes())?;
         normalized_path
     };
+    let multiple_text_blocks = response["content"].as_array().is_some_and(|blocks| {
+        blocks
+            .iter()
+            .filter(|block| block["type"] == "text" || block.get("text").is_some())
+            .nth(1)
+            .is_some()
+    });
     Ok(ModelPromptContent {
+        multiple_text_blocks,
         json_payload,
         parse_path,
         duration_ms,
