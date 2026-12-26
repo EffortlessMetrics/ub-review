@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::{RevisionRef, receipt_json, sha256_hex, task_ledger::TaskId};
 
 const CHUNK: usize = 16 * 1024;
+const MAX_BYTES: u64 = u64::MAX / 8;
 const SCHEMA: &str = "ub-review.stream-capture.v1";
 const POLICY: &str = "head-ceil-tail-floor.v1";
 
@@ -210,7 +211,7 @@ impl Drain {
             self.observed = self
                 .observed
                 .checked_add(next as u64)
-                .filter(|n| *n <= u64::MAX / 8)
+                .filter(|n| *n <= MAX_BYTES)
                 .ok_or(Failure::SizeOverflow)?;
             self.digest.update(bytes);
             if let Ok(excerpt) = &mut self.excerpt {
@@ -350,6 +351,20 @@ impl StreamReceipt {
                 && receipt.spec == *expected
                 && serde_json::to_value(&receipt)? == wire,
             "wrong capture schema, policy or identity"
+        );
+        // The overflow read itself is never counted. Even the largest
+        // allowed read cannot overflow a prefix below this boundary.
+        let overflow = matches!(
+            receipt.result,
+            CaptureResult::Failed {
+                stage: Failure::SizeOverflow,
+                ..
+            }
+        );
+        ensure!(
+            receipt.observed_bytes <= MAX_BYTES
+                && (!overflow || receipt.observed_bytes > MAX_BYTES - CHUNK as u64),
+            "impossible observed byte count"
         );
         let partial = matches!(
             receipt.result,

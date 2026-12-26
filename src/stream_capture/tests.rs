@@ -578,3 +578,58 @@ fn allocated_excerpt_retains_a_rotated_suffix_after_short_and_long_reads() -> Re
     assert_eq!(excerpt.finish(), b"1234GHI");
     Ok(())
 }
+
+#[test]
+fn receipt_byte_counts_cannot_exceed_a_completed_sha256_stream() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let binding = spec(Stream::Stdout, "stdout.txt", 3)?;
+    let receipt = capture(binding.clone(), root, &b"partial"[..])?;
+    let old = sha256_hex(&serde_json::to_vec(&receipt)?);
+    let mut over = receipt.clone();
+    over.observed_bytes = u64::MAX / 8 + 1;
+    let bytes = serde_json::to_vec(&over)?;
+    assert!(StreamReceipt::read_checked(&bytes, &binding, &old, root).is_err());
+    assert_eq!(
+        StreamReceipt::read_checked(&bytes, &binding, &sha256_hex(&bytes), root)
+            .map_err(|e| e.to_string()),
+        Err("impossible observed byte count".into())
+    );
+    over.observed_bytes -= 1;
+    replay(&over, root)?;
+    replay(&receipt, root)?;
+    Ok(())
+}
+
+#[test]
+fn size_overflow_requires_a_read_within_one_chunk_of_the_bit_limit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let binding = spec(Stream::Stderr, "stderr.txt", 3)?;
+    let receipt = capture(
+        binding.clone(),
+        root,
+        Cursor::new(b"partial").chain(ReadError),
+    )?;
+    let prior = sha256_hex(&serde_json::to_vec(&receipt)?);
+    let mut changed = receipt.clone();
+    changed.result = CaptureResult::Failed {
+        stage: Failure::SizeOverflow,
+        cleanup_failed: false,
+    };
+    let threshold = u64::MAX / 8 - CHUNK as u64;
+    for count in [7, threshold - 1, threshold] {
+        changed.observed_bytes = count;
+        let bytes = serde_json::to_vec(&changed)?;
+        assert!(StreamReceipt::read_checked(&bytes, &binding, &prior, root).is_err());
+        assert_eq!(
+            StreamReceipt::read_checked(&bytes, &binding, &sha256_hex(&bytes), root)
+                .map_err(|e| e.to_string()),
+            Err("impossible observed byte count".into())
+        );
+    }
+    changed.observed_bytes = threshold + 1;
+    replay(&changed, root)?;
+    replay(&receipt, root)?;
+    Ok(())
+}
