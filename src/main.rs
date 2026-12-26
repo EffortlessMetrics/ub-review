@@ -68,6 +68,8 @@ pub(crate) use revision_admission::*;
 mod compiler_reconciliation;
 mod execution_accounting;
 mod sensor_task_ledger;
+#[cfg(test)]
+mod stream_capture;
 mod task_ledger;
 mod task_ledger_artifact;
 pub(crate) use compiler_reconciliation::*;
